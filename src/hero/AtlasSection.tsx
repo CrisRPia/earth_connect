@@ -1,8 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { earthTilePath } from '../shader-test/earth-tiles.ts'
 import { SurfaceRenderer } from '../shader-test/renderer.ts'
 import type { EarthWorkspaceResources } from '../workspace/earthWorkspaceResources.ts'
-import { loadWorkspaceTilePack, scoreManifestUrl, type WorkspaceAssets } from '../workspace/workspaceAssets.ts'
+import { scoreManifestUrl, type WorkspaceAssets } from '../workspace/workspaceAssets.ts'
 import { buildSiteShader, formatCoord, SITES, type SiteId, type SiteShaderRule } from './editorialData.ts'
 import { highlightWgslLine } from './wgslHighlight.tsx'
 
@@ -168,7 +167,6 @@ export function AtlasSection({
             acquireDevice: resources.acquireDevice,
             assets: assets.url,
             loadTerrain: resources.acquireTerrain,
-            loadEarthTilePack: (packId, packSignal) => loadWorkspaceTilePack(assets, earthTilePath(packId), packSignal),
             initialOptions: {
               contextFloor: 0.08,
               contextOpacity: 0.28,

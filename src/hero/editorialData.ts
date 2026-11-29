@@ -1,4 +1,16 @@
-import type { CrewAstronautSpec } from './crewAstronaut.ts'
+import cristianPortrait from './assets/crew/cristian.webp'
+import diegoLaptop from './assets/crew/diego-laptop.webp'
+import diegoPortrait from './assets/crew/diego.webp'
+import joaquinPortrait from './assets/crew/joaquin.webp'
+import cristianMask from './assets/crew/masks/cristian-mask.png'
+import diegoMask from './assets/crew/masks/diego-mask.png'
+import joaquinMask from './assets/crew/masks/joaquin-mask.png'
+import micaelaMask from './assets/crew/masks/micaela-mask.png'
+import nachoMask from './assets/crew/masks/nacho-mask.png'
+import royMask from './assets/crew/masks/roy-mask.png'
+import micaelaPortrait from './assets/crew/micaela.webp'
+import nachoPortrait from './assets/crew/nacho.webp'
+import royPortrait from './assets/crew/roy.webp'
 
 /** Perseverance landing site in Jezero Crater, Mars. */
 export const HERO_MARS_SITE = {
@@ -235,11 +247,29 @@ fn score(cell: EarthCell) -> f32 {
 
 const RICKROLL_URL = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
 
-export type TeamMember = CrewAstronautSpec & {
+export type CrewPortraitWarp = {
+  /** 2D pull direction in image UV space pointing toward the vanishing tail tip. */
+  pullDir: readonly [number, number]
+  /** 2D upper-body rotation pivot in image UV space. */
+  pivot: readonly [number, number]
+}
+
+export type TeamMember = {
+  id: string
+  name: string
   role: string
   bio: string
   lat: number
   lon: number
+  portrait: string
+  mask: string
+  warp: CrewPortraitWarp
+  /** Optional standalone floating prop image positioned outside the main portrait frame. */
+  floatingProp?: {
+    src: string
+    alt: string
+  }
+  portraitAlt: string
   socials: readonly { label: string; href: string }[]
 }
 
@@ -251,7 +281,7 @@ const PLACEHOLDER_SOCIALS = [
 
 /**
  * Six equal team credits (alphabetical, author last).
- * Swap placeholder roles, bios, hometown/hospital coordinates, photos, and social links when ready.
+ * Swap placeholder roles, bios, hometown/hospital coordinates, and social links when ready.
  */
 export const TEAM_MEMBERS: readonly TeamMember[] = [
   {
@@ -261,7 +291,15 @@ export const TEAM_MEMBERS: readonly TeamMember[] = [
     bio: 'Short personal note or what you worked on goes here. Still trying to rescue the laptop before spaghettification.',
     lat: -34.9011,
     lon: -56.1645,
-    pose: 'laptop',
+    portrait: diegoPortrait,
+    mask: diegoMask,
+    warp: { pullDir: [0.78, 0.62], pivot: [0.54, 0.44] },
+    floatingProp: {
+      src: diegoLaptop,
+      alt: 'Floating silver laptop drifting just out of reach',
+    },
+    portraitAlt:
+      'Stylized astronaut in a Z-2 spacesuit lunging for a floating laptop while spaghettifying into the black hole',
     socials: PLACEHOLDER_SOCIALS,
   },
   {
@@ -271,7 +309,11 @@ export const TEAM_MEMBERS: readonly TeamMember[] = [
     bio: 'Short personal note or what you worked on goes here. Heroically bracing both space boots against empty vacuum.',
     lat: -34.9011,
     lon: -56.1645,
-    pose: 'brace',
+    portrait: joaquinPortrait,
+    mask: joaquinMask,
+    warp: { pullDir: [0.86, 0.51], pivot: [0.42, 0.42] },
+    portraitAlt:
+      'Stylized chunky astronaut in a Mark III spacesuit bracing both hands against empty space while spaghettifying',
     socials: PLACEHOLDER_SOCIALS,
   },
   {
@@ -281,7 +323,11 @@ export const TEAM_MEMBERS: readonly TeamMember[] = [
     bio: 'Short personal note or what you worked on goes here. Hanging on to absolutely nothing by one EVA glove.',
     lat: -34.9011,
     lon: -56.1645,
-    pose: 'hang',
+    portrait: micaelaPortrait,
+    mask: micaelaMask,
+    warp: { pullDir: [0.76, 0.65], pivot: [0.4, 0.4] },
+    portraitAlt:
+      'Stylized astronaut in a Gemini spacesuit pinching empty space above her helmet while her legs spaghettify',
     socials: PLACEHOLDER_SOCIALS,
   },
   {
@@ -291,7 +337,11 @@ export const TEAM_MEMBERS: readonly TeamMember[] = [
     bio: 'Short personal note or what you worked on goes here. Tumbling sideways into the event horizon at orbital velocity.',
     lat: -34.9011,
     lon: -56.1645,
-    pose: 'tumble',
+    portrait: nachoPortrait,
+    mask: nachoMask,
+    warp: { pullDir: [-0.998, 0.055], pivot: [0.6, 0.48] },
+    portraitAlt:
+      'Stylized astronaut in an orange ACES suit tumbling sideways with spiral eyes while spaghettifying into the void',
     socials: PLACEHOLDER_SOCIALS,
   },
   {
@@ -301,7 +351,11 @@ export const TEAM_MEMBERS: readonly TeamMember[] = [
     bio: 'Short personal note or what you worked on goes here. Has made peace with the curvature of spacetime.',
     lat: -34.9011,
     lon: -56.1645,
-    pose: 'accept',
+    portrait: royPortrait,
+    mask: royMask,
+    warp: { pullDir: [0.77, 0.64], pivot: [0.46, 0.38] },
+    portraitAlt:
+      'Stylized astronaut in a silver Mercury suit shrugging serenely while spaghettifying into the black hole',
     socials: PLACEHOLDER_SOCIALS,
   },
   {
@@ -311,7 +365,11 @@ export const TEAM_MEMBERS: readonly TeamMember[] = [
     bio: 'Short personal note or what you worked on goes here. Currently losing a fight with a gravitational singularity.',
     lat: -34.9011,
     lon: -56.1645,
-    pose: 'cling',
+    portrait: cristianPortrait,
+    mask: cristianMask,
+    warp: { pullDir: [0.79, 0.61], pivot: [0.48, 0.42] },
+    portraitAlt:
+      'Stylized astronaut in an EMU spacesuit clutching his gold-visored helmet in mock panic while spaghettifying',
     socials: PLACEHOLDER_SOCIALS,
   },
 ]

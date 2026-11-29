@@ -1,5 +1,5 @@
 import { checkedGpu } from '../earth-score/gpu.ts'
-import { purgeLegacyGpuCacheOnce, transcodeSrgbTextureToBc7Gpu } from './bc7-gpu.ts'
+import { transcodeSrgbTextureToBc7Gpu } from './bc7-gpu.ts'
 import fullscreenWgsl from './shaders/fullscreen.wgsl?raw'
 import mipBlitWgsl from './shaders/mip-blit.wgsl?raw'
 
@@ -221,7 +221,6 @@ export async function loadSrgbMipmappedTexture(
   signal: AbortSignal,
   options: SrgbTextureLoadOptions,
 ): Promise<GPUTexture> {
-  purgeLegacyGpuCacheOnce()
   const useBc7 = options.bc7 !== false && device.features.has('texture-compression-bc')
 
   const response = await fetch(url, { signal })

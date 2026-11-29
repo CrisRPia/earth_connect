@@ -121,6 +121,46 @@ export function computeBlackHoleGeometry(scrollRaw: number, aspectRaw: number): 
   }
 }
 
+/**
+ * Mirror exit horizon geometry at the bottom of the landing page:
+ * - `exit = 0`: pitch-black event horizon swallows all 4 corners (seamless #000000 throat).
+ * - `exit ~ 0.15..0.55`: curved golden horizon sweeps upward from the bottom, framing the
+ *   Crew section above while pure starry Milky Way sky opens below.
+ * - `exit = 1`: horizon recedes completely above the top edge, leaving pure sky as the last page.
+ */
+export function computeExitBlackHoleGeometry(exitRaw: number, aspectRaw: number): BlackHoleGeometry {
+  const exit = clamp01(exitRaw)
+  const aspect = Math.max(0.45, Math.min(3.0, aspectRaw))
+
+  const rhMin = Math.max(1.12, aspect * 0.7)
+  const rhFull = Math.max(rhMin, Math.hypot(aspect * 0.5, 0.5) + 0.28)
+
+  const shrink = clamp01(exit / 0.85)
+  const rh = rhFull + (rhMin - rhFull) * (1 - (1 - shrink) * (1 - shrink))
+
+  // Start just past full 4-corner coverage so there is zero scroll dead-zone before the sky enters.
+  const halfSpan = aspect * 0.5
+  const cornerVert = Math.sqrt(Math.max(0.01, rhFull * rhFull - halfSpan * halfSpan))
+  const cyStart = 1 - cornerVert + 0.06
+  const cyEnd = -(rhMin + 0.36)
+  const ease = exit * 0.56 + exit * exit * (3 - 2 * exit) * 0.44
+  const cy = cyStart + (cyEnd - cyStart) * ease
+
+  const fadeOut = 1 - smoothstep(0.84, 0.99, exit)
+  const lensStrength = (0.95 + smoothstep(0.02, 0.35, exit) * 0.4) * fadeOut
+  const ringIntensity = (0.72 + smoothstep(0.02, 0.22, exit) * 0.42) * fadeOut
+
+  return {
+    cx: 0.5,
+    cy,
+    rh,
+    aspect,
+    lensStrength,
+    ringIntensity,
+    scroll: exit,
+  }
+}
+
 type BlackHolePipeline = {
   pipeline: GPURenderPipeline
   layout: GPUBindGroupLayout

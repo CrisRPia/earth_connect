@@ -1,88 +1,39 @@
 import { useEffect, useRef, useState } from 'react'
-import type { EarthWorkspaceResources } from '../workspace/earthWorkspaceResources.ts'
-import { CrewAstronautStage } from './crewAstronaut.ts'
+import { CrewPortraitStage } from './CrewPortraitStage.tsx'
 import { formatCoord, TEAM_MEMBERS } from './editorialData.ts'
 
-export function CrewSection({
-  scrollerRef,
-  resources,
-}: {
-  scrollerRef: React.RefObject<HTMLElement | null>
-  resources: EarthWorkspaceResources
-}) {
+export function CrewSection({ scrollerRef }: { scrollerRef: React.RefObject<HTMLElement | null> }) {
   const [crewIndex, setCrewIndex] = useState<number>(() => Math.floor(Math.random() * TEAM_MEMBERS.length))
-  const [activated, setActivated] = useState(() => typeof IntersectionObserver === 'undefined')
+  const [mounted, setMounted] = useState(false)
+  const [visible, setVisible] = useState(false)
 
   const sectionRef = useRef<HTMLElement>(null)
-  const canvasRef = useRef<HTMLCanvasElement>(null)
-  const stageRef = useRef<CrewAstronautStage | null>(null)
-  const visibleRef = useRef(typeof IntersectionObserver === 'undefined')
   const swipeStartRef = useRef<number | null>(null)
 
   const activeMember = TEAM_MEMBERS[crewIndex] ?? TEAM_MEMBERS[0]
-  const activeMemberIdRef = useRef(activeMember.id)
-  useEffect(() => {
-    activeMemberIdRef.current = activeMember.id
-  }, [activeMember.id])
 
+  // Mount lazily as the Crew section nears the viewport and pause rAF cleanly when offscreen.
   useEffect(() => {
     const el = sectionRef.current
-    if (!el || typeof IntersectionObserver === 'undefined') return
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setMounted(true)
+      setVisible(true)
+      return
+    }
     const io = new IntersectionObserver(
       entries => {
         for (const entry of entries) {
           if (entry.target === el) {
-            visibleRef.current = entry.isIntersecting
-            if (entry.isIntersecting) setActivated(true)
-            stageRef.current?.setActive(entry.isIntersecting)
+            if (entry.isIntersecting) setMounted(true)
+            setVisible(entry.isIntersecting)
           }
         }
       },
-      { root: scrollerRef.current, rootMargin: '20px 0px', threshold: 0.01 },
+      { root: scrollerRef.current, rootMargin: '280px 0px 280px 0px', threshold: 0.01 },
     )
     io.observe(el)
     return () => io.disconnect()
   }, [scrollerRef])
-
-  useEffect(() => {
-    if (!activated) return
-    const canvas = canvasRef.current
-    if (!canvas) return
-    const controller = new AbortController()
-    let stage: CrewAstronautStage | null = null
-
-    void (async () => {
-      try {
-        const created = await CrewAstronautStage.create(
-          canvas,
-          resources.acquireDevice,
-          TEAM_MEMBERS,
-          activeMemberIdRef.current,
-          controller.signal,
-        )
-        if (controller.signal.aborted) {
-          created.destroy()
-          return
-        }
-        stage = created
-        stageRef.current = created
-        created.setMember(activeMemberIdRef.current)
-        created.setActive(visibleRef.current)
-      } catch (err) {
-        if (!controller.signal.aborted) console.error('Could not initialize crew astronaut stage:', err)
-      }
-    })()
-
-    return () => {
-      controller.abort()
-      stageRef.current = null
-      stage?.destroy()
-    }
-  }, [activated, resources])
-
-  useEffect(() => {
-    stageRef.current?.setMember(activeMember.id)
-  }, [activeMember.id])
 
   const stepCrew = (delta: number) => {
     setCrewIndex(prev => (prev + delta + TEAM_MEMBERS.length) % TEAM_MEMBERS.length)
@@ -151,19 +102,25 @@ export function CrewSection({
         }}
       >
         <div className="crew-visual-col">
-          <canvas
-            ref={canvasRef}
-            className="crew-astronaut-canvas"
-            role="img"
-            aria-label={`3D stylized astronaut representing ${activeMember.name} being stretched toward the black hole`}
-            onPointerMove={event => {
-              const rect = event.currentTarget.getBoundingClientRect()
-              const nx = ((event.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1
-              const ny = ((event.clientY - rect.top) / Math.max(1, rect.height)) * 2 - 1
-              stageRef.current?.setPointer(nx, ny, true)
-            }}
-            onPointerLeave={() => stageRef.current?.setPointer(0, 0, false)}
-          />
+          {mounted && (
+            <>
+              <CrewPortraitStage members={TEAM_MEMBERS} activeIndex={crewIndex} visible={visible} />
+              {TEAM_MEMBERS.map((member, idx) =>
+                member.floatingProp ? (
+                  <img
+                    key={`${member.id}-prop`}
+                    src={member.floatingProp.src}
+                    alt={idx === crewIndex ? member.floatingProp.alt : ''}
+                    aria-hidden={idx !== crewIndex}
+                    decoding="async"
+                    draggable={false}
+                    className="crew-floating-prop"
+                    data-active={idx === crewIndex ? 'true' : 'false'}
+                  />
+                ) : null,
+              )}
+            </>
+          )}
         </div>
 
         <div className="crew-bio-col">

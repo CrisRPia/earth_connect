@@ -5,12 +5,14 @@ import type { EarthWorkspaceResources } from '../workspace/earthWorkspaceResourc
 import type { SolarBodies } from '../workspace/solarCamera.ts'
 import { SolarScene } from '../workspace/solarScene.ts'
 import { scoreManifestUrl, type WorkspaceAssets } from '../workspace/workspaceAssets.ts'
-import { BlackHoleLensPass, computeBlackHoleGeometry } from './blackHoleLens.ts'
+import { BlackHoleLensPass, computeBlackHoleGeometry, computeExitBlackHoleGeometry } from './blackHoleLens.ts'
 import { BridgeOverlay } from './bridgeOverlay.ts'
 import {
   bridgeEndpoints,
   buildBridgeBodies,
   buildBridgeFrame,
+  buildExitSkyFrame,
+  buildSkyOnlyBodies,
   HERO_BRIDGE_SCORE_SHADER,
   HERO_MARS_SITE,
   projectSkyBox,
@@ -47,6 +49,7 @@ export function BridgeHero({
 }) {
   const scrollerRef = useRef<HTMLElement>(null)
   const trackRef = useRef<HTMLDivElement>(null)
+  const exitTrackRef = useRef<HTMLDivElement>(null)
   const stickyRef = useRef<HTMLDivElement>(null)
   const siteShellRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -57,6 +60,7 @@ export function BridgeHero({
   const rendererRef = useRef<SurfaceRenderer | null>(null)
   const ctaOverlayRef = useRef<StardustCtaOverlay | null>(null)
   const scrollProgressRef = useRef(0)
+  const exitProgressRef = useRef(0)
   const scrollPausedRef = useRef(false)
   const leavingRef = useRef(leaving)
   const openingRef = useRef(opening)
@@ -76,9 +80,10 @@ export function BridgeHero({
   useEffect(() => {
     const scroller = scrollerRef.current
     const track = trackRef.current
+    const exitTrack = exitTrackRef.current
     const sticky = stickyRef.current
     const siteShell = siteShellRef.current
-    if (!scroller || !track || !sticky || !siteShell) return
+    if (!scroller || !track || !exitTrack || !sticky || !siteShell) return
 
     const syncScroll = () => {
       // Measure the sticky hero viewport and actual CSS runway so DOM clip and GPU lens stay aligned.
@@ -89,6 +94,16 @@ export function BridgeHero({
       const prevProgress = scrollProgressRef.current
       scrollProgressRef.current = progress
 
+      const siteRect = siteShell.getBoundingClientRect()
+      const exitStartBottom = vh * 1.18
+      const exitEndBottom = -vh * 0.45
+      const exitProgress =
+        progress >= 0.96
+          ? Math.max(0, Math.min(1, (exitStartBottom - siteRect.bottom) / Math.max(1, exitStartBottom - exitEndBottom)))
+          : 0
+      const prevExit = exitProgressRef.current
+      exitProgressRef.current = exitProgress
+
       const geom = computeBlackHoleGeometry(progress, vw / vh)
       const cxPx = geom.cx * vw
       const cyPx = geom.cy * vh
@@ -96,28 +111,43 @@ export function BridgeHero({
       const rxPx = (geom.rh / geom.aspect) * vw
       const ryPx = geom.rh * vh
 
-      // Clip the dark site interior to the exact WebGPU event horizon until it swallows the screen.
-      if (progress >= 0.96) {
-        siteShell.style.clipPath = 'none'
+      if (exitProgress > 0.001) {
+        const exitGeom = computeExitBlackHoleGeometry(exitProgress, vw / vh)
+        const exCxPx = exitGeom.cx * vw
+        const exCyPx = exitGeom.cy * vh
+        const exRxPx = (exitGeom.rh / exitGeom.aspect) * vw
+        const exRyPx = exitGeom.rh * vh
+        const innerRx = Math.max(0, exRxPx - 4)
+        const innerRy = Math.max(0, exRyPx - 4)
+        const localCyPx = exCyPx - siteRect.top
+        siteShell.style.clipPath = `ellipse(${innerRx.toFixed(1)}px ${innerRy.toFixed(1)}px at ${exCxPx.toFixed(1)}px ${localCyPx.toFixed(1)}px)`
         siteShell.style.opacity = '1'
-        siteShell.style.pointerEvents = 'auto'
-        siteShell.inert = false
-      } else if (progress <= 0.08) {
-        siteShell.style.clipPath = `ellipse(0px 0px at ${cxPx.toFixed(1)}px ${cyPx.toFixed(1)}px)`
-        siteShell.style.opacity = '0'
-        siteShell.style.pointerEvents = 'none'
-        siteShell.inert = true
-      } else {
-        // Slightly inset from the photon ring so DOM content stays cleanly inside the pitch-black shadow.
-        const innerRx = Math.max(0, rxPx - 6)
-        const innerRy = Math.max(0, ryPx - 6)
-        const siteTopInViewport = siteShell.getBoundingClientRect().top
-        const localCyPx = cyPx - siteTopInViewport
-        siteShell.style.clipPath = `ellipse(${innerRx.toFixed(1)}px ${innerRy.toFixed(1)}px at ${cxPx.toFixed(1)}px ${localCyPx.toFixed(1)}px)`
-        siteShell.style.opacity = String(Math.min(1, (progress - 0.14) / 0.35))
-        const interactive = progress > 0.55
+        const interactive = exitProgress < 0.72
         siteShell.style.pointerEvents = interactive ? 'auto' : 'none'
         siteShell.inert = !interactive
+      } else {
+        // Clip the dark site interior to the exact WebGPU event horizon until it swallows the screen.
+        if (progress >= 0.96) {
+          siteShell.style.clipPath = 'none'
+          siteShell.style.opacity = '1'
+          siteShell.style.pointerEvents = 'auto'
+          siteShell.inert = false
+        } else if (progress <= 0.08) {
+          siteShell.style.clipPath = `ellipse(0px 0px at ${cxPx.toFixed(1)}px ${cyPx.toFixed(1)}px)`
+          siteShell.style.opacity = '0'
+          siteShell.style.pointerEvents = 'none'
+          siteShell.inert = true
+        } else {
+          // Slightly inset from the photon ring so DOM content stays cleanly inside the pitch-black shadow.
+          const innerRx = Math.max(0, rxPx - 6)
+          const innerRy = Math.max(0, ryPx - 6)
+          const localCyPx = cyPx - siteRect.top
+          siteShell.style.clipPath = `ellipse(${innerRx.toFixed(1)}px ${innerRy.toFixed(1)}px at ${cxPx.toFixed(1)}px ${localCyPx.toFixed(1)}px)`
+          siteShell.style.opacity = String(Math.min(1, (progress - 0.14) / 0.35))
+          const interactive = progress > 0.55
+          siteShell.style.pointerEvents = interactive ? 'auto' : 'none'
+          siteShell.inert = !interactive
+        }
       }
 
       // Keep WebGPU title & CTA at full luminosity so the black hole event horizon physically
@@ -140,17 +170,16 @@ export function BridgeHero({
         ctaStageRef.current.ariaHidden = ctaHidden ? 'true' : null
       }
 
-      // Pause the hero WebGPU renderer once completely inside the black hole void (0% GPU while reading the site).
-      const shouldPause = progress >= 0.99
+      // Pause the hero WebGPU renderer when reading inside the pitch-black event horizon (0% GPU),
+      // and wake it seamlessly for the hero entry and the bottom starry-sky exit.
+      const shouldPause = progress >= 0.99 && exitProgress <= 0.001
       const pauseChanged = scrollPausedRef.current !== shouldPause
       if (pauseChanged) {
         scrollPausedRef.current = shouldPause
         rendererRef.current?.setPaused(leavingRef.current || openingRef.current || shouldPause)
       }
-      // Under prefers-reduced-motion, the renderer stops scheduling animation frames once settled,
-      // so explicitly request a frame whenever scroll progress moves (including the last visible frame).
       if (
-        Math.abs(progress - prevProgress) > 1e-4 &&
+        (Math.abs(progress - prevProgress) > 1e-4 || Math.abs(exitProgress - prevExit) > 1e-4) &&
         !leavingRef.current &&
         !openingRef.current &&
         (!shouldPause || pauseChanged)
@@ -181,6 +210,8 @@ export function BridgeHero({
     let earthTarget: Coordinates = { latitude: 30, longitude: 88 }
     let currentAspect = Math.max(0.55, canvas.clientWidth / Math.max(1, canvas.clientHeight))
     let currentBodies: SolarBodies = buildBridgeBodies(currentAspect, earthTarget)
+    const skyOnlyBodies: SolarBodies = buildSkyOnlyBodies()
+    let showingSkyOnly = false
     let renderer: SurfaceRenderer | undefined
     let overlay: BridgeOverlay | undefined
     let titleOverlay: ConstellationTitleOverlay | undefined
@@ -337,14 +368,29 @@ export function BridgeHero({
               imagery: false,
             },
             frame: (aspect, timeSeconds) => {
+              const inExit = exitProgressRef.current > 0.001
               if (Math.abs(aspect - currentAspect) > 0.004) {
                 currentAspect = aspect
                 currentBodies = buildBridgeBodies(aspect, earthTarget)
                 const solar = renderer?.solarScene
-                if (solar) solar.bodies = currentBodies
+                if (solar && !inExit) solar.bodies = currentBodies
+              }
+              if (inExit !== showingSkyOnly) {
+                showingSkyOnly = inExit
+                const solar = renderer?.solarScene
+                if (solar) solar.bodies = inExit ? skyOnlyBodies : currentBodies
               }
               pointerSmooth.x += (pointerTarget.x - pointerSmooth.x) * 0.06
               pointerSmooth.y += (pointerTarget.y - pointerSmooth.y) * 0.06
+              if (inExit) {
+                return buildExitSkyFrame(
+                  aspect,
+                  timeSeconds,
+                  pointerSmooth,
+                  reducedMotion.matches,
+                  exitProgressRef.current,
+                )
+              }
               return buildBridgeFrame(
                 aspect,
                 timeSeconds,
@@ -356,6 +402,7 @@ export function BridgeHero({
             prepareOverlay: (encoder, frame, width, height, ratio, timeSeconds) => {
               const canvasRect = cachedCanvasRect
               if (canvasRect.width <= 1 || canvasRect.height <= 1) return
+              if (scrollProgressRef.current >= 0.96 || exitProgressRef.current > 0.001) return
               const scaleX = width / canvasRect.width
               const scaleY = height / canvasRect.height
               const bhGeom = computeBlackHoleGeometry(scrollProgressRef.current, width / Math.max(1, height))
@@ -391,6 +438,7 @@ export function BridgeHero({
               prepareSkyOverlay(ctaOverlay, restCtaBox, ctaStageRef.current)
             },
             drawOverlay: (pass, frame, width, height, ratio, timeSeconds) => {
+              if (scrollProgressRef.current >= 0.96 || exitProgressRef.current > 0.001) return
               if (overlay && scoreReady) {
                 const marsLocal = renderer?.solarScene?.sourcePosition('mars', HERO_MARS_SITE)
                 const endpoints = bridgeEndpoints(currentBodies, earthTarget, marsLocal)
@@ -401,7 +449,12 @@ export function BridgeHero({
             },
             postScene: (encoder, sceneView, width, height, timeSeconds) => {
               if (!blackHoleLens) return null
-              const geom = computeBlackHoleGeometry(scrollProgressRef.current, width / Math.max(1, height))
+              const aspect = width / Math.max(1, height)
+              if (exitProgressRef.current > 0.001) {
+                const exitGeom = computeExitBlackHoleGeometry(exitProgressRef.current, aspect)
+                return blackHoleLens.apply(encoder, sceneView, width, height, timeSeconds, exitGeom)
+              }
+              const geom = computeBlackHoleGeometry(scrollProgressRef.current, aspect)
               return blackHoleLens.apply(encoder, sceneView, width, height, timeSeconds, geom)
             },
           },
@@ -621,14 +674,14 @@ export function BridgeHero({
       data-leaving={leaving ? '' : undefined}
       inert={leaving || opening}
     >
+      <canvas
+        ref={canvasRef}
+        className="bridge-hero-canvas"
+        role="img"
+        aria-label="Mars in the foreground at twilight linked by an illuminated arc across space to its glowing terrain analogue on Earth, above a gravitational lensing horizon."
+      />
       <div ref={trackRef} className="bridge-hero-scroll-track">
         <div ref={stickyRef} className="bridge-hero-sticky">
-          <canvas
-            ref={canvasRef}
-            className="bridge-hero-canvas"
-            role="img"
-            aria-label="Mars in the foreground at twilight linked by an illuminated arc across space to its glowing terrain analogue on Earth, above a gravitational lensing horizon."
-          />
           <HeroTitle
             stageRef={titleStageRef}
             boundsRef={canvasRef}
@@ -729,6 +782,9 @@ export function BridgeHero({
           onOpenWorkspace={onOpenWorkspace}
         />
       </main>
+
+      {/* Bottom runway where the black hole recedes upward, leaving just the Milky Way sky */}
+      <div ref={exitTrackRef} className="bridge-exit-scroll-track" aria-hidden="true" />
     </section>
   )
 }

@@ -6,7 +6,6 @@ import { getPipelineCompileQueue } from '../shader-test/pipeline-queue.ts'
 import { LOUPE_TEXTURE_SIZE } from '../shader-test/postprocess.ts'
 import fullscreenWgsl from '../shader-test/shaders/fullscreen.wgsl?raw'
 import { PlanetTerrainRenderer, type PlanetPickingMesh } from './planetTerrain.ts'
-import type { PlanetTilePackLoader } from './planetTiles.ts'
 import solarAtmoCoreWgsl from './shaders/solar-atmo-core.wgsl?raw'
 import solarAtmoMotionWgsl from './shaders/solar-atmo-motion.wgsl?raw'
 import solarAtmoWgsl from './shaders/solar-atmo.wgsl?raw'
@@ -381,7 +380,6 @@ export class SolarScene {
     camera: SolarCamera | undefined,
     assetUrl: WorkspaceAssets['url'],
     terrainLoader?: TerrainLoader,
-    loadPlanetTilePack?: PlanetTilePackLoader,
     options?: SolarSceneOptions,
   ) {
     const pipelines = await getSolarPipelines(device)
@@ -394,7 +392,6 @@ export class SolarScene {
       camera ?? new SolarCamera(),
       assetUrl,
       terrainLoader,
-      loadPlanetTilePack,
       options,
     )
   }
@@ -408,7 +405,6 @@ export class SolarScene {
     readonly camera: SolarCamera,
     private readonly assetUrl: WorkspaceAssets['url'],
     private readonly terrainLoader?: TerrainLoader,
-    private readonly loadPlanetTilePack?: PlanetTilePackLoader,
     private readonly sceneOptions?: SolarSceneOptions,
   ) {
     const options = sceneOptions
@@ -632,7 +628,6 @@ export class SolarScene {
       this.assetUrl,
       this.terrainLoader,
       this.invalidate,
-      this.loadPlanetTilePack,
       this.sceneOptions?.albedoMaxWidths,
       priorityBody,
       renderer => {

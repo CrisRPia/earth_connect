@@ -14,7 +14,6 @@ export type LogoWorkerInMessage =
   | { type: 'layout'; layout: LogoLayoutRect }
   | { type: 'pointer'; x: number | null; y: number | null }
   | { type: 'reducedMotion'; value: boolean }
-  | { type: 'destroy' }
 
 export type LogoWorkerOutMessage = { type: 'ready' } | { type: 'error'; message: string }
 
@@ -107,8 +106,5 @@ globalThis.onmessage = (event: MessageEvent<LogoWorkerInMessage>) => {
       raf = 0
     }
     scheduleFrame()
-  } else if (msg.type === 'destroy') {
-    cleanup()
-    globalThis.close()
   }
 }

@@ -782,69 +782,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 }
 `
 
-// Pass A of directional LOLA destriper: soft-clamped horizontal high-pass (isolates narrow N-S tracks
-// without letting steep crater rims create vertical halos).
-const DESTRIPE_HP_X_WGSL = /* wgsl */ `
-struct DestripeParams {
-  radius: i32,
-  tileSize: i32,
-  clampM: f32,
-  _pad0: f32,
-}
-@group(0) @binding(0) var heightM: texture_2d<f32>;
-@group(0) @binding(1) var hpOut: texture_storage_2d<r32float, write>;
-@group(0) @binding(2) var<uniform> p: DestripeParams;
-
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
-  let x = i32(gid.x);
-  let y = i32(gid.y);
-  if (x >= p.tileSize || y >= p.tileSize) { return; }
-  let maxI = p.tileSize - 1;
-  let c = textureLoad(heightM, vec2i(x, y), 0).r;
-  var sum = 0.0;
-  for (var dx = -p.radius; dx <= p.radius; dx++) {
-    sum += textureLoad(heightM, vec2i(clamp(x + dx, 0, maxI), y), 0).r;
-  }
-  let hp = c - sum / f32(2 * p.radius + 1);
-  let clamped = p.clampM * tanh(hp / max(p.clampM, 1e-3));
-  textureStore(hpOut, vec2i(x, y), vec4f(clamped, 0.0, 0.0, 0.0));
-}
-`
-
-// Pass B of directional LOLA destriper: subtract vertical column mean of clamped horizontal high-pass.
-const DESTRIPE_SUB_Y_WGSL = /* wgsl */ `
-struct DestripeParams {
-  radius: i32,
-  tileSize: i32,
-  clampM: f32,
-  _pad0: f32,
-}
-@group(0) @binding(0) var heightM: texture_2d<f32>;
-@group(0) @binding(1) var hpIn: texture_2d<f32>;
-@group(0) @binding(2) var cleanOut: texture_storage_2d<r32float, write>;
-@group(0) @binding(3) var<uniform> p: DestripeParams;
-
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
-  let x = i32(gid.x);
-  let y = i32(gid.y);
-  if (x >= p.tileSize || y >= p.tileSize) { return; }
-  let maxI = p.tileSize - 1;
-  var sum = 0.0;
-  for (var dy = -p.radius; dy <= p.radius; dy++) {
-    sum += textureLoad(hpIn, vec2i(x, clamp(y + dy, 0, maxI)), 0).r;
-  }
-  let stripe = sum / f32(2 * p.radius + 1);
-  // Smoothly taper destripe subtraction to 0 at tile edges so horizontal/vertical clamp windows
-  // never diverge across adjacent tile seams (GUTTER = 2).
-  let edgeX = smoothstep(2.0, 10.0, f32(min(x, maxI - x)));
-  let edgeY = smoothstep(2.0, 16.0, f32(min(y, maxI - y)));
-  let clean = textureLoad(heightM, vec2i(x, y), 0).r - stripe * edgeX * edgeY;
-  textureStore(cleanOut, vec2i(x, y), vec4f(clean, 0.0, 0.0, 0.0));
-}
-`
-
 const HEIGHT_METERS_TO_NORMAL_WGSL = /* wgsl */ `
 struct HeightNormalParams {
   relief: f32,
@@ -904,16 +841,12 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 type DeferredHeightPipelines = {
   unpackU16: DeferredComputePipeline
   unpackF32: DeferredComputePipeline
-  destripeHpX: DeferredComputePipeline
-  destripeSubY: DeferredComputePipeline
   toNormal: DeferredComputePipeline
 }
 
 type HeightPipelines = {
   unpackU16: GPUComputePipeline
   unpackF32: GPUComputePipeline
-  destripeHpX: GPUComputePipeline
-  destripeSubY: GPUComputePipeline
   toNormal: GPUComputePipeline
 }
 
@@ -934,8 +867,6 @@ export function warmHeightPipelines(device: GPUDevice): DeferredHeightPipelines 
       unpackU16: reg(16, 'ECV3 unpack r16uint height', UNPACK_U16_WGSL),
       toNormal: reg(17, 'ECV3 height-meters to normal', HEIGHT_METERS_TO_NORMAL_WGSL),
       unpackF32: reg(72, 'ECV3 unpack f32 height', UNPACK_F32_WGSL),
-      destripeHpX: reg(73, 'ECV3 LOLA destripe hpX', DESTRIPE_HP_X_WGSL),
-      destripeSubY: reg(74, 'ECV3 LOLA destripe subY', DESTRIPE_SUB_Y_WGSL),
     }
     deferredHeightPipelinesCache.set(device, handles)
   }
@@ -947,17 +878,13 @@ function getHeightPipelines(device: GPUDevice): HeightPipelines {
   return {
     unpackU16: handles.unpackU16.get(),
     unpackF32: handles.unpackF32.get(),
-    destripeHpX: handles.destripeHpX.get(),
-    destripeSubY: handles.destripeSubY.get(),
     toNormal: handles.toNormal.get(),
   }
 }
 
 /**
  * Reusable GPU compute converter: unpacks a true 10-bit r16uint height plane (or fallback
- * ImageBitmap) into meters, optionally runs a two-scale directional notch destriper to remove
- * LOLA polar-orbit laser tracks on the Moon without blurring craters, and emits a physically
- * scaled, seam-free 512x512 tangent-space normal map in ~0.12 ms.
+ * ImageBitmap) into meters and emits a physically scaled, seam-free 512x512 tangent-space normal map.
  */
 export class HeightToNormalEncoder {
   private readonly device: GPUDevice
@@ -966,18 +893,11 @@ export class HeightToNormalEncoder {
   private readonly heightU16Scratch: GPUTexture
   private readonly heightF32Scratch: GPUTexture
   private readonly workA: GPUTexture
-  private readonly workB: GPUTexture
-  private readonly workC: GPUTexture
   private readonly normalScratch: GPUTexture
   private readonly unpackParamBuffer: GPUBuffer
   private readonly normalParamBuffer: GPUBuffer
-  private readonly destripeParamBuffer: GPUBuffer
   private readonly unpackU16BG: GPUBindGroup
   private readonly unpackF32BG: GPUBindGroup
-  private readonly hpX1BG: GPUBindGroup
-  private readonly subY1BG: GPUBindGroup
-  private readonly hpX2BG: GPUBindGroup
-  private readonly subY2BG: GPUBindGroup
   private readonly toNormalBG: GPUBindGroup
   private readonly unpackData = new ArrayBuffer(16)
   private readonly unpackF32 = new Float32Array(this.unpackData)
@@ -1003,16 +923,12 @@ export class HeightToNormalEncoder {
       format: 'rgba16float',
       usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
     })
-    const makeWork = (label: string) =>
-      device.createTexture({
-        label,
-        size: [tileSize, tileSize],
-        format: 'r32float',
-        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-      })
-    this.workA = makeWork('ECV3 height meters workA')
-    this.workB = makeWork('ECV3 destripe hp scratch')
-    this.workC = makeWork('ECV3 height meters workC')
+    this.workA = device.createTexture({
+      label: 'ECV3 height meters workA',
+      size: [tileSize, tileSize],
+      format: 'r32float',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    })
     this.normalScratch = device.createTexture({
       label: 'ECV3 derived normal scratch',
       size: [tileSize, tileSize],
@@ -1030,32 +946,7 @@ export class HeightToNormalEncoder {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     })
 
-    // Static two-scale LOLA destripe params (4 uniform slots aligned to minUniformBufferOffsetAlignment).
-    const stride = Math.max(256, device.limits.minUniformBufferOffsetAlignment)
-    this.destripeParamBuffer = device.createBuffer({
-      label: 'ECV3 LOLA destripe params',
-      size: stride * 4,
-      usage: GPUBufferUsage.UNIFORM,
-      mappedAtCreation: true,
-    })
-    const mapped = this.destripeParamBuffer.getMappedRange()
-    const writeSlot = (slot: number, radius: number, clampM: number) => {
-      const i32 = new Int32Array(mapped, slot * stride, 4)
-      const f32 = new Float32Array(mapped, slot * stride, 4)
-      i32[0] = radius
-      i32[1] = tileSize
-      f32[2] = clampM
-      f32[3] = 0
-    }
-    writeSlot(0, 6, 18.0) // Scale 1 hpX: catches 4-10px track steps
-    writeSlot(1, 20, 18.0) // Scale 1 subY: 41px vertical track window
-    writeSlot(2, 3, 10.0) // Scale 2 hpX: catches fine 1-3px laser scratches
-    writeSlot(3, 12, 10.0) // Scale 2 subY: 25px vertical track window
-    this.destripeParamBuffer.unmap()
-
     const vA = this.workA.createView()
-    const vB = this.workB.createView()
-    const vC = this.workC.createView()
 
     this.unpackU16BG = device.createBindGroup({
       layout: this.pipelines.unpackU16.getBindGroupLayout(0),
@@ -1071,40 +962,6 @@ export class HeightToNormalEncoder {
         { binding: 0, resource: this.heightF32Scratch.createView() },
         { binding: 1, resource: vA },
         { binding: 2, resource: { buffer: this.unpackParamBuffer } },
-      ],
-    })
-    this.hpX1BG = device.createBindGroup({
-      layout: this.pipelines.destripeHpX.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: vA },
-        { binding: 1, resource: vB },
-        { binding: 2, resource: { buffer: this.destripeParamBuffer, offset: 0, size: 16 } },
-      ],
-    })
-    this.subY1BG = device.createBindGroup({
-      layout: this.pipelines.destripeSubY.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: vA },
-        { binding: 1, resource: vB },
-        { binding: 2, resource: vC },
-        { binding: 3, resource: { buffer: this.destripeParamBuffer, offset: stride, size: 16 } },
-      ],
-    })
-    this.hpX2BG = device.createBindGroup({
-      layout: this.pipelines.destripeHpX.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: vC },
-        { binding: 1, resource: vB },
-        { binding: 2, resource: { buffer: this.destripeParamBuffer, offset: stride * 2, size: 16 } },
-      ],
-    })
-    this.subY2BG = device.createBindGroup({
-      layout: this.pipelines.destripeSubY.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: vC },
-        { binding: 1, resource: vB },
-        { binding: 2, resource: vA },
-        { binding: 3, resource: { buffer: this.destripeParamBuffer, offset: stride * 3, size: 16 } },
       ],
     })
     this.toNormalBG = device.createBindGroup({
@@ -1128,35 +985,8 @@ export class HeightToNormalEncoder {
     cols: number,
     rows: number,
     ty: number,
-    destripe: boolean,
   ) {
     const wg = Math.ceil(this.tileSize / 8)
-    if (destripe) {
-      const p1 = encoder.beginComputePass({ label: 'ECV3 LOLA destripe scale1 hpX' })
-      p1.setPipeline(this.pipelines.destripeHpX)
-      p1.setBindGroup(0, this.hpX1BG)
-      p1.dispatchWorkgroups(wg, wg)
-      p1.end()
-
-      const p2 = encoder.beginComputePass({ label: 'ECV3 LOLA destripe scale1 subY' })
-      p2.setPipeline(this.pipelines.destripeSubY)
-      p2.setBindGroup(0, this.subY1BG)
-      p2.dispatchWorkgroups(wg, wg)
-      p2.end()
-
-      const p3 = encoder.beginComputePass({ label: 'ECV3 LOLA destripe scale2 hpX' })
-      p3.setPipeline(this.pipelines.destripeHpX)
-      p3.setBindGroup(0, this.hpX2BG)
-      p3.dispatchWorkgroups(wg, wg)
-      p3.end()
-
-      const p4 = encoder.beginComputePass({ label: 'ECV3 LOLA destripe scale2 subY' })
-      p4.setPipeline(this.pipelines.destripeSubY)
-      p4.setBindGroup(0, this.subY2BG)
-      p4.dispatchWorkgroups(wg, wg)
-      p4.end()
-    }
-
     const totalY = rows * VIRTUAL_TILE_INNER
     const totalX = cols * VIRTUAL_TILE_INNER
     const dLatPerPx = Math.PI / totalY
@@ -1188,7 +1018,6 @@ export class HeightToNormalEncoder {
     cols: number,
     rows: number,
     ty: number,
-    destripe = false,
   ) {
     if (this.destroyed) return
     this.device.queue.writeTexture(
@@ -1210,7 +1039,7 @@ export class HeightToNormalEncoder {
     pu.dispatchWorkgroups(wg, wg)
     pu.end()
 
-    this.runTail(encoder, relief, radiusMeters, cols, rows, ty, destripe)
+    this.runTail(encoder, relief, radiusMeters, cols, rows, ty)
   }
 
   /** Fallback path when WebCodecs VideoDecoder is unavailable. */
@@ -1223,7 +1052,6 @@ export class HeightToNormalEncoder {
     cols: number,
     rows: number,
     ty: number,
-    destripe = false,
   ) {
     if (this.destroyed) return
     this.device.queue.copyExternalImageToTexture({ source: heightBitmap }, { texture: this.heightF32Scratch }, [
@@ -1243,7 +1071,7 @@ export class HeightToNormalEncoder {
     pu.dispatchWorkgroups(wg, wg)
     pu.end()
 
-    this.runTail(encoder, relief, radiusMeters, cols, rows, ty, destripe)
+    this.runTail(encoder, relief, radiusMeters, cols, rows, ty)
   }
 
   destroy() {
@@ -1252,11 +1080,8 @@ export class HeightToNormalEncoder {
     this.heightU16Scratch.destroy()
     this.heightF32Scratch.destroy()
     this.workA.destroy()
-    this.workB.destroy()
-    this.workC.destroy()
     this.normalScratch.destroy()
     this.unpackParamBuffer.destroy()
     this.normalParamBuffer.destroy()
-    this.destripeParamBuffer.destroy()
   }
 }

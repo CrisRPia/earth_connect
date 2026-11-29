@@ -8,9 +8,7 @@ import { ScoreShaderError } from '../earth-score/custom-shader.ts'
 import { friendlyApiError } from '../earthIndexApi.ts'
 import type { BodyId } from '../explorerData.ts'
 import { SurfaceRenderer } from '../shader-test/renderer.ts'
-import { earthTilePath } from '../shader-test/earth-tiles.ts'
-import { planetTilePath, type PlanetTileBody } from './planetTiles.ts'
-import { loadWorkspaceTilePack, scoreManifestUrl, type WorkspaceAssets } from './workspaceAssets.ts'
+import { scoreManifestUrl, type WorkspaceAssets } from './workspaceAssets.ts'
 import type { SolarFocus } from './solarCamera.ts'
 import { SolarScene } from './solarScene.ts'
 import { canonicalPoint, coordinatesValid, pointKey } from './planetaryPointCache.ts'
@@ -328,7 +326,6 @@ export function useEarthWorkspace(
         delete canvas!.dataset.scoreName
         delete canvas!.dataset.source
         delete canvas!.dataset.frameSource
-        const loadTilePack = (path: string, signal: AbortSignal) => loadWorkspaceTilePack(assets, path, signal)
         const instance = await SurfaceRenderer.create(
           canvas!,
           (selection, score) => {
@@ -353,13 +350,10 @@ export function useEarthWorkspace(
               createScene: SolarScene.create,
               assetUrl: assets.url,
               loadTerrain: shared.acquireTerrain,
-              loadPlanetTilePack: (body: PlanetTileBody, packId: number, signal: AbortSignal) =>
-                loadTilePack(planetTilePath(body, packId), signal),
               onSourcePick: (body, point) => reportSourcePick(body, point),
             },
             assets: assets.url,
             loadTerrain: shared.acquireTerrain,
-            loadEarthTilePack: (packId, signal) => loadTilePack(earthTilePath(packId), signal),
             onDevice: prepareWorld,
             initialView,
           },

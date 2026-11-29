@@ -33,6 +33,7 @@
 .bridge-hero-sticky {
   position: sticky;
   top: 0;
+  z-index: 1;
   display: grid;
   align-items: start;
   height: 100svh;
@@ -49,12 +50,20 @@
 }
 
 .bridge-hero-canvas {
-  position: absolute;
+  position: fixed;
   z-index: 0;
   inset: 0;
   width: 100%;
   height: 100%;
   display: block;
+  pointer-events: none;
+}
+
+.bridge-exit-scroll-track {
+  position: relative;
+  z-index: 1;
+  height: 155svh;
+  pointer-events: none;
 }
 
 .bridge-hero-copy {
@@ -230,7 +239,7 @@
   margin-top: -100svh;
   min-height: 110svh;
   padding: clamp(5rem, 12svh, 8.5rem) clamp(1.5rem, 5.5vw, 5rem) clamp(5rem, 11svh, 8.5rem);
-  background: #000000;
+  background: transparent;
   will-change: clip-path, opacity;
 }
 
@@ -705,11 +714,15 @@
 /* ---------- Equal Six-Person Crew Carousel & Quiet Colophon ---------- */
 
 .credits-section {
+  position: relative;
+  z-index: 0;
   display: grid;
   gap: clamp(1.8rem, 4svh, 2.8rem);
 }
 
 .crew-top-bar {
+  position: relative;
+  z-index: 1;
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
@@ -795,16 +808,60 @@
   position: relative;
   width: 100%;
   height: clamp(30rem, 62svh, 39rem);
+  display: grid;
+  place-items: center;
+  overflow: visible;
+  pointer-events: none;
+  user-select: none;
 }
 
-.crew-astronaut-canvas {
+.crew-portrait-canvas {
   display: block;
-  width: 100%;
-  height: 100%;
-  background: transparent;
+  width: min(100%, clamp(26rem, 58svh, 37rem));
+  height: auto;
+  aspect-ratio: 1 / 1;
+  object-fit: contain;
+}
+
+.crew-floating-prop {
+  position: absolute;
+  top: clamp(-2.2rem, -2.5svh, -0.5rem);
+  left: clamp(-6.8rem, -9vw, -1.8rem);
+  width: clamp(11.5rem, 23vw, 17.5rem);
+  height: auto;
+  z-index: 2;
+  mix-blend-mode: lighten;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 340ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: crew-prop-float 5.8s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.crew-floating-prop[data-active="true"] {
+  opacity: 1;
+}
+
+@keyframes crew-prop-float {
+  0%,
+  100% {
+    transform: translate3d(-4px, -7px, 0) rotate(-3.2deg);
+  }
+  50% {
+    transform: translate3d(5px, 6px, 0) rotate(2.6deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .crew-floating-prop {
+    animation: none;
+    transform: none;
+  }
 }
 
 .crew-bio-col {
+  position: relative;
+  z-index: 1;
   display: grid;
   gap: 0.85rem;
   align-content: center;
@@ -894,6 +951,8 @@
 }
 
 .credits-colophon {
+  position: relative;
+  z-index: 1;
   margin-top: 1.2rem;
   display: grid;
   gap: 0.45rem;
@@ -923,6 +982,11 @@
   }
   .crew-visual-col {
     height: clamp(22rem, 52svh, 28rem);
+  }
+  .crew-floating-prop {
+    top: -0.5rem;
+    left: 0;
+    width: clamp(8.5rem, 32vw, 12rem);
   }
   .copilot-trace {
     padding-left: 1rem;

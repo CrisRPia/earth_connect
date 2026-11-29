@@ -47,7 +47,7 @@ import {
   reassembleEcv3AvifBlob,
   unpackEcv3HeightBounds,
 } from '../src/shader-test/ecv3.ts'
-import { toPackHandle } from '../src/shader-test/virtual-tiles.ts'
+import { paintTilePageTable, toPackHandle } from '../src/shader-test/virtual-tiles.ts'
 import { PipelineCompileQueue } from '../src/shader-test/pipeline-queue.ts'
 import { contourDetail } from '../src/shader-test/contours.ts'
 import { CELL, MISSING, RADIUS, SIZE, cellAddress, tileRow, tileX, worldTiles } from '../src/shader-test/world-grid.ts'
@@ -63,13 +63,6 @@ import {
 import { computedScoreLayout } from '../src/shader-test/computed-score-layout.ts'
 import { createLayout } from '../src/earth-score/layout.ts'
 import { parseManifest } from '../src/earth-score/manifest.ts'
-import {
-  paintTilePageTable,
-  parseTilePackHeader,
-  parseTilePackIndex,
-  planetTileKey,
-  tileKey,
-} from '../src/shader-test/virtual-tiles.ts'
 
 const camera: Camera = { yaw: 0, pitch: 0, distance: 6, aspect: 1.5 }
 const mesh = createMesh()
@@ -765,29 +758,7 @@ test('solar time uses the UTC instant, moves westward with time and rejects inva
   assert.throws(() => solarPosition(new Date(NaN)), /Invalid solar timestamp/)
 })
 
-test('ECVT1 virtual tile pack headers and indices parse cleanly and reject invalid payloads', () => {
-  const buf = new ArrayBuffer(16 + 2 * 12)
-  const view = new DataView(buf)
-  view.setUint32(0, 0x54564345, true) // 'ECVT'
-  view.setUint32(4, 1, true)
-  view.setUint32(8, 3, true)
-  view.setUint32(12, 2, true)
-  const k0 = tileKey(0, 20, 10)
-  const k1 = tileKey(2, 140, 58)
-  view.setUint32(16, k0, true)
-  view.setUint32(20, 40, true)
-  view.setUint32(24, 12345, true)
-  view.setUint32(28, k1, true)
-  view.setUint32(32, 12385, true)
-  view.setUint32(36, 23456, true)
-
-  const header = parseTilePackHeader(buf.slice(0, 16))
-  assert.deepEqual(header, { packId: 3, count: 2 })
-  const idx = parseTilePackIndex(buf.slice(16), header!.packId, header!.count)
-  assert.deepEqual(idx.get(k0), { packId: 3, offset: 40, length: 12345 })
-  assert.deepEqual(idx.get(k1), { packId: 3, offset: 12385, length: 23456 })
-  assert.notEqual(planetTileKey(0, 1, 5, 3), planetTileKey(1, 1, 5, 3))
-
+test('paintTilePageTable paints finest resident tiles and preserves coarser fallback slots', () => {
   const page = new Uint8Array(4 * 2 * 4)
   paintTilePageTable(page, 4, 2, [
     { level: 0, tx: 0, ty: 0 },
@@ -795,10 +766,6 @@ test('ECVT1 virtual tile pack headers and indices parse cleanly and reject inval
   ])
   assert.deepEqual([...page.slice(0, 4)], [0, 0, 255, 255])
   assert.deepEqual([...page.slice(4, 8)], [1, 1, 0, 0])
-
-  view.setUint32(0, 0xdeadbeef, true)
-  assert.equal(parseTilePackHeader(buf.slice(0, 16)), null)
-  assert.equal(parseTilePackHeader(new ArrayBuffer(8)), null)
 })
 
 test('ECV3 pack headers, shared AVIF templates, height bounds, and OBU reassembly round-trip cleanly', async () => {

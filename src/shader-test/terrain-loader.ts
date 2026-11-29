@@ -20,11 +20,8 @@ async function prepareTerrainOnMainThread<F extends TerrainPackFormat>(
   signal: AbortSignal,
   skipMipmaps: boolean,
 ): Promise<PreparedTerrain<F>> {
-  const { decompressTerrainEct2Wasm, decompressZstd } = await import('../earth-score/decode.ts')
-  return prepareTerrainData(url, format, signal, decompressZstd, {
-    skipMipmaps,
-    decodeEct2Wasm: decompressTerrainEct2Wasm,
-  })
+  const { decompressTerrainEct2Wasm } = await import('../earth-score/decode.ts')
+  return prepareTerrainData(url, format, signal, decompressTerrainEct2Wasm, { skipMipmaps })
 }
 
 /** Decode terrain off the main thread; mipmap pyramids are built on the GPU when supported. */

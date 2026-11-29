@@ -5,11 +5,6 @@ export type Terrain = {
   stride?: 2 | 4
   polarSmoothed?: boolean
 }
-type TerrainZstdDecompressor = (
-  frame: ArrayBuffer,
-  outputBytes: number,
-  signal?: AbortSignal,
-) => Promise<Uint8Array<ArrayBuffer>>
 export type TerrainEct2WasmDecoder = (
   frame: ArrayBuffer,
   width: number,
@@ -55,71 +50,6 @@ export function packRg8Levels(
     }
     return { data, width, height }
   })
-}
-
-// Low-memory rg8unorm mip builder for offline-smoothed ECT2 DEMs: reuses level 0's
-// packed 2-byte pixels directly without allocating a 128 MiB Float32Array at full 8K.
-export function packRg8PyramidDirect(terrain: Terrain): PackedTerrainLevel<Uint8Array<ArrayBuffer>>[] {
-  if ((terrain.stride ?? 4) !== 2 || !terrain.polarSmoothed) {
-    return packRg8Levels(elevationPyramid(terrain, true))
-  }
-  let width = terrain.width,
-    height = terrain.height
-  const level0 = new Uint8Array(
-    terrain.pixels.buffer as ArrayBuffer,
-    terrain.pixels.byteOffset,
-    terrain.pixels.byteLength,
-  )
-  const levels: PackedTerrainLevel<Uint8Array<ArrayBuffer>>[] = [{ data: level0, width, height }]
-  let prev = level0
-  while (width > 1 || height > 1) {
-    const w = Math.max(1, width >> 1),
-      h = Math.max(1, height >> 1)
-    const next = new Uint8Array(w * h * 2)
-    for (let y = 0; y < h; y++) {
-      const sy0 = Math.floor((y * height) / h),
-        sy1 = Math.floor(((y + 1) * height) / h)
-      for (let x = 0; x < w; x++) {
-        const sx0 = Math.floor((x * width) / w),
-          sx1 = Math.floor(((x + 1) * width) / w)
-        let sum = 0,
-          count = 0
-        for (let sy = sy0; sy < sy1; sy++) {
-          const rowOff = sy * width
-          for (let sx = sx0; sx < sx1; sx++) {
-            const i = (rowOff + sx) * 2
-            sum += prev[i] * 256 + prev[i + 1]
-            count++
-          }
-        }
-        const code = Math.max(0, Math.min(65535, Math.round(sum / count)))
-        const o = (y * w + x) * 2
-        next[o] = code >> 8
-        next[o + 1] = code & 255
-      }
-    }
-    // Close polar rows to their average code.
-    for (const row of new Set([0, h - 1])) {
-      let sum = 0
-      for (let x = 0; x < w; x++) {
-        const i = (row * w + x) * 2
-        sum += next[i] * 256 + next[i + 1]
-      }
-      const code = Math.max(0, Math.min(65535, Math.round(sum / w)))
-      const hi = code >> 8,
-        lo = code & 255
-      for (let x = 0; x < w; x++) {
-        const i = (row * w + x) * 2
-        next[i] = hi
-        next[i + 1] = lo
-      }
-    }
-    levels.push({ data: next, width: w, height: h })
-    prev = next
-    width = w
-    height = h
-  }
-  return levels
 }
 
 // ECT1: magic, uint32 little-endian width/height, then packed RGBA data bytes.
@@ -193,9 +123,8 @@ export function decodeTerrainEct2Payload(width: number, height: number, flags: n
 
 export async function decodeTerrainEct2(
   buffer: ArrayBuffer,
-  decompress: TerrainZstdDecompressor,
+  decodeEct2Wasm: TerrainEct2WasmDecoder,
   signal?: AbortSignal,
-  decodeEct2Wasm?: TerrainEct2WasmDecoder,
 ): Promise<Terrain> {
   const view = new DataView(buffer)
   if (buffer.byteLength < 16 || view.getUint32(0) !== 0x45435432) throw new Error('Invalid ECT2 terrain header.')
@@ -203,21 +132,14 @@ export async function decodeTerrainEct2(
     height = view.getUint32(8, true),
     flags = view.getUint32(12, true)
   if (!width || !height || width > 16384 || height > 16384) throw new Error('Invalid ECT2 terrain dimensions.')
-  const frame = buffer.slice(16)
-  if (decodeEct2Wasm) {
-    const pixels = await decodeEct2Wasm(frame, width, height, flags, signal)
-    const stride: 2 | 4 = flags & 4 ? 4 : 2
-    return { pixels, width, height, stride, polarSmoothed: Boolean(flags & 2) }
-  }
-  const payloadStride = flags & 4 ? 3 : 2
-  const payload = await decompress(frame, width * height * payloadStride, signal)
-  return decodeTerrainEct2Payload(width, height, flags, payload)
+  const pixels = await decodeEct2Wasm(buffer.slice(16), width, height, flags, signal)
+  const stride: 2 | 4 = flags & 4 ? 4 : 2
+  return { pixels, width, height, stride, polarSmoothed: Boolean(flags & 2) }
 }
 
 export async function loadTerrain(
   url: string,
   signal: AbortSignal,
-  decompress?: TerrainZstdDecompressor,
   decodeEct2Wasm?: TerrainEct2WasmDecoder,
 ): Promise<Terrain> {
   const response = await fetch(url, { signal })
@@ -225,8 +147,8 @@ export async function loadTerrain(
   const raw = await response.arrayBuffer()
   signal.throwIfAborted()
   if (raw.byteLength >= 16 && new DataView(raw).getUint32(0) === 0x45435432) {
-    if (!decompress && !decodeEct2Wasm) throw new Error('Zstd decompressor is required for ECT2 terrain.')
-    return decodeTerrainEct2(raw, decompress!, signal, decodeEct2Wasm)
+    if (!decodeEct2Wasm) throw new Error('WASM decoder is required for ECT2 terrain.')
+    return decodeTerrainEct2(raw, decodeEct2Wasm, signal)
   }
   const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip'))
   return decodeTerrain(await new Response(stream).arrayBuffer())
@@ -348,20 +270,6 @@ function downsampleTerrainLevel(
   return { values: next, coast: nextCoast, width: w, height: h }
 }
 
-function packRg32FloatLevel(
-  values: Float32Array,
-  coast: Float32Array,
-  width: number,
-  height: number,
-): PackedTerrainLevel<Float32Array<ArrayBuffer>> {
-  const data = new Float32Array(values.length * 2)
-  for (let i = 0; i < values.length; i++) {
-    data[i * 2] = values[i]
-    data[i * 2 + 1] = coast[i] ?? 0
-  }
-  return { data, width, height }
-}
-
 function initTerrainBaseLevel(terrain: Terrain, isotropicPoles: boolean) {
   const width = terrain.width
   const height = terrain.height
@@ -402,44 +310,18 @@ export function elevationPyramid(terrain: Terrain, isotropicPoles = false) {
   return levels
 }
 
-/**
- * Incrementally build and interleave the RG32 float mip pyramid so only the
- * current level's scratch arrays remain live while generating the next level.
- */
-export function packRg32FloatPyramidDirect(
-  terrain: Terrain,
-  isotropicPoles = false,
-): PackedTerrainLevel<Float32Array<ArrayBuffer>>[] {
-  const base = initTerrainBaseLevel(terrain, isotropicPoles)
-  const { hasCoast, smoothRuntime } = base
-  let { values, coast, width, height } = base
-  const packed: PackedTerrainLevel<Float32Array<ArrayBuffer>>[] = [packRg32FloatLevel(values, coast, width, height)]
-  while (width > 1 || height > 1) {
-    const next = downsampleTerrainLevel(values, coast, width, height, hasCoast)
-    if (smoothRuntime) smoothPolarLongitudes(next.values, next.width, next.height)
-    closePoles(next.values, next.width, next.height)
-    closePoles(next.coast, next.width, next.height)
-    packed.push(packRg32FloatLevel(next.values, next.coast, next.width, next.height))
-    values = next.values
-    coast = next.coast
-    width = next.width
-    height = next.height
-  }
-  return packed
-}
-
 export async function prepareTerrainData<F extends TerrainPackFormat>(
   url: string,
   format: F,
   signal: AbortSignal,
-  decompressZstd: TerrainZstdDecompressor,
-  options?: { skipMipmaps?: boolean; decodeEct2Wasm?: TerrainEct2WasmDecoder },
+  decodeEct2Wasm: TerrainEct2WasmDecoder,
+  options?: { skipMipmaps?: boolean },
 ): Promise<{
   terrain: Terrain
   poles: [number, number]
   levels: PackedTerrainLevel<F extends 'rg32float' ? Float32Array<ArrayBuffer> : Uint8Array<ArrayBuffer>>[] | null
 }> {
-  const terrain = await loadTerrain(url, signal, decompressZstd, options?.decodeEct2Wasm)
+  const terrain = await loadTerrain(url, signal, decodeEct2Wasm)
   signal.throwIfAborted()
   const poles = poleElevations(terrain)
   const canBuildOnGpu =
@@ -448,7 +330,9 @@ export async function prepareTerrainData<F extends TerrainPackFormat>(
       (format === 'rg8unorm' && (terrain.stride ?? 4) === 2 && Boolean(terrain.polarSmoothed)))
   if (canBuildOnGpu) return { terrain, poles, levels: null }
   const levels = (
-    format === 'rg8unorm' ? packRg8PyramidDirect(terrain) : packRg32FloatPyramidDirect(terrain, false)
+    format === 'rg8unorm'
+      ? packRg8Levels(elevationPyramid(terrain, true))
+      : packRg32FloatLevels(elevationPyramid(terrain, false))
   ) as PackedTerrainLevel<F extends 'rg32float' ? Float32Array<ArrayBuffer> : Uint8Array<ArrayBuffer>>[]
   return { terrain, poles, levels }
 }

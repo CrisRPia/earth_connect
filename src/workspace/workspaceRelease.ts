@@ -269,7 +269,6 @@ function releaseSource(release: Release, lifetime: AbortSignal) {
     localDevUrlCache
       ? (path, signal) => resolveLocalDevTextureUrl(path, AbortSignal.any([signal, lifetime]))
       : undefined,
-    path => release.files[path]?.sha256,
   )
   lifetime.addEventListener(
     'abort',

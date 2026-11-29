@@ -151,6 +151,62 @@ export function buildBridgeBodies(
   }
 }
 
+/** Park all solar bodies behind the camera for the pure Milky Way sky exit page. */
+export function buildSkyOnlyBodies(): SolarBodies {
+  const parked: Vec3 = camToWorld(0, 0, 500_000_000)
+  const identity: BodyRotation = [
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1],
+  ]
+  const body = (id: BodyId): BodyState => ({
+    center: parked,
+    radius: bodyRadius(id),
+    rotation: identity,
+  })
+  return {
+    sun: body('sun'),
+    mercury: body('mercury'),
+    venus: body('venus'),
+    earth: body('earth'),
+    moon: body('moon'),
+    mars: body('mars'),
+    jupiter: body('jupiter'),
+    saturn: body('saturn'),
+    uranus: body('uranus'),
+    neptune: body('neptune'),
+  }
+}
+
+/** Calm deep-space Milky Way camera for the bottom exit sky page. */
+export function buildExitSkyFrame(
+  aspect: number,
+  timeSeconds: number,
+  pointer: { x: number; y: number },
+  reducedMotion: boolean,
+  exitProgress: number,
+): SolarFrame {
+  const driftX = reducedMotion ? 0 : Math.sin(timeSeconds * 0.14) * 90
+  const driftY = reducedMotion ? 0 : Math.cos(timeSeconds * 0.11) * 50
+  const px = reducedMotion ? 0 : pointer.x * 140
+  const py = reducedMotion ? 0 : pointer.y * 90
+  const ease = exitProgress * exitProgress * (3 - 2 * exitProgress)
+  // Gently tilt to a fresh slice of the Milky Way galactic plane on the far side of the black hole.
+  const yaw = 0.55 + (reducedMotion ? 0 : (driftX + px) * -0.000018)
+  const pitch = 0.22 - (1 - ease) * 0.18 + (reducedMotion ? 0 : (driftY + py) * 0.000018)
+  const back = normalized(add(add(BASE_BASIS.back, scale(BASE_BASIS.right, yaw)), scale(BASE_BASIS.up, -pitch)))
+  const right = normalized(cross(BASE_BASIS.up, back))
+  const up = cross(back, right)
+  return {
+    eye: [0, 0, 0],
+    right,
+    up,
+    back,
+    near: 120,
+    aspect,
+  }
+}
+
 /**
  * Compute the live camera frame with gentle breathing drift and subtle pointer parallax.
  */

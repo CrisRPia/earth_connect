@@ -337,53 +337,72 @@ function computeStardustColor(
   ]
 }
 
-async function buildDustAssets(): Promise<TitleDustAssets> {
+type DualCanvasSpec = {
+  fonts: readonly string[]
+  fieldW: number
+  fieldH: number
+  pad: number
+  supersample: number
+  textAlign: CanvasTextAlign
+  lineWidth: number
+  draw: (sCtx: CanvasRenderingContext2D, fCtx: CanvasRenderingContext2D) => void
+}
+
+async function rasterizeDualTextCanvas(spec: DualCanvasSpec) {
   try {
-    await Promise.all([
-      document.fonts.load('400 96px "Cinzel Decorative"'),
-      document.fonts.load('400 82px "Cinzel Decorative"'),
-    ])
+    await Promise.all(spec.fonts.map(f => document.fonts.load(f)))
   } catch {
     // Proceed with fallback serif if webfont fails to load.
   }
-
-  const supersample = 2
-  const texW = FIELD_W * supersample
-  const texH = FIELD_H * supersample
-
-  const strokeCanvas = document.createElement('canvas')
-  strokeCanvas.width = texW
-  strokeCanvas.height = texH
-  const sCtx = strokeCanvas.getContext('2d')!
-  sCtx.scale(supersample, supersample)
-  sCtx.translate(FIELD_PAD, FIELD_PAD)
-  sCtx.textAlign = 'center'
-  sCtx.textBaseline = 'alphabetic'
+  const texW = spec.fieldW * spec.supersample
+  const texH = spec.fieldH * spec.supersample
+  const makeCtx = () => {
+    const canvas = document.createElement('canvas')
+    canvas.width = texW
+    canvas.height = texH
+    const ctx = canvas.getContext('2d')!
+    ctx.scale(spec.supersample, spec.supersample)
+    ctx.translate(spec.pad, spec.pad)
+    ctx.textAlign = spec.textAlign
+    ctx.textBaseline = 'alphabetic'
+    return ctx
+  }
+  const sCtx = makeCtx()
   sCtx.strokeStyle = '#ffffff'
-  sCtx.lineWidth = 1.08
+  sCtx.lineWidth = spec.lineWidth
   sCtx.lineJoin = 'round'
   sCtx.lineCap = 'round'
-
-  const fillCanvas = document.createElement('canvas')
-  fillCanvas.width = texW
-  fillCanvas.height = texH
-  const fCtx = fillCanvas.getContext('2d')!
-  fCtx.scale(supersample, supersample)
-  fCtx.translate(FIELD_PAD, FIELD_PAD)
-  fCtx.textAlign = 'center'
-  fCtx.textBaseline = 'alphabetic'
+  const fCtx = makeCtx()
   fCtx.fillStyle = '#ffffff'
-
-  for (const letter of CONSTELLATION_LETTERS) {
-    const font = `400 ${letter.fontSize}px "Cinzel Decorative", Georgia, serif`
-    sCtx.font = font
-    sCtx.strokeText(letter.glyph, letter.cx, letter.baselineY)
-    fCtx.font = font
-    fCtx.fillText(letter.glyph, letter.cx, letter.baselineY)
+  spec.draw(sCtx, fCtx)
+  return {
+    texW,
+    texH,
+    strokePixels: sCtx.getImageData(0, 0, texW, texH).data,
+    fillPixels: fCtx.getImageData(0, 0, texW, texH).data,
   }
+}
 
-  const strokePixels = sCtx.getImageData(0, 0, texW, texH).data
-  const fillPixels = fCtx.getImageData(0, 0, texW, texH).data
+async function buildDustAssets(): Promise<TitleDustAssets> {
+  const supersample = 2
+  const { texW, texH, strokePixels, fillPixels } = await rasterizeDualTextCanvas({
+    fonts: ['400 96px "Cinzel Decorative"', '400 82px "Cinzel Decorative"'],
+    fieldW: FIELD_W,
+    fieldH: FIELD_H,
+    pad: FIELD_PAD,
+    supersample,
+    textAlign: 'center',
+    lineWidth: 1.08,
+    draw: (sCtx, fCtx) => {
+      for (const letter of CONSTELLATION_LETTERS) {
+        const font = `400 ${letter.fontSize}px "Cinzel Decorative", Georgia, serif`
+        sCtx.font = font
+        sCtx.strokeText(letter.glyph, letter.cx, letter.baselineY)
+        fCtx.font = font
+        fCtx.fillText(letter.glyph, letter.cx, letter.baselineY)
+      }
+    },
+  })
   const signedDist = buildSignedDistanceField(fillPixels, FIELD_W, FIELD_H, supersample, 'average2x2')
 
   const coreOutlineCand = createCandidates()
@@ -503,42 +522,7 @@ async function buildDustAssets(): Promise<TitleDustAssets> {
 }
 
 async function buildCtaDustAssets(): Promise<TitleDustAssets> {
-  try {
-    await Promise.all([
-      document.fonts.load('400 36px "Cinzel Decorative"'),
-      document.fonts.load('400 30px "Cinzel Decorative"'),
-    ])
-  } catch {
-    // Proceed with fallback serif if webfont fails to load.
-  }
-
   const supersample = 3
-  const texW = CTA_FIELD_W * supersample
-  const texH = CTA_FIELD_H * supersample
-
-  const strokeCanvas = document.createElement('canvas')
-  strokeCanvas.width = texW
-  strokeCanvas.height = texH
-  const sCtx = strokeCanvas.getContext('2d')!
-  sCtx.scale(supersample, supersample)
-  sCtx.translate(CTA_PAD, CTA_PAD)
-  sCtx.textAlign = 'left'
-  sCtx.textBaseline = 'alphabetic'
-  sCtx.strokeStyle = '#ffffff'
-  sCtx.lineWidth = 0.72
-  sCtx.lineJoin = 'round'
-  sCtx.lineCap = 'round'
-
-  const fillCanvas = document.createElement('canvas')
-  fillCanvas.width = texW
-  fillCanvas.height = texH
-  const fCtx = fillCanvas.getContext('2d')!
-  fCtx.scale(supersample, supersample)
-  fCtx.translate(CTA_PAD, CTA_PAD)
-  fCtx.textAlign = 'left'
-  fCtx.textBaseline = 'alphabetic'
-  fCtx.fillStyle = '#ffffff'
-
   const letters: readonly { glyph: string; size: number }[] = [
     { glyph: 'E', size: 36 },
     { glyph: 'x', size: 30 },
@@ -548,20 +532,26 @@ async function buildCtaDustAssets(): Promise<TitleDustAssets> {
     { glyph: 'r', size: 30 },
     { glyph: 'e', size: 30 },
   ]
-  const tracking = 5.2
-  const baselineY = 41
-  let cursorX = 14
-  for (const item of letters) {
-    const font = `400 ${item.size}px "Cinzel Decorative", Georgia, serif`
-    sCtx.font = font
-    fCtx.font = font
-    sCtx.strokeText(item.glyph, cursorX, baselineY)
-    fCtx.fillText(item.glyph, cursorX, baselineY)
-    cursorX += sCtx.measureText(item.glyph).width + tracking
-  }
-
-  const strokePixels = sCtx.getImageData(0, 0, texW, texH).data
-  const fillPixels = fCtx.getImageData(0, 0, texW, texH).data
+  const { texW, texH, strokePixels, fillPixels } = await rasterizeDualTextCanvas({
+    fonts: ['400 36px "Cinzel Decorative"', '400 30px "Cinzel Decorative"'],
+    fieldW: CTA_FIELD_W,
+    fieldH: CTA_FIELD_H,
+    pad: CTA_PAD,
+    supersample,
+    textAlign: 'left',
+    lineWidth: 0.72,
+    draw: (sCtx, fCtx) => {
+      let cursorX = 14
+      for (const item of letters) {
+        const font = `400 ${item.size}px "Cinzel Decorative", Georgia, serif`
+        sCtx.font = font
+        fCtx.font = font
+        sCtx.strokeText(item.glyph, cursorX, 41)
+        fCtx.fillText(item.glyph, cursorX, 41)
+        cursorX += sCtx.measureText(item.glyph).width + 5.2
+      }
+    },
+  })
   const signedDist = buildSignedDistanceField(fillPixels, CTA_FIELD_W, CTA_FIELD_H, supersample, 'center')
 
   const coreCand = createCandidates()

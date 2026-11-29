@@ -1,30 +1,6 @@
 import { getPipelineCompileQueue, type DeferredComputePipeline } from './pipeline-queue.ts'
 import bc7EncodeWgsl from './shaders/bc7-encode.wgsl?raw'
 
-const LEGACY_GPU_CACHE_DB_NAME = 'earth-connect-gpu-cache'
-let legacyGpuCachePurged = false
-let legacyGpuCachePurging = false
-
-export function purgeLegacyGpuCacheOnce() {
-  if (legacyGpuCachePurged || legacyGpuCachePurging || typeof indexedDB === 'undefined') return
-  legacyGpuCachePurging = true
-  try {
-    const req = indexedDB.deleteDatabase(LEGACY_GPU_CACHE_DB_NAME)
-    req.onsuccess = () => {
-      legacyGpuCachePurged = true
-      legacyGpuCachePurging = false
-    }
-    req.onerror = () => {
-      legacyGpuCachePurging = false
-    }
-    req.onblocked = () => {
-      legacyGpuCachePurging = false
-    }
-  } catch {
-    legacyGpuCachePurging = false
-  }
-}
-
 type Bc7MipLevel = {
   mip: number
   width: number
@@ -51,7 +27,6 @@ const bc7Pipelines = new WeakMap<GPUDevice, DeferredComputePipeline>()
 
 /** Queue async compilation of the BC7 Mode 6 compute encoder so first tile upload never stalls. */
 export function warmBc7Pipeline(device: GPUDevice): DeferredComputePipeline {
-  purgeLegacyGpuCacheOnce()
   let handle = bc7Pipelines.get(device)
   if (!handle) {
     handle = getPipelineCompileQueue(device).registerCompute(15, () => ({

@@ -33,13 +33,7 @@ import {
 import type { Vec3 } from '../shader-test/geometry.ts'
 import { bodyRadius } from './solarSystem.ts'
 import { VIRTUAL_TILE_GUTTER, VIRTUAL_TILE_INNER, VIRTUAL_TILE_SIZE } from '../shader-test/virtual-tiles.ts'
-import {
-  PLANET_TILE_BASE_COLS,
-  PLANET_TILE_BASE_ROWS,
-  PlanetTileCache,
-  planetTilePairCapacity,
-  type PlanetTilePackLoader,
-} from './planetTiles.ts'
+import { PLANET_TILE_BASE_COLS, PLANET_TILE_BASE_ROWS, PlanetTileCache, planetTilePairCapacity } from './planetTiles.ts'
 import planetAnnotationWgsl from './shaders/planet-annotation.wgsl?raw'
 import planetCommonWgsl from './shaders/planet-common.wgsl?raw'
 import planetTerrainWgsl from './shaders/planet-terrain.wgsl?raw'
@@ -537,7 +531,6 @@ export class PlanetTerrainRenderer {
     assetUrl: WorkspaceAssets['url'],
     loadTerrain?: TerrainLoader,
     onTileUpdate?: () => void,
-    loadPlanetTilePack?: PlanetTilePackLoader,
     albedoMaxWidths?: Partial<Record<TerrainBody, number>>,
     priorityBody?: TerrainBody,
     onRendererReady?: (renderer: PlanetTerrainRenderer) => void,
@@ -547,7 +540,7 @@ export class PlanetTerrainRenderer {
     signal.throwIfAborted()
     const cache = getPlanetCache(device)
     const tiles = (cache.planetTiles ??= new PlanetTileCache(device))
-    if (loadPlanetTilePack) tiles.attachPacks()
+    tiles.attachPacks()
     const renderer = new PlanetTerrainRenderer(device, pipelines, tiles, onTileUpdate)
     onRendererReady?.(renderer)
     try {

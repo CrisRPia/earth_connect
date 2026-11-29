@@ -112,6 +112,7 @@ export class StandaloneLogoRenderer {
         format: 'rgba16float',
         sampleCount: 1,
         hasDepth: false,
+        includeCta: false,
       })
       if (isCancelled()) {
         overlay.destroy()

@@ -1,0 +1,400 @@
+import { useEffect, useRef, useState } from 'react'
+import type { TeamMember } from './editorialData.ts'
+
+const VERT_SRC = /* glsl */ `#version 300 es
+precision highp float;
+out vec2 vUv;
+void main() {
+  vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+  vUv = vec2(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5);
+  gl_Position = vec4(pos, 0.0, 1.0);
+}
+`
+
+const FRAG_SRC = /* glsl */ `#version 300 es
+precision highp float;
+
+in vec2 vUv;
+out vec4 outColor;
+
+uniform sampler2D uCurrTex;
+uniform sampler2D uCurrMask;
+uniform sampler2D uPrevTex;
+uniform sampler2D uPrevMask;
+
+uniform float uTime;
+uniform float uMix;
+uniform float uMotion;
+
+uniform vec2 uCurrPull;
+uniform vec2 uCurrPivot;
+
+uniform vec2 uPrevPull;
+uniform vec2 uPrevPivot;
+
+vec2 rot2(vec2 p, float a) {
+  float c = cos(a);
+  float s = sin(a);
+  return vec2(p.x * c - p.y * s, p.x * s + p.y * c);
+}
+
+vec3 sampleWarped(
+  sampler2D tex,
+  sampler2D maskTex,
+  vec2 uv,
+  vec2 pullRaw,
+  vec2 pivot,
+  float t,
+  float motion
+) {
+  if (motion < 0.001) {
+    return texture(tex, uv).rgb;
+  }
+
+  vec2 pull = normalize(pullRaw);
+  vec2 perp = vec2(-pull.y, pull.x);
+
+  // Subtle zero-G tug along the pull axis & gentle lateral float:
+  // negative pullTug = astronaut gently pulling away from the gravity sink (stretches tail tighter).
+  float pullTug = (sin(t * 0.92) * 0.0115 + sin(t * 0.41 + 1.3) * 0.0045) * motion;
+  float latDrift = cos(t * 0.66 + 0.5) * 0.0095 * motion;
+  float bodyAngle = sin(t * 0.58 - 0.4) * 0.024 * motion;
+
+  // Approximate the mask at the inverse-shifted UV first so edges never clip when moving.
+  vec2 coarseBodyDisp = pull * pullTug + perp * latDrift;
+  vec2 maskEst = texture(maskTex, clamp(uv - coarseBodyDisp * 0.5, 0.0, 1.0)).rg;
+  float tailW = maskEst.r;
+  float hoseW = maskEst.g;
+
+  // Belt-attached flexible prop (Micaela's dangling hoses): lazy pendulum sway lag at the free tips.
+  vec2 hoseDisp = vec2(0.0);
+  if (hoseW > 0.001) {
+    float sway = (sin(t * 1.28 - 0.85) * 0.014 + sin(t * 0.61 + 0.3) * 0.005) * motion;
+    hoseDisp = vec2(sway, abs(sway) * 0.18);
+  }
+
+  // Upper body rigid displacement (translation + gentle rotation around chest pivot).
+  vec2 bodyRotDelta = rot2(uv - pivot, -bodyAngle) - (uv - pivot);
+  vec2 bodyDisp = coarseBodyDisp - bodyRotDelta;
+
+  // Coupled elastic deformation:
+  // - tailW = 0 (helmet/hands/torso): moves rigidly with bodyDisp.
+  // - tailW -> 1 (vanishing tail tip): stays PINNED in space, so body drift elastically
+  //   elongates & curves the stretched spaghettified section!
+  vec2 disp = bodyDisp * (1.0 - tailW) + hoseDisp * hoseW;
+
+  // Re-sample mask cleanly at the displaced coordinate to lock borders seamlessly.
+  vec2 m = texture(maskTex, clamp(uv - disp, 0.0, 1.0)).rg;
+  tailW = mix(tailW, m.r, 0.5);
+
+  // Volume-conserving Poisson pinch: when the body pulls AWAY from the gravity sink (-pullTug > 0),
+  // the stretched tail narrows slightly perpendicular to the pull axis, relaxing when drifting back.
+  float along = dot(uv - pivot, pull);
+  float across = dot(uv - pivot, perp);
+  float stretchEnv = tailW * (1.0 - tailW * 0.35);
+  float pinch = (-pullTug * 5.2) * stretchEnv;
+
+  // Gentle traveling tidal wave flowing down the stretched filaments toward the pinned tip.
+  float wavePhase = along * 24.0 - t * 2.65;
+  float tidalPerp = sin(wavePhase) * 0.0038 * tailW * tailW * motion;
+  float tidalAlong = cos(wavePhase * 0.78 + 0.4) * 0.0020 * tailW * tailW * motion;
+
+  vec2 tailWarp = perp * (across * pinch + tidalPerp) + pull * tidalAlong;
+  vec2 srcUv = uv - disp - tailWarp;
+
+  if (srcUv.x < 0.0 || srcUv.x > 1.0 || srcUv.y < 0.0 || srcUv.y > 1.0) {
+    return vec3(0.0);
+  }
+  return texture(tex, srcUv).rgb;
+}
+
+void main() {
+  vec3 curr = sampleWarped(uCurrTex, uCurrMask, vUv, uCurrPull, uCurrPivot, uTime, uMotion);
+
+  if (uMix >= 0.999) {
+    outColor = vec4(curr, 1.0);
+    return;
+  }
+
+  vec3 prev = sampleWarped(uPrevTex, uPrevMask, vUv, uPrevPull, uPrevPivot, uTime, uMotion);
+  float blend = smoothstep(0.0, 1.0, uMix);
+  outColor = vec4(mix(prev, curr, blend), 1.0);
+}
+`
+
+type LoadedSlot = {
+  colorTex: WebGLTexture
+  maskTex: WebGLTexture
+  ready: boolean
+}
+
+function compileShader(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader {
+  const sh = gl.createShader(type)
+  if (!sh) throw new Error('Could not allocate WebGL2 shader.')
+  gl.shaderSource(sh, src)
+  gl.compileShader(sh)
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(sh) || 'Shader compile error'
+    gl.deleteShader(sh)
+    throw new Error(log)
+  }
+  return sh
+}
+
+function createPlaceholderTexture(gl: WebGL2RenderingContext): WebGLTexture {
+  const tex = gl.createTexture()!
+  gl.bindTexture(gl.TEXTURE_2D, tex)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]))
+  return tex
+}
+
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image()
+    img.decoding = 'async'
+    img.onload = () => resolve(img)
+    img.onerror = reject
+    img.src = src
+  })
+}
+
+const CROSSFADE_SEC = 0.34
+
+export function CrewPortraitStage({
+  members,
+  activeIndex,
+  visible,
+}: {
+  members: readonly TeamMember[]
+  activeIndex: number
+  visible: boolean
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const [fallbackMode, setFallbackMode] = useState(false)
+
+  const stateRef = useRef({
+    currIdx: activeIndex,
+    prevIdx: activeIndex,
+    mix: 1,
+    visible,
+    members,
+    needsDraw: true,
+  })
+
+  useEffect(() => {
+    stateRef.current.members = members
+    stateRef.current.needsDraw = true
+  }, [members])
+
+  useEffect(() => {
+    stateRef.current.visible = visible
+    if (visible) stateRef.current.needsDraw = true
+  }, [visible])
+
+  useEffect(() => {
+    const st = stateRef.current
+    if (st.currIdx !== activeIndex) {
+      st.prevIdx = st.currIdx
+      st.currIdx = activeIndex
+      st.mix = 0
+      st.needsDraw = true
+    }
+  }, [activeIndex])
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const gl = canvas.getContext('webgl2', {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      powerPreference: 'low-power',
+      preserveDrawingBuffer: false,
+    })
+    if (!gl) {
+      setFallbackMode(true)
+      return
+    }
+
+    let disposed = false
+    let prog: WebGLProgram | null = null
+    let vao: WebGLVertexArrayObject | null = null
+    const slots: LoadedSlot[] = []
+
+    try {
+      const vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC)
+      const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC)
+      prog = gl.createProgram()!
+      gl.attachShader(prog, vs)
+      gl.attachShader(prog, fs)
+      gl.linkProgram(prog)
+      gl.deleteShader(vs)
+      gl.deleteShader(fs)
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        throw new Error(gl.getProgramInfoLog(prog) || 'WebGL2 program link failed')
+      }
+      vao = gl.createVertexArray()
+    } catch {
+      if (prog) gl.deleteProgram(prog)
+      setFallbackMode(true)
+      return
+    }
+
+    const loc = {
+      currTex: gl.getUniformLocation(prog, 'uCurrTex'),
+      currMask: gl.getUniformLocation(prog, 'uCurrMask'),
+      prevTex: gl.getUniformLocation(prog, 'uPrevTex'),
+      prevMask: gl.getUniformLocation(prog, 'uPrevMask'),
+      time: gl.getUniformLocation(prog, 'uTime'),
+      mix: gl.getUniformLocation(prog, 'uMix'),
+      motion: gl.getUniformLocation(prog, 'uMotion'),
+      currPull: gl.getUniformLocation(prog, 'uCurrPull'),
+      currPivot: gl.getUniformLocation(prog, 'uCurrPivot'),
+      prevPull: gl.getUniformLocation(prog, 'uPrevPull'),
+      prevPivot: gl.getUniformLocation(prog, 'uPrevPivot'),
+    }
+
+    gl.useProgram(prog)
+    gl.uniform1i(loc.currTex, 0)
+    gl.uniform1i(loc.currMask, 1)
+    gl.uniform1i(loc.prevTex, 2)
+    gl.uniform1i(loc.prevMask, 3)
+
+    for (const member of members) {
+      const slot: LoadedSlot = {
+        colorTex: createPlaceholderTexture(gl),
+        maskTex: createPlaceholderTexture(gl),
+        ready: false,
+      }
+      slots.push(slot)
+      void Promise.all([loadImageElement(member.portrait), loadImageElement(member.mask)])
+        .then(([colorImg, maskImg]) => {
+          if (disposed) return
+          gl.bindTexture(gl.TEXTURE_2D, slot.colorTex)
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, colorImg)
+          gl.generateMipmap(gl.TEXTURE_2D)
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
+
+          gl.bindTexture(gl.TEXTURE_2D, slot.maskTex)
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, maskImg)
+
+          slot.ready = true
+          stateRef.current.needsDraw = true
+        })
+        .catch(() => {
+          // Keep black placeholder on load abort/error
+        })
+    }
+
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
+    const syncCanvasSize = () => {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2)
+      const rect = canvas.getBoundingClientRect()
+      const w = Math.max(2, Math.round(rect.width * dpr))
+      const h = Math.max(2, Math.round(rect.height * dpr))
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w
+        canvas.height = h
+        stateRef.current.needsDraw = true
+      }
+    }
+    const ro = new ResizeObserver(syncCanvasSize)
+    ro.observe(canvas)
+    syncCanvasSize()
+
+    let rafId = 0
+    let lastNow = performance.now() * 0.001
+    let elapsed = 0
+
+    const renderFrame = (nowMs: number) => {
+      if (disposed) return
+      rafId = requestAnimationFrame(renderFrame)
+
+      const st = stateRef.current
+      const now = nowMs * 0.001
+      const dt = Math.min(0.05, Math.max(0, now - lastNow))
+      lastNow = now
+
+      if (!st.visible) return
+
+      const reduced = reducedMotion.matches
+      if (!reduced) elapsed += dt
+
+      if (st.mix < 1) {
+        st.mix = reduced ? 1 : Math.min(1, st.mix + dt / CROSSFADE_SEC)
+        st.needsDraw = true
+      }
+
+      if (reduced && !st.needsDraw) return
+      st.needsDraw = false
+
+      const currSlot = slots[st.currIdx]
+      const prevSlot = slots[st.prevIdx] ?? currSlot
+      const currMember = st.members[st.currIdx]
+      const prevMember = st.members[st.prevIdx] ?? currMember
+      if (!currSlot || !currMember || !prevSlot || !prevMember) return
+
+      gl.viewport(0, 0, canvas.width, canvas.height)
+      gl.useProgram(prog)
+      gl.bindVertexArray(vao)
+
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, currSlot.colorTex)
+      gl.activeTexture(gl.TEXTURE1)
+      gl.bindTexture(gl.TEXTURE_2D, currSlot.maskTex)
+      gl.activeTexture(gl.TEXTURE2)
+      gl.bindTexture(gl.TEXTURE_2D, prevSlot.colorTex)
+      gl.activeTexture(gl.TEXTURE3)
+      gl.bindTexture(gl.TEXTURE_2D, prevSlot.maskTex)
+
+      gl.uniform1f(loc.time, elapsed)
+      gl.uniform1f(loc.mix, st.mix)
+      gl.uniform1f(loc.motion, reduced ? 0 : 1)
+
+      gl.uniform2f(loc.currPull, currMember.warp.pullDir[0], currMember.warp.pullDir[1])
+      gl.uniform2f(loc.currPivot, currMember.warp.pivot[0], currMember.warp.pivot[1])
+
+      gl.uniform2f(loc.prevPull, prevMember.warp.pullDir[0], prevMember.warp.pullDir[1])
+      gl.uniform2f(loc.prevPivot, prevMember.warp.pivot[0], prevMember.warp.pivot[1])
+
+      gl.drawArrays(gl.TRIANGLES, 0, 3)
+    }
+
+    rafId = requestAnimationFrame(renderFrame)
+
+    return () => {
+      disposed = true
+      cancelAnimationFrame(rafId)
+      ro.disconnect()
+      for (const slot of slots) {
+        gl.deleteTexture(slot.colorTex)
+        gl.deleteTexture(slot.maskTex)
+      }
+      if (vao) gl.deleteVertexArray(vao)
+      if (prog) gl.deleteProgram(prog)
+    }
+  }, [members])
+
+  const activeMember = members[activeIndex] ?? members[0]
+
+  if (fallbackMode) {
+    return (
+      <img
+        src={activeMember.portrait}
+        alt={activeMember.portraitAlt}
+        width={1024}
+        height={1024}
+        decoding="async"
+        draggable={false}
+        className="crew-portrait-canvas"
+      />
+    )
+  }
+
+  return <canvas ref={canvasRef} className="crew-portrait-canvas" role="img" aria-label={activeMember.portraitAlt} />
+}

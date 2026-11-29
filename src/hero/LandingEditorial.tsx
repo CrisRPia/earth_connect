@@ -31,7 +31,7 @@ export function LandingEditorial({
 
       <AtlasSection scrollerRef={scrollerRef} assets={assets} resources={resources} onOpenWorkspace={onOpenWorkspace} />
       <CopilotSection />
-      <CrewSection scrollerRef={scrollerRef} resources={resources} />
+      <CrewSection scrollerRef={scrollerRef} />
     </div>
   )
 }

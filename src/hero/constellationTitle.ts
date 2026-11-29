@@ -45,27 +45,32 @@ const VEL_W = Math.ceil(FIELD_W / 4) // 172
 const VEL_H = Math.ceil(FIELD_H / 4) // 80
 const STAR_FLOATS = 8 // StarGpu: pos(2), mag(1), phase(1), color(3), spiked(1)
 
-type TitlePipelines = {
-  velCompute: GPUComputePipeline
-  velLayout: GPUBindGroupLayout
-  dustCompute: GPUComputePipeline
-  dustLayout: GPUBindGroupLayout
+type CtaPipelines = {
   ctaDustCompute: GPUComputePipeline
   ctaDustLayout: GPUBindGroupLayout
-  dustRender: GPURenderPipeline
-  edgeRender: GPURenderPipeline
-  starRender: GPURenderPipeline
-  renderLayout: GPUBindGroupLayout
   ctaDustRender: GPURenderPipeline
   ctaEdgeRender: GPURenderPipeline
   ctaStarRender: GPURenderPipeline
   ctaRenderLayout: GPUBindGroupLayout
 }
 
+type TitlePipelines = {
+  velCompute: GPUComputePipeline
+  velLayout: GPUBindGroupLayout
+  dustCompute: GPUComputePipeline
+  dustLayout: GPUBindGroupLayout
+  dustRender: GPURenderPipeline
+  edgeRender: GPURenderPipeline
+  starRender: GPURenderPipeline
+  renderLayout: GPUBindGroupLayout
+  cta?: CtaPipelines
+}
+
 export type TitlePipelineTarget = {
   format?: GPUTextureFormat
   sampleCount?: 1 | 4
   hasDepth?: boolean
+  includeCta?: boolean
 }
 
 const pipelineCache = new WeakMap<GPUDevice, Map<string, Promise<TitlePipelines>>>()
@@ -74,7 +79,8 @@ function getTitlePipelines(device: GPUDevice, target: TitlePipelineTarget = {}):
   const format = target.format ?? 'rgba16float'
   const sampleCount = target.sampleCount ?? 4
   const hasDepth = target.hasDepth ?? true
-  const key = `${format}:${sampleCount}:${hasDepth ? 'd' : 'nd'}`
+  const includeCta = target.includeCta ?? true
+  const key = `${format}:${sampleCount}:${hasDepth ? 'd' : 'nd'}:${includeCta ? 'cta' : 'title'}`
 
   let byKey = pipelineCache.get(device)
   if (!byKey) {
@@ -109,14 +115,6 @@ function getTitlePipelines(device: GPUDevice, target: TitlePipelineTarget = {}):
           { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
         ],
       })
-      const ctaDustLayout = device.createBindGroupLayout({
-        label: 'Hero CTA dust compute layout',
-        entries: [
-          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
-          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-          { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-        ],
-      })
       const vf = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT
       const renderLayout = device.createBindGroupLayout({
         label: 'Hero title render layout',
@@ -128,16 +126,6 @@ function getTitlePipelines(device: GPUDevice, target: TitlePipelineTarget = {}):
           { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
           { binding: 5, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
           { binding: 6, visibility: vf, texture: { sampleType: 'float' } },
-        ],
-      })
-      const ctaRenderLayout = device.createBindGroupLayout({
-        label: 'Hero CTA render layout',
-        entries: [
-          { binding: 0, visibility: vf, buffer: { type: 'uniform' } },
-          { binding: 1, visibility: vf, buffer: { type: 'read-only-storage' } },
-          { binding: 3, visibility: vf, buffer: { type: 'read-only-storage' } },
-          { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
-          { binding: 7, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
         ],
       })
 
@@ -153,7 +141,6 @@ function getTitlePipelines(device: GPUDevice, target: TitlePipelineTarget = {}):
           }
         : undefined
       const renderPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [renderLayout] })
-      const ctaRenderPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [ctaRenderLayout] })
       const makeRender = (label: string, layout: GPUPipelineLayout, vertexEntry: string, fragmentEntry: string) =>
         device.createRenderPipelineAsync({
           label,
@@ -165,17 +152,47 @@ function getTitlePipelines(device: GPUDevice, target: TitlePipelineTarget = {}):
           depthStencil,
         })
 
-      const [
-        velCompute,
-        dustCompute,
-        ctaDustCompute,
-        dustRender,
-        edgeRender,
-        starRender,
-        ctaDustRender,
-        ctaEdgeRender,
-        ctaStarRender,
-      ] = await Promise.all([
+      const ctaPromise: Promise<CtaPipelines | undefined> = includeCta
+        ? (async () => {
+            const ctaDustLayout = device.createBindGroupLayout({
+              label: 'Hero CTA dust compute layout',
+              entries: [
+                { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+                { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+                { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+              ],
+            })
+            const ctaRenderLayout = device.createBindGroupLayout({
+              label: 'Hero CTA render layout',
+              entries: [
+                { binding: 0, visibility: vf, buffer: { type: 'uniform' } },
+                { binding: 1, visibility: vf, buffer: { type: 'read-only-storage' } },
+                { binding: 3, visibility: vf, buffer: { type: 'read-only-storage' } },
+                { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+                { binding: 7, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+              ],
+            })
+            const ctaRenderPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [ctaRenderLayout] })
+            const [ctaDustCompute, ctaDustRender, ctaEdgeRender, ctaStarRender] = await Promise.all([
+              device.createComputePipelineAsync({
+                label: 'Hero CTA stardust particle compute',
+                layout: device.createPipelineLayout({ bindGroupLayouts: [ctaDustLayout] }),
+                compute: { module, entryPoint: 'ctaDustCompute' },
+              }),
+              makeRender('Hero CTA stardust particle render', ctaRenderPipelineLayout, 'ctaDustVertex', 'dustFragment'),
+              makeRender(
+                'Hero CTA constellation edges render',
+                ctaRenderPipelineLayout,
+                'edgeVertex',
+                'ctaEdgeFragment',
+              ),
+              makeRender('Hero CTA HDR stars render', ctaRenderPipelineLayout, 'ctaStarVertex', 'starFragment'),
+            ])
+            return { ctaDustCompute, ctaDustLayout, ctaDustRender, ctaEdgeRender, ctaStarRender, ctaRenderLayout }
+          })()
+        : Promise.resolve(undefined)
+
+      const [velCompute, dustCompute, dustRender, edgeRender, starRender, cta] = await Promise.all([
         device.createComputePipelineAsync({
           label: 'Hero title fluid velocity compute',
           layout: device.createPipelineLayout({ bindGroupLayouts: [velLayout] }),
@@ -186,17 +203,10 @@ function getTitlePipelines(device: GPUDevice, target: TitlePipelineTarget = {}):
           layout: device.createPipelineLayout({ bindGroupLayouts: [dustLayout] }),
           compute: { module, entryPoint: 'dustCompute' },
         }),
-        device.createComputePipelineAsync({
-          label: 'Hero CTA stardust particle compute',
-          layout: device.createPipelineLayout({ bindGroupLayouts: [ctaDustLayout] }),
-          compute: { module, entryPoint: 'ctaDustCompute' },
-        }),
         makeRender('Hero title stardust particle render', renderPipelineLayout, 'dustVertex', 'dustFragment'),
         makeRender('Hero title constellation edges render', renderPipelineLayout, 'edgeVertex', 'edgeFragment'),
         makeRender('Hero title HDR stars render', renderPipelineLayout, 'starVertex', 'starFragment'),
-        makeRender('Hero CTA stardust particle render', ctaRenderPipelineLayout, 'ctaDustVertex', 'dustFragment'),
-        makeRender('Hero CTA constellation edges render', ctaRenderPipelineLayout, 'edgeVertex', 'ctaEdgeFragment'),
-        makeRender('Hero CTA HDR stars render', ctaRenderPipelineLayout, 'ctaStarVertex', 'starFragment'),
+        ctaPromise,
       ])
 
       return {
@@ -204,16 +214,11 @@ function getTitlePipelines(device: GPUDevice, target: TitlePipelineTarget = {}):
         velLayout,
         dustCompute,
         dustLayout,
-        ctaDustCompute,
-        ctaDustLayout,
         dustRender,
         edgeRender,
         starRender,
         renderLayout,
-        ctaDustRender,
-        ctaEdgeRender,
-        ctaStarRender,
-        ctaRenderLayout,
+        cta,
       }
     })()
     byKey.set(key, pending)
@@ -758,7 +763,7 @@ export class StardustCtaOverlay {
 
   private constructor(
     private readonly device: GPUDevice,
-    private readonly pipelines: TitlePipelines,
+    private readonly pipelines: CtaPipelines,
     assets: { dustCount: number; dustHomeData: Float32Array; dustInitState: Float32Array },
   ) {
     this.dustCount = assets.dustCount
@@ -819,7 +824,7 @@ export class StardustCtaOverlay {
 
   static async create(device: GPUDevice) {
     const [pipelines, assets] = await Promise.all([getTitlePipelines(device), getCtaDustAssets()])
-    return new StardustCtaOverlay(device, pipelines, assets)
+    return new StardustCtaOverlay(device, pipelines.cta!, assets)
   }
 
   setPointer(clientX: number | null, clientY: number | null) {

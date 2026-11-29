@@ -48,9 +48,8 @@ import type { SolarBodies, SolarCamera, SolarFocus, SolarFrame, SourceBody } fro
 import type { SolarScene, SourcePoint } from '../workspace/solarScene.ts'
 import { createSurfaceDevicePool } from './surface-device.ts'
 import type { TerrainLoader } from '../workspace/earthWorkspaceResources.ts'
-import { EARTH_TILE_BASE_COLS, EARTH_TILE_BASE_ROWS, EarthTileCache, type EarthTilePackLoader } from './earth-tiles.ts'
+import { EARTH_TILE_BASE_COLS, EARTH_TILE_BASE_ROWS, EarthTileCache } from './earth-tiles.ts'
 import { VIRTUAL_TILE_GUTTER, VIRTUAL_TILE_INNER, VIRTUAL_TILE_SIZE } from './virtual-tiles.ts'
-import type { PlanetTilePackLoader } from '../workspace/planetTiles.ts'
 
 type Options = {
   dataBoundary: boolean
@@ -81,7 +80,6 @@ type SolarSettings = {
   createScene: typeof SolarScene.create
   assetUrl: WorkspaceAssets['url']
   loadTerrain?: TerrainLoader
-  loadPlanetTilePack?: PlanetTilePackLoader
   onSourcePick: (body: SourceBody, point: SourcePoint) => void
 }
 type SurfaceAssets = WorkspaceAssets['url']
@@ -119,7 +117,6 @@ export type HeroStage = {
 type RendererSettings = {
   assets?: SurfaceAssets
   loadTerrain?: TerrainLoader
-  loadEarthTilePack?: EarthTilePackLoader
   onDevice?: (device: GPUDevice) => void
   acquireDevice?: ReturnType<typeof createSurfaceDevicePool>
   transparent?: boolean
@@ -1012,7 +1009,6 @@ export class SurfaceRenderer {
             this.solarCamera,
             this.solarSettings.assetUrl,
             this.solarSettings.loadTerrain,
-            this.solarSettings.loadPlanetTilePack,
             this.heroStage
               ? { bodies: this.heroStage.bodies, eagerTerrain: true, albedoMaxWidths: { moon: 512, mars: 4096 } }
               : undefined,
@@ -1211,21 +1207,10 @@ export class SurfaceRenderer {
         ) {
           return
         }
-        if (url === EARTH_SENTINEL2_ORBITAL_URL) {
-          const fallbackPromise = this.assets
-            ? this.assets('textures/earth-blue-marble.jpg', signal)
-            : Promise.resolve(`${import.meta.env.BASE_URL}textures/earth-blue-marble.jpg`)
-          void fallbackPromise
-            .then(fallbackUrl => {
-              if (this.destroyed || this.lost || signal.aborted || this.device !== device) return
-              this.earthImageUrl = fallbackUrl
-              this.startEarthUpload(fallbackUrl)
-            })
-            .catch(() => {
-              if (!this.destroyed && !this.lost && !signal.aborted) {
-                this.onError(error instanceof Error ? error : new Error(String(error)))
-              }
-            })
+        if (url === EARTH_SENTINEL2_ORBITAL_URL && !this.assets) {
+          const fallbackUrl = `${import.meta.env.BASE_URL}textures/earth-blue-marble.jpg`
+          this.earthImageUrl = fallbackUrl
+          this.startEarthUpload(fallbackUrl)
           return
         }
         this.onError(error instanceof Error ? error : new Error(String(error)))

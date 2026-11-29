@@ -1,5 +1,3 @@
-export type TileEntry = { packId: number; offset: number; length: number }
-
 export type PackHandle =
   | { kind: 'blob'; blob: Blob }
   | { kind: 'url'; url: string; fullBlob?: Blob; fullBlobPending?: Promise<Blob> }
@@ -9,47 +7,12 @@ export type TileVec3 = readonly [number, number, number]
 export const VIRTUAL_TILE_SIZE = 512
 export const VIRTUAL_TILE_INNER = 508
 export const VIRTUAL_TILE_GUTTER = 2
-export const VIRTUAL_TILE_MIPS = 3
-export const MAX_CONCURRENT_TILE_DECODES = 4
 export const TILE_PAGE_EMPTY = 255
 
 const PAGE_FINEST_SLOT_OFFSET = 0
 const PAGE_FINEST_LEVEL_OFFSET = 1
 const PAGE_FALLBACK_SLOT_OFFSET = 2
 const PAGE_FALLBACK_LEVEL_OFFSET = 3
-
-export function tileKey(level: number, tx: number, ty: number) {
-  return (level << 16) | (ty << 8) | tx
-}
-
-export function planetTileKey(kind: 0 | 1, level: number, tx: number, ty: number) {
-  return (kind << 20) | (level << 16) | (ty << 8) | tx
-}
-
-export function parseTilePackHeader(buffer: ArrayBuffer): { packId: number; count: number } | null {
-  if (buffer.byteLength < 16) return null
-  const head = new DataView(buffer)
-  // 'ECVT' little-endian = 0x54564345
-  if (head.getUint32(0, true) !== 0x54564345 || head.getUint32(4, true) !== 1) return null
-  const packId = head.getUint32(8, true)
-  const count = head.getUint32(12, true)
-  if (!count || count > 32768) return null
-  return { packId, count }
-}
-
-export function parseTilePackIndex(buffer: ArrayBuffer, packId: number, count: number): Map<number, TileEntry> {
-  const entries = new Map<number, TileEntry>()
-  if (buffer.byteLength < count * 12) return entries
-  const table = new DataView(buffer)
-  for (let i = 0; i < count; i++) {
-    const base = i * 12
-    const key = table.getUint32(base, true)
-    const offset = table.getUint32(base + 4, true)
-    const length = table.getUint32(base + 8, true)
-    if (length > 0) entries.set(key, { packId, offset, length })
-  }
-  return entries
-}
 
 export function toPackHandle(resource: Blob | string): PackHandle {
   return typeof resource === 'string' ? { kind: 'url', url: resource } : { kind: 'blob', blob: resource }
@@ -100,38 +63,6 @@ export async function readPackRange(
   const buf = await response.arrayBuffer()
   signal.throwIfAborted()
   return buf
-}
-
-export async function readTileWebpBlob(
-  handle: PackHandle,
-  offset: number,
-  length: number,
-  signal: AbortSignal,
-): Promise<Blob> {
-  if (handle.kind === 'blob') {
-    signal.throwIfAborted()
-    return handle.blob.slice(offset, offset + length, 'image/webp')
-  }
-  if (handle.fullBlob) {
-    signal.throwIfAborted()
-    return handle.fullBlob.slice(offset, offset + length, 'image/webp')
-  }
-  const buf = await readPackRange(handle, offset, length, signal)
-  return new Blob([buf], { type: 'image/webp' })
-}
-
-export async function loadPackIndexEntries(
-  handle: PackHandle,
-  packId: number,
-  signal: AbortSignal,
-): Promise<Map<number, TileEntry> | null> {
-  const headBuf = await readPackRange(handle, 0, 16, signal)
-  if (signal.aborted) return null
-  const header = parseTilePackHeader(headBuf)
-  if (!header || header.packId !== packId) return null
-  const tableBuf = await readPackRange(handle, 16, header.count * 12, signal)
-  if (signal.aborted || tableBuf.byteLength < header.count * 12) return null
-  return parseTilePackIndex(tableBuf, packId, header.count)
 }
 
 export function createTileSampler(device: GPUDevice, label: string): GPUSampler {
