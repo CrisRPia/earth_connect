@@ -124,7 +124,7 @@ type RendererSettings = {
   initialView?: { latitude: number; longitude: number }
   solar?: SolarSettings
   hero?: HeroStage
-  loupeOnly?: boolean
+  peakLoupe?: boolean
   initialProjection?: 'globe' | 'plane'
   initialOptions?: Partial<Options>
   initialPhase?: RenderPhase
@@ -160,6 +160,7 @@ type SurfaceUniformParams = {
   earthTilesReady: number
   poleHeights: readonly [number, number]
   meshRelief: number
+  lonShift?: number
   sunDirection: readonly [number, number, number]
   eyePos: readonly [number, number, number]
   smallView?: Float32Array
@@ -199,7 +200,7 @@ function writeSurfaceUniforms(out: Float32Array, p: SurfaceUniformParams) {
   out[48] = p.poleHeights[0]
   out[49] = p.poleHeights[1]
   out[50] = p.meshRelief
-  out[51] = 0
+  out[51] = p.lonShift ?? 0
   out[52] = p.sunDirection[0]
   out[53] = p.sunDirection[1]
   out[54] = p.sunDirection[2]
@@ -618,6 +619,21 @@ export class SurfaceRenderer {
     dirty: boolean
     matrix?: Float32Array
   } | null = null
+  private peakLoupeState: {
+    lon: number
+    lat: number
+    z: number
+    vLon: number
+    vLat: number
+    vZ: number
+    targetLon: number
+    targetLat: number
+    targetZ: number
+    cm: number
+    vCm: number
+    targetCm: number
+    lastTime: number
+  } | null = null
   private readonly sun = solarPosition(new Date(performance.timeOrigin))
   private post!: PostProcess
   private cursor: { x: number; y: number } | null = null
@@ -759,8 +775,13 @@ export class SurfaceRenderer {
   }
   setPaused(paused: boolean) {
     this.heroPaused = paused
-    if (!paused && this.heroStage?.animate && this.phase === 'live' && !this.destroyed && !this.lost)
-      this.invalidate(false)
+    if (!paused && this.phase === 'live' && !this.destroyed && !this.lost) {
+      if (this.heroStage?.animate) this.invalidate(false)
+      else if (this.peakLoupe && this.peakLoupeState) {
+        this.peakLoupeState.lastTime = performance.now()
+        this.invalidateOverlay()
+      }
+    }
   }
   setPhase(phase: RenderPhase) {
     if (this.phase === phase) return
@@ -810,7 +831,7 @@ export class SurfaceRenderer {
     private onDevice?: RendererSettings['onDevice'],
     loadTerrain?: TerrainLoader,
     private heroStage?: HeroStage,
-    private loupeOnly = false,
+    private peakLoupe = false,
     initialProjection?: 'globe' | 'plane',
     initialOptions?: Partial<Options>,
     initialPhase: RenderPhase = 'live',
@@ -848,6 +869,7 @@ export class SurfaceRenderer {
         this.poleHeights = prepared.poles
         this.preparedTerrain = prepared
         if (!this.lost) this.uploadTerrain()
+        this.syncPeakLoupeTarget()
         this.invalidate()
       })
       .catch(assetError)
@@ -862,11 +884,7 @@ export class SurfaceRenderer {
       this.invalidate()
     })
     this.observer.observe(canvas)
-    if (this.loupeOnly) {
-      canvas.addEventListener('pointermove', this.pointerMove)
-      canvas.addEventListener('pointerleave', this.pointerLeave)
-      window.addEventListener('blur', this.pointerBlur)
-    } else if (!this.heroStage) {
+    if (!this.heroStage && !this.peakLoupe) {
       canvas.addEventListener('pointerdown', this.pointerDown)
       canvas.addEventListener('pointermove', this.pointerMove)
       canvas.addEventListener('pointerleave', this.pointerLeave)
@@ -877,7 +895,7 @@ export class SurfaceRenderer {
       window.addEventListener('keydown', this.shiftKey)
       window.addEventListener('keyup', this.shiftKey)
       window.addEventListener('blur', this.pointerBlur)
-    } else {
+    } else if (this.heroStage) {
       document.addEventListener('visibilitychange', this.onVisibilityChange)
     }
     this.invalidate()
@@ -918,7 +936,7 @@ export class SurfaceRenderer {
       loadTerrain,
       onDevice,
       hero,
-      loupeOnly,
+      peakLoupe,
       initialProjection,
       initialOptions,
       initialPhase,
@@ -937,7 +955,7 @@ export class SurfaceRenderer {
       onDevice,
       loadTerrain,
       hero,
-      loupeOnly,
+      peakLoupe,
       initialProjection,
       initialOptions,
       initialPhase,
@@ -1119,7 +1137,7 @@ export class SurfaceRenderer {
     if (this.terrain) this.uploadTerrain()
     if (this.earthImageUrl) this.startEarthUpload(this.earthImageUrl)
     this.canvas.dispatchEvent(new Event('computedevicechange'))
-    if (!this.heroStage && !this.loupeOnly) this.canvas.classList.add('custom-cursor')
+    if (!this.heroStage && !this.peakLoupe) this.canvas.classList.add('custom-cursor')
     if (restoreScores && !this.distribution) {
       this.onStatus('WebGPU recovered. Run the live query again to restore the score map.')
     }
@@ -1405,6 +1423,7 @@ export class SurfaceRenderer {
     this.distribution = distribution
     this.style = resolveScoreStyle(distribution, this.options, this.style)
     this.selected = null
+    this.syncPeakLoupeTarget()
     Object.assign(this.canvas.dataset, {
       source: 'computed',
       cells: String(distribution.valid),
@@ -1418,9 +1437,70 @@ export class SurfaceRenderer {
     this.onPick(null, null)
   }
 
+  private peakLoupeRadiusCss(clientWidth: number) {
+    return Math.round(Math.max(38, Math.min(60, clientWidth * 0.06)))
+  }
+
+  private syncPeakLoupeTarget() {
+    if (!this.peakLoupe) return
+    const best = this.bestScoreLocation
+    if (!best) {
+      this.peakLoupeState = null
+      return
+    }
+    const lonRad = (best.longitude * Math.PI) / 180
+    const latRad = (best.latitude * Math.PI) / 180
+    const elevation = this.terrain ? this.terrainHeight(lonRad, latRad) : 0
+    const targetZ = (Math.max(0, elevation) / EARTH_AXIS) * this.meshRelief
+    const now = performance.now()
+    const safeWest = (80 * Math.PI) / 180
+    const safeEast = (55 * Math.PI) / 180
+    const targetWest = (50 * Math.PI) / 180
+    const targetEast = (30 * Math.PI) / 180
+    const homeBand = (50 * Math.PI) / 180
+
+    if (!this.peakLoupeState || this.reducedMotion.matches) {
+      const wrapped = wrapRadians(lonRad)
+      const cm = wrapped < -safeWest ? wrapped + targetWest : wrapped > safeEast ? wrapped - targetEast : 0
+      this.peakLoupeState = {
+        lon: wrapped,
+        lat: latRad,
+        z: targetZ,
+        vLon: 0,
+        vLat: 0,
+        vZ: 0,
+        targetLon: wrapped,
+        targetLat: latRad,
+        targetZ,
+        cm,
+        vCm: 0,
+        targetCm: cm,
+        lastTime: now,
+      }
+      return
+    }
+    const s = this.peakLoupeState
+    const targetLon = s.lon + wrapRadians(lonRad - s.lon)
+    const wrappedTarget = wrapRadians(lonRad)
+    let targetCm: number
+    if (Math.abs(wrappedTarget) <= homeBand) {
+      // Return smoothly to the prime meridian whenever the peak sits comfortably near Greenwich.
+      targetCm = targetLon - wrappedTarget
+    } else {
+      const rel = targetLon - s.cm
+      targetCm = rel < -safeWest ? targetLon + targetWest : rel > safeEast ? targetLon - targetEast : s.cm
+    }
+    s.targetLon = targetLon
+    s.targetLat = latRad
+    s.targetZ = targetZ
+    s.targetCm = targetCm
+    s.lastTime = now
+  }
+
   private clearComputedScores() {
     this.computed = null
     this.distribution = null
+    this.peakLoupeState = null
     this.style = resolveScoreStyle(null, this.options, this.style)
     this.selected = null
     for (const key of [
@@ -1652,7 +1732,7 @@ export class SurfaceRenderer {
       device = this.device
     const hero = this.heroStage
     if (this.phase === 'prepare') return false
-    const displayRatio = hero || this.loupeOnly ? 1 : Math.min(window.devicePixelRatio || 1, 2)
+    const displayRatio = hero || this.peakLoupe ? 1 : Math.min(window.devicePixelRatio || 1, 2)
     const progressive = !hero && displayRatio > 1.25
     const maxDim = device.limits.maxTextureDimension2D
     // Render interactive motion/preview frames at DPR 1 and refine into native DPR 2
@@ -1801,6 +1881,54 @@ export class SurfaceRenderer {
           Math.abs(this.heroBackdrop.frame.right[2] - sceneFrame.right[2]),
         ) < 0.00022,
     )
+    let peakLoupeAnimating = false
+    let peakCmChanged = false
+    if (this.peakLoupe && this.peakLoupeState) {
+      const s = this.peakLoupeState
+      if (this.reducedMotion.matches) {
+        if (s.cm !== s.targetCm) peakCmChanged = true
+        s.lon = s.targetLon
+        s.lat = s.targetLat
+        s.z = s.targetZ
+        s.cm = s.targetCm
+        s.vLon = s.vLat = s.vZ = s.vCm = 0
+      } else {
+        const dt = Math.min(0.05, Math.max(0, (frameTime - s.lastTime) / 1000))
+        s.lastTime = frameTime
+        const omega = 7.2
+        const e = Math.exp(-omega * dt)
+        const step = (pos: number, vel: number, target: number): [number, number] => {
+          const d = pos - target
+          const a = vel + omega * d
+          return [target + (d + a * dt) * e, (vel - omega * a * dt) * e]
+        }
+        const prevCm = s.cm
+        ;[s.lon, s.vLon] = step(s.lon, s.vLon, s.targetLon)
+        ;[s.lat, s.vLat] = step(s.lat, s.vLat, s.targetLat)
+        ;[s.z, s.vZ] = step(s.z, s.vZ, s.targetZ)
+        ;[s.cm, s.vCm] = step(s.cm, s.vCm, s.targetCm)
+        const loupeSettled =
+          Math.hypot(s.lon - s.targetLon, s.lat - s.targetLat) < 0.0006 && Math.hypot(s.vLon, s.vLat) < 0.0015
+        const cmSettled = Math.abs(s.cm - s.targetCm) < 0.0005 && Math.abs(s.vCm) < 0.0015
+        if (loupeSettled) {
+          s.lon = s.targetLon
+          s.lat = s.targetLat
+          s.z = s.targetZ
+          s.vLon = s.vLat = s.vZ = 0
+        }
+        if (cmSettled) {
+          s.cm = s.targetCm
+          s.vCm = 0
+        }
+        if (Math.abs(s.cm - prevCm) > 1e-6) peakCmChanged = true
+        if (!loupeSettled || !cmSettled) peakLoupeAnimating = true
+      }
+    }
+    if (peakCmChanged) {
+      redraw = true
+      display = true
+    }
+    const peakLonShift = this.peakLoupe && this.peakLoupeState ? wrap01(this.peakLoupeState.cm / (2 * Math.PI)) : 0
     const tileFade = flying && solar ? solar.camera.flightTileFade(frameTime) : 1
     const earthSun = sceneFrame ? solar!.sunlight('earth') : this.sun.direction
     const earthEye = sceneFrame ? solar!.earthEye(sceneFrame) : cameraBasis(camera).eye
@@ -1832,6 +1960,7 @@ export class SurfaceRenderer {
       earthTilesReady: this.earthTiles?.ready ? tileFade : 0,
       poleHeights: this.poleHeights,
       meshRelief: activeMeshRelief,
+      lonShift: peakLonShift,
       sunDirection: earthSun,
       eyePos: earthEye,
     } as const
@@ -2032,7 +2161,7 @@ export class SurfaceRenderer {
       locked,
     )
     const cursorScreen: [number, number] | null =
-      cursor && !loupeOverlay && !this.loupeOnly
+      cursor && !loupeOverlay && !this.peakLoupe
         ? [
             ((cursor.x - rect.left) * width) / Math.max(1, rect.width),
             ((cursor.y - rect.top) * height) / Math.max(1, rect.height),
@@ -2239,15 +2368,17 @@ export class SurfaceRenderer {
     canvas.dataset.idle = String(
       !this.dirty && !this.annotationsDirty && !this.displayDirty && !this.overlayDirty && this.settlePass < 0,
     )
-    canvas.dataset.cursor = loupeOverlay
-      ? loupeOverlay.locked
-        ? 'loupe-locked'
-        : 'loupe'
-      : cursor
-        ? hover
-          ? 'surface'
-          : 'space'
-        : 'hidden'
+    canvas.dataset.cursor = this.peakLoupe
+      ? 'hidden'
+      : loupeOverlay
+        ? loupeOverlay.locked
+          ? 'loupe-locked'
+          : 'loupe'
+        : cursor
+          ? hover
+            ? 'surface'
+            : 'space'
+          : 'hidden'
     canvas.dataset.loupeZoom = loupeOverlay ? loupeOverlay.zoom.toFixed(2) : ''
     canvas.dataset.earthTiles = this.earthTiles?.ready
       ? `${this.earthTiles.residentCount}/${this.earthTiles.indexedCount}`
@@ -2270,6 +2401,10 @@ export class SurfaceRenderer {
         (hero?.animate && this.phase === 'live' && !this.heroPaused && !this.reducedMotion.matches && !document.hidden)
       )
         this.invalidate(false)
+    }
+    if (peakLoupeAnimating && this.phase === 'live' && !this.heroPaused && !document.hidden) {
+      if (peakCmChanged) this.invalidate(false)
+      else this.invalidateOverlay()
     }
     canvas.dispatchEvent(new Event('renderstatus'))
     if (this.frameWaiters.size) {
@@ -2303,9 +2438,63 @@ export class SurfaceRenderer {
     hasHover: boolean,
     locked: typeof this.lockedLoupe,
   ): LoupeOverlay | null {
+    if (this.peakLoupe) {
+      const s = this.peakLoupeState
+      if (!s || !this.computed || flying || this.solarFocus !== 'earth') return null
+      const baseMatrix = cameraMatrix(camera)
+      const [px, py] = equalEarthProject(wrapRadians(s.lon - s.cm), s.lat)
+      const cw = baseMatrix[3] * px + baseMatrix[7] * py + baseMatrix[11] * s.z + baseMatrix[15]
+      if (cw <= 0) return null
+      const nx = (baseMatrix[0] * px + baseMatrix[4] * py + baseMatrix[8] * s.z + baseMatrix[12]) / cw
+      const ny = (baseMatrix[1] * px + baseMatrix[5] * py + baseMatrix[9] * s.z + baseMatrix[13]) / cw
+      const loupeRadiusCss = this.peakLoupeRadiusCss(rect.width)
+      const loupeZoom = 5.2
+      const sx = (Math.max(1, rect.width) / (2 * loupeRadiusCss)) * loupeZoom
+      const sy = (Math.max(1, rect.height) / (2 * loupeRadiusCss)) * loupeZoom
+      const loupeMatrix = zoomProjectionMatrix(baseMatrix, nx, ny, sx, sy)
+      const loupeRatio = LOUPE_TEXTURE_SIZE / (2 * loupeRadiusCss)
+      const loupePass = this.post.beginLoupe(encoder, hdr)
+      writeSurfaceUniforms(this.loupeUniformValues, {
+        ...surfaceUniformBase,
+        matrix: loupeMatrix,
+        pixelRatio: loupeRatio,
+        contourDetail: contourDetail(metresPerPixel / loupeZoom),
+      })
+      this.device.queue.writeBuffer(this.loupeUniform, 0, this.loupeUniformValues)
+      const loupePatches = this.earthQuadtree.selectPatches(
+        this.loupePatchInstances,
+        loupeMatrix,
+        surfaceUniformBase.eyePos,
+        LOUPE_TEXTURE_SIZE,
+        LOUPE_TEXTURE_SIZE,
+        ease(this.options.morph),
+        this.displayedMeshRelief,
+      )
+      if (loupePatches > 0) {
+        this.device.queue.writeBuffer(
+          this.loupePatchInstanceBuffer,
+          0,
+          this.loupePatchInstances,
+          0,
+          loupePatches * EARTH_INSTANCE_FLOATS,
+        )
+      }
+      drawMesh(loupePass, this.pipelines!.surface, this.loupeBindings, this.loupePatchInstanceBuffer, loupePatches)
+      loupePass.end()
+      return {
+        x: (nx + 1) * 0.5 * width,
+        y: (1 - ny) * 0.5 * height,
+        radiusCss: loupeRadiusCss,
+        aimX: 0,
+        aimY: 0,
+        locked: false,
+        zoom: loupeZoom,
+        selected: null,
+      }
+    }
     const scanning =
       !locked &&
-      (this.loupeOnly || this.shiftDown) &&
+      this.shiftDown &&
       Boolean(cursor) &&
       hasHover &&
       !flying &&
@@ -2787,6 +2976,7 @@ export class SurfaceRenderer {
   private releaseGpuResources() {
     this.cameraHistory = undefined
     this.lockedLoupe = null
+    this.peakLoupeState = null
     if (this.hasSolarLabels) this.canvas.dispatchEvent(new CustomEvent('solarlabels', { detail: [] }))
     this.hasSolarLabels = false
     this.solar?.destroy()
@@ -2862,6 +3052,14 @@ function zoomProjectionMatrix(base: Float32Array, nx: number, ny: number, sx: nu
     out[o + 3] = w
   }
   return out
+}
+
+function wrapRadians(angle: number) {
+  return angle - Math.round(angle / (2 * Math.PI)) * (2 * Math.PI)
+}
+
+function wrap01(value: number) {
+  return value - Math.floor(value)
 }
 
 function viewRotation(longitude: number, latitude: number) {

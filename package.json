@@ -19,6 +19,7 @@
     "test:compute:gpu": "npm run build:compute && node --test tests/earth-score/decoder-worker.test.mjs && node tests/earth-score/run.mjs"
   },
   "dependencies": {
+    "@base-ui/react": "^1.9.0",
     "@bufbuild/protobuf": "^2.17.0",
     "@codingame/monaco-vscode-api": "39.0.4",
     "@codingame/monaco-vscode-configuration-service-override": "39.0.4",
@@ -30,9 +31,12 @@
     "@codingame/monaco-vscode-views-service-override": "39.0.4",
     "@connectrpc/connect": "^2.3.0",
     "@connectrpc/connect-web": "^2.3.0",
+    "@number-flow/react": "^0.6.2",
     "astronomy-engine": "^2.1.19",
+    "lucide-react": "^1.84.0",
     "monaco-editor": "npm:@codingame/monaco-vscode-editor-api@39.0.4",
     "monaco-vim": "^0.4.4",
+    "motion": "^14.14.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "vscode-languageserver-types": "^3.18.5",

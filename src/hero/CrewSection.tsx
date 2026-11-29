@@ -1,9 +1,21 @@
+import { Tabs } from '@base-ui/react/tabs'
+import NumberFlow from '@number-flow/react'
+import { ArrowLeft, ArrowRight, ArrowUpRight, Heart, MapPin } from 'lucide-react'
+import { AnimatePresence, m } from 'motion/react'
 import { useEffect, useRef, useState } from 'react'
 import { CrewPortraitStage } from './CrewPortraitStage.tsx'
 import { formatCoord, TEAM_MEMBERS } from './editorialData.ts'
+import { CoordFlow, EdTooltip } from './editorialUi.tsx'
+
+const BIO_VARIANTS = {
+  enter: (dir: number) => ({ opacity: 0, x: dir * 16 }),
+  center: { opacity: 1, x: 0 },
+  exit: (dir: number) => ({ opacity: 0, x: dir * -12 }),
+}
 
 export function CrewSection({ scrollerRef }: { scrollerRef: React.RefObject<HTMLElement | null> }) {
   const [crewIndex, setCrewIndex] = useState<number>(() => Math.floor(Math.random() * TEAM_MEMBERS.length))
+  const [direction, setDirection] = useState<1 | -1>(1)
   const [mounted, setMounted] = useState(false)
   const [visible, setVisible] = useState(false)
 
@@ -35,14 +47,21 @@ export function CrewSection({ scrollerRef }: { scrollerRef: React.RefObject<HTML
     return () => io.disconnect()
   }, [scrollerRef])
 
+  const selectCrew = (nextIdx: number) => {
+    if (nextIdx === crewIndex) return
+    setDirection(nextIdx > crewIndex ? 1 : -1)
+    setCrewIndex(nextIdx)
+  }
+
   const stepCrew = (delta: number) => {
+    setDirection(delta >= 0 ? 1 : -1)
     setCrewIndex(prev => (prev + delta + TEAM_MEMBERS.length) % TEAM_MEMBERS.length)
   }
 
   return (
     <footer
       ref={sectionRef}
-      className="credits-section"
+      className="credits-section ed-grid"
       aria-label="Team and data credits"
       onKeyDown={event => {
         if (event.key === 'ArrowLeft') stepCrew(-1)
@@ -50,38 +69,41 @@ export function CrewSection({ scrollerRef }: { scrollerRef: React.RefObject<HTML
       }}
     >
       <div className="crew-top-bar">
-        <h2 className="credits-heading">Made by</h2>
+        <h2 className="credits-heading">
+          Made with <Heart className="credits-heart" aria-label="love" /> by
+        </h2>
 
-        <div className="crew-name-strip" role="tablist" aria-label="Team members">
-          {TEAM_MEMBERS.map((member, idx) => {
-            const selected = idx === crewIndex
-            return (
-              <button
-                key={member.id}
-                type="button"
-                role="tab"
-                aria-selected={selected}
-                className="crew-name-btn"
-                onClick={() => setCrewIndex(idx)}
-              >
-                {member.name}
-              </button>
-            )
-          })}
-        </div>
-
-        <div className="crew-arrows" aria-label="Carousel navigation">
-          <button
-            type="button"
-            className="crew-arrow-btn"
-            aria-label="Previous team member"
-            onClick={() => stepCrew(-1)}
+        <div className="crew-nav">
+          <Tabs.Root
+            value={activeMember.id}
+            onValueChange={value => {
+              const idx = TEAM_MEMBERS.findIndex(member => member.id === value)
+              if (idx >= 0) selectCrew(idx)
+            }}
           >
-            ←
-          </button>
-          <button type="button" className="crew-arrow-btn" aria-label="Next team member" onClick={() => stepCrew(1)}>
-            →
-          </button>
+            <Tabs.List className="crew-name-strip" aria-label="Team members">
+              {TEAM_MEMBERS.map(member => (
+                <Tabs.Tab key={member.id} value={member.id} className="crew-name-btn">
+                  {member.name}
+                </Tabs.Tab>
+              ))}
+              <Tabs.Indicator className="crew-tab-indicator" />
+            </Tabs.List>
+          </Tabs.Root>
+
+          <div className="crew-arrows" aria-label="Carousel navigation">
+            <button
+              type="button"
+              className="crew-arrow-btn"
+              aria-label="Previous team member"
+              onClick={() => stepCrew(-1)}
+            >
+              <ArrowLeft size={18} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+            <button type="button" className="crew-arrow-btn" aria-label="Next team member" onClick={() => stepCrew(1)}>
+              <ArrowRight size={18} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          </div>
         </div>
       </div>
 
@@ -125,12 +147,35 @@ export function CrewSection({ scrollerRef }: { scrollerRef: React.RefObject<HTML
 
         <div className="crew-bio-col">
           <span className="crew-counter">
-            {String(crewIndex + 1).padStart(2, '0')} / {String(TEAM_MEMBERS.length).padStart(2, '0')}
+            <NumberFlow value={crewIndex + 1} format={{ minimumIntegerDigits: 2 }} /> /{' '}
+            {String(TEAM_MEMBERS.length).padStart(2, '0')}
           </span>
-          <h3 className="crew-person-name">{activeMember.name}</h3>
-          <p className="crew-person-role">{activeMember.role}</p>
-          <p className="crew-person-bio">{activeMember.bio}</p>
-          <p className="crew-person-coord">Born at: {formatCoord(activeMember.lat, activeMember.lon, 4)}</p>
+
+          <AnimatePresence mode="wait" initial={false} custom={direction}>
+            <m.div
+              key={activeMember.id}
+              className="crew-bio-body"
+              custom={direction}
+              variants={BIO_VARIANTS}
+              initial="enter"
+              animate="center"
+              exit="exit"
+              transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+            >
+              <h3 className="crew-person-name">{activeMember.name}</h3>
+              <p className="crew-person-role">{activeMember.role}</p>
+              <p className="crew-person-bio">{activeMember.bio}</p>
+            </m.div>
+          </AnimatePresence>
+
+          <p className="crew-person-coord" aria-label={`Born at ${formatCoord(activeMember.lat, activeMember.lon, 4)}`}>
+            <EdTooltip label="Birthplace coordinates">
+              <span className="crew-coord-trigger">
+                <MapPin className="ed-icon" size={14} strokeWidth={1.75} aria-hidden="true" />
+                <CoordFlow lat={activeMember.lat} lon={activeMember.lon} decimals={4} />
+              </span>
+            </EdTooltip>
+          </p>
 
           <nav className="crew-socials" aria-label={`${activeMember.name} links`}>
             {activeMember.socials.map(social => (
@@ -142,9 +187,7 @@ export function CrewSection({ scrollerRef }: { scrollerRef: React.RefObject<HTML
                 rel="noopener noreferrer"
               >
                 <span>{social.label}</span>
-                <span className="crew-social-arrow" aria-hidden="true">
-                  ↗
-                </span>
+                <ArrowUpRight className="crew-social-arrow" size={14} strokeWidth={1.8} aria-hidden="true" />
               </a>
             ))}
           </nav>
@@ -152,6 +195,9 @@ export function CrewSection({ scrollerRef }: { scrollerRef: React.RefObject<HTML
       </div>
 
       <div className="credits-colophon">
+        <p className="credits-mark">
+          <span className="credits-mark-title">Earth Connect</span>
+        </p>
         <p className="credits-origin">
           Created for NASA Space Apps Challenge 2026 · Special Mention · Open-source Apache-2.0
         </p>

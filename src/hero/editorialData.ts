@@ -88,6 +88,8 @@ export type SiteConfig = {
   id: SiteId
   label: string
   body: 'Mars' | 'Moon'
+  lat: number
+  lon: number
   coords: string
   question: string
   subline: string
@@ -98,25 +100,31 @@ export const SITES: readonly SiteConfig[] = [
     id: 'jezero',
     label: HERO_MARS_SITE.name,
     body: 'Mars',
+    lat: HERO_MARS_SITE.latitude,
+    lon: HERO_MARS_SITE.longitude,
     coords: formatCoord(HERO_MARS_SITE.latitude, HERO_MARS_SITE.longitude),
     question: 'Where on Earth feels like Jezero Crater?',
-    subline: 'Gently rolling floor inside a rugged regional basin. Change the scope to watch Earth respond.',
+    subline: 'Gently rolling basin floor inside rugged regional relief.',
   },
   {
     id: 'apollo',
     label: 'Tranquility Base',
     body: 'Moon',
-    coords: '0.67°N, 23.47°E',
+    lat: HERO_MOON_SITE.latitude,
+    lon: HERO_MOON_SITE.longitude,
+    coords: formatCoord(HERO_MOON_SITE.latitude, HERO_MOON_SITE.longitude),
     question: 'Which plains resemble Tranquility Base?',
-    subline: 'Low-slope mare terrain around the Apollo 11 landing ellipse, compared across 1 km and 5 km.',
+    subline: 'Low-slope mare plains around the Apollo 11 ellipse.',
   },
   {
     id: 'tycho',
     label: 'Tycho North Rim',
     body: 'Moon',
+    lat: -41.9,
+    lon: -11.2,
     coords: '41.90°S, 11.20°W',
     question: "Which ridges rise like Tycho's north rim?",
-    subline: 'Steep highland crater wall standing high above the surrounding relief over 21 km.',
+    subline: 'Steep highland crater wall rising sharply over 21 km.',
   },
 ]
 
@@ -393,6 +401,8 @@ export const TEAM_MEMBERS: readonly TeamMember[] = [
 export type CopilotExample = {
   id: string
   label: string
+  /** Shader file the assistant touches, shown above the diff trace. */
+  file: string
   prompt: string
   steps: readonly { call: string; detail: string }[]
   snippet: readonly { added?: boolean; code: string }[]
@@ -402,6 +412,7 @@ export const COPILOT_EXAMPLES: readonly CopilotExample[] = [
   {
     id: 'elevation',
     label: 'Filter by elevation',
+    file: 'jezero-basin.wgsl',
     prompt: "Keep Jezero's arid basin shape, but exclude plateaus above 2,500 m.",
     steps: [
       { call: 'edit_shader("jezero-basin.wgsl")', detail: 'Added elevation cap before basin scoring' },
@@ -416,6 +427,7 @@ export const COPILOT_EXAMPLES: readonly CopilotExample[] = [
   {
     id: 'compare',
     label: 'Sample another site',
+    file: 'shackleton.wgsl',
     prompt: 'Build a comparison for Shackleton Crater rim on the lunar south pole.',
     steps: [
       { call: 'moon_point(-89.54, 0.0)', detail: 'Fetched LRO 1 km slope & 21 km rim prominence' },
@@ -430,6 +442,7 @@ export const COPILOT_EXAMPLES: readonly CopilotExample[] = [
   {
     id: 'explain',
     label: 'Inspect top match',
+    file: 'jezero-basin.wgsl',
     prompt: 'Why did southern Namibia outscore the Atacama on this rule?',
     steps: [
       { call: 'inspect_cell(-26.28, 15.55)', detail: '5 km relief 98 m · 21 km basin 435 m · 62 mm/yr' },

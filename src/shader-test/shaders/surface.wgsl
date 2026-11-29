@@ -42,7 +42,7 @@ struct SurfaceUniforms {
   southPoleHeight: f32,
   northPoleHeight: f32,
   meshRelief: f32,
-  _padPoles: f32,
+  lonShift: f32,
   sunDirection: vec3f,
   _padSun: f32,
   eyePos: vec3f,
@@ -91,13 +91,15 @@ struct SurfaceVertex {
 
 fn computeSurfaceVertex(input: EarthPatchIn) -> SurfaceVertex {
   let uv = input.patchOrigin + input.local.xy * input.patchSize;
+  let geoUv = vec2f(fract(uv.x + u.lonShift), uv.y);
   let lon = (uv.x - .5) * 2. * PI;
   let lat = (uv.y - .5) * PI;
   let skirt = input.local.z * input.skirtDepth;
-  let height = max(0., elevation(uv, input.demMip)) / 6378137. * u.meshRelief;
+  let height = max(0., elevation(geoUv, input.demMip)) / 6378137. * u.meshRelief;
   let e2 = .0066943799901413165;
   let n = inverseSqrt(1. - e2 * sin(lat) * sin(lat));
-  var normal = vec3f(cos(lat) * sin(lon), sin(lat), cos(lat) * cos(lon));
+  let geoLon = (geoUv.x - .5) * 2. * PI;
+  var normal = vec3f(cos(lat) * sin(geoLon), sin(lat), cos(lat) * cos(geoLon));
   if (uv.y <= 0. || uv.y >= 1.) { normal = vec3f(0., sign(lat), 0.); }
   let baseSphere = vec3f(n * normal.x, n * (1. - e2) * normal.y, n * normal.z);
   let sphere = baseSphere + normal * (height - skirt);
@@ -189,7 +191,8 @@ fn surfaceUvFrom(rawUv: vec2f, rawGeodetic: vec3f) -> vec2f {
   var longitude = 0.;
   if (length(geodetic.xz) > .00000001) { longitude = atan2(geodetic.x, geodetic.z); }
   let globeUv = vec2f(longitude / (2. * PI) + .5, atan2(geodetic.y, length(geodetic.xz)) / PI + .5);
-  var uv = rawUv + wrappedGradient(globeUv - rawUv) * u.morph;
+  let shiftedRaw = vec2f(rawUv.x + u.lonShift, rawUv.y);
+  var uv = shiftedRaw + wrappedGradient(globeUv - shiftedRaw) * u.morph;
   uv.x = fract(uv.x);
   return uv;
 }
