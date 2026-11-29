@@ -3,6 +3,7 @@ import NumberFlow from '@number-flow/react'
 import { ArrowLeft, ArrowRight, ArrowUpRight, Heart, MapPin } from 'lucide-react'
 import { AnimatePresence, m } from 'motion/react'
 import { useEffect, useRef, useState } from 'react'
+import { EARTH_CONNECT_WORDMARK } from './constellationData.ts'
 import { CrewPortraitStage } from './CrewPortraitStage.tsx'
 import { formatCoord, TEAM_MEMBERS } from './editorialData.ts'
 import { CoordFlow, EdTooltip } from './editorialUi.tsx'
@@ -236,7 +237,9 @@ export function CrewSection({ scrollerRef }: { scrollerRef: React.RefObject<HTML
 
       <div className="credits-colophon">
         <p className="credits-mark">
-          <span className="credits-mark-title">Earth Connect</span>
+          <span className="credits-mark-title" role="img" aria-label="Earth Connect">
+            <span>{EARTH_CONNECT_WORDMARK[0]}</span> <span>{EARTH_CONNECT_WORDMARK[1]}</span>
+          </span>
         </p>
         <p className="credits-origin">
           Created for NASA Space Apps Challenge 2026 · Special Mention · Open-source Apache-2.0

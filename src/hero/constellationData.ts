@@ -12,13 +12,14 @@ export type ConstellationStar = {
 
 export type ConstellationLetter = {
   id: string
-  glyph: string
   cx: number
   baselineY: number
   fontSize: number
   stars: readonly ConstellationStar[]
   edges: readonly (readonly [number, number])[]
 }
+
+export const EARTH_CONNECT_WORDMARK = ['EaRtH', 'CoNnecT'] as const
 
 export const VIEW_W = 616
 export const VIEW_H = 246
@@ -46,7 +47,6 @@ export const CONSTELLATION_LETTERS: readonly ConstellationLetter[] = [
   // Row 1: E a R t H  (shared baselineY = 104)
   {
     id: 'E1',
-    glyph: 'E',
     cx: 30,
     baselineY: 104,
     fontSize: 96,
@@ -64,7 +64,6 @@ export const CONSTELLATION_LETTERS: readonly ConstellationLetter[] = [
   },
   {
     id: 'A1',
-    glyph: 'a',
     cx: 107,
     baselineY: 104,
     fontSize: 82,
@@ -80,7 +79,6 @@ export const CONSTELLATION_LETTERS: readonly ConstellationLetter[] = [
   },
   {
     id: 'R1',
-    glyph: 'R',
     cx: 184,
     baselineY: 104,
     fontSize: 82,
@@ -98,7 +96,6 @@ export const CONSTELLATION_LETTERS: readonly ConstellationLetter[] = [
   },
   {
     id: 'T1',
-    glyph: 't',
     cx: 249,
     baselineY: 104,
     fontSize: 82,
@@ -116,7 +113,6 @@ export const CONSTELLATION_LETTERS: readonly ConstellationLetter[] = [
   },
   {
     id: 'H1',
-    glyph: 'H',
     cx: 325,
     baselineY: 104,
     fontSize: 82,
@@ -136,7 +132,6 @@ export const CONSTELLATION_LETTERS: readonly ConstellationLetter[] = [
   // Row 2: C o N n e c T  (indented, shared baselineY = 208)
   {
     id: 'C1',
-    glyph: 'C',
     cx: 65,
     baselineY: 208,
     fontSize: 96,
@@ -152,7 +147,6 @@ export const CONSTELLATION_LETTERS: readonly ConstellationLetter[] = [
   },
   {
     id: 'O1',
-    glyph: 'o',
     cx: 147,
     baselineY: 208,
     fontSize: 82,
@@ -169,7 +163,6 @@ export const CONSTELLATION_LETTERS: readonly ConstellationLetter[] = [
   },
   {
     id: 'N1',
-    glyph: 'N',
     cx: 227,
     baselineY: 208,
     fontSize: 82,
@@ -187,7 +180,6 @@ export const CONSTELLATION_LETTERS: readonly ConstellationLetter[] = [
   },
   {
     id: 'N2',
-    glyph: 'n',
     cx: 317,
     baselineY: 208,
     fontSize: 82,
@@ -205,7 +197,6 @@ export const CONSTELLATION_LETTERS: readonly ConstellationLetter[] = [
   },
   {
     id: 'E2',
-    glyph: 'e',
     cx: 392,
     baselineY: 208,
     fontSize: 82,
@@ -221,7 +212,6 @@ export const CONSTELLATION_LETTERS: readonly ConstellationLetter[] = [
   },
   {
     id: 'C2',
-    glyph: 'c',
     cx: 464,
     baselineY: 208,
     fontSize: 82,
@@ -237,7 +227,6 @@ export const CONSTELLATION_LETTERS: readonly ConstellationLetter[] = [
   },
   {
     id: 'T2',
-    glyph: 'T',
     cx: 542,
     baselineY: 208,
     fontSize: 82,

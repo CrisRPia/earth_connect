@@ -1576,6 +1576,14 @@
   color: var(--ed-gold-hi);
 }
 
+.credits-mark-title > span {
+  display: inline-block;
+}
+
+.credits-mark-title > span::first-letter {
+  font-size: 1.17em;
+}
+
 .credits-origin {
   grid-column: 5 / span 3;
   margin: 0;

@@ -1,6 +1,7 @@
 import {
   COMPANION_STARS,
   CONSTELLATION_LETTERS,
+  EARTH_CONNECT_WORDMARK,
   FIELD_H,
   FIELD_PAD,
   FIELD_W,
@@ -385,6 +386,7 @@ async function rasterizeDualTextCanvas(spec: DualCanvasSpec) {
 
 async function buildDustAssets(): Promise<TitleDustAssets> {
   const supersample = 2
+  const glyphs = EARTH_CONNECT_WORDMARK.join('')
   const { texW, texH, strokePixels, fillPixels } = await rasterizeDualTextCanvas({
     fonts: ['400 96px "Cinzel Decorative"', '400 82px "Cinzel Decorative"'],
     fieldW: FIELD_W,
@@ -394,12 +396,12 @@ async function buildDustAssets(): Promise<TitleDustAssets> {
     textAlign: 'center',
     lineWidth: 1.08,
     draw: (sCtx, fCtx) => {
-      for (const letter of CONSTELLATION_LETTERS) {
+      for (const [index, letter] of CONSTELLATION_LETTERS.entries()) {
         const font = `400 ${letter.fontSize}px "Cinzel Decorative", Georgia, serif`
         sCtx.font = font
-        sCtx.strokeText(letter.glyph, letter.cx, letter.baselineY)
+        sCtx.strokeText(glyphs[index], letter.cx, letter.baselineY)
         fCtx.font = font
-        fCtx.fillText(letter.glyph, letter.cx, letter.baselineY)
+        fCtx.fillText(glyphs[index], letter.cx, letter.baselineY)
       }
     },
   })
