@@ -6,10 +6,8 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import gzip
 import hashlib
 import io
-import json
 import struct
 import time
 import urllib.request
@@ -66,9 +64,9 @@ def calibrate_s2_linear(raw_lin: np.ndarray) -> np.ndarray:
     min_ch = np.minimum(raw_lin[..., 0], np.minimum(raw_lin[..., 1], raw_lin[..., 2]))
     t = np.clip((min_ch - 0.45) / (0.80 - 0.45), 0.0, 1.0)
     snow = (t * t * (3.0 - 2.0 * t))[..., None]
-    scale = (1.0 - snow) * np.array(
-        [0.593, 0.507, 0.516], dtype=np.float32
-    ) + snow * np.array([0.57, 0.57, 0.59], dtype=np.float32)
+    scale = (1.0 - snow) * np.array([0.593, 0.507, 0.516], dtype=np.float32) + snow * np.array(
+        [0.57, 0.57, 0.59], dtype=np.float32
+    )
     gamma = np.array([1.50, 1.45, 1.55], dtype=np.float32)
     return np.clip(scale * np.power(sub, gamma), 0.0, 1.0)
 
@@ -77,9 +75,7 @@ def fetch_range(pack_id: int, offset: int, length: int) -> bytes:
     url = f"{CDN_BASE}/ecv3/earth/earth-ecv3-p{pack_id:03d}.ecv3?v={PACK_VERSION}&r={offset}-{length}"
     for attempt in range(4):
         try:
-            req = urllib.request.Request(
-                url, headers={"User-Agent": "EarthConnect-OrbitalBake/1.0"}
-            )
+            req = urllib.request.Request(url, headers={"User-Agent": "EarthConnect-OrbitalBake/1.0"})
             with urllib.request.urlopen(req, timeout=30) as resp:
                 return resp.read()
         except Exception:
@@ -91,8 +87,8 @@ def fetch_range(pack_id: int, offset: int, length: int) -> bytes:
 
 def fetch_l0_tile(pack_id: int) -> tuple[int, np.ndarray]:
     hdr = fetch_range(pack_id, 0, 65536)
-    magic, ver, _body, _pid, _tsz, _gut, _bc, _br, _lc, tpl_count, tile_count, _res = (
-        struct.unpack_from("<4sIHHHHHHHHII", hdr, 0)
+    magic, ver, _body, _pid, _tsz, _gut, _bc, _br, _lc, tpl_count, tile_count, _res = struct.unpack_from(
+        "<4sIHHHHHHHHII", hdr, 0
     )
     if magic != b"ECV3" or ver != 3:
         raise ValueError(f"Bad ECV3 header in p{pack_id:03d}")
@@ -161,12 +157,8 @@ def main() -> None:
         type=Path,
         default=Path("scripts/ecv3/earth_sources_index.json.gz"),
     )
-    parser.add_argument(
-        "--out-jpg", type=Path, default=Path("temp/earth-sentinel2-8k.jpg")
-    )
-    parser.add_argument(
-        "--out-webp", type=Path, default=Path("temp/earth-sentinel2-8k.webp")
-    )
+    parser.add_argument("--out-jpg", type=Path, default=Path("temp/earth-sentinel2-8k.jpg"))
+    parser.add_argument("--out-webp", type=Path, default=Path("temp/earth-sentinel2-8k.webp"))
     parser.add_argument("--preview-dir", type=Path, default=Path("temp"))
     parser.add_argument("--workers", type=int, default=16)
     args = parser.parse_args()
@@ -194,9 +186,7 @@ def main() -> None:
             cal_lin = calibrate_s2_linear(rgb_lin)
             mixed_lin = rgb_lin * (1.0 - land_mask) + cal_lin * land_mask
             down_lin = downsample_linear_tile(mixed_lin)
-            tile_u8 = np.clip(np.rint(linear_to_srgb(down_lin) * 255.0), 0, 255).astype(
-                np.uint8
-            )
+            tile_u8 = np.clip(np.rint(linear_to_srgb(down_lin) * 255.0), 0, 255).astype(np.uint8)
             y0 = band * TILE_OUT
             x0 = lon_blk * TILE_OUT
             canvas[y0 : y0 + TILE_OUT, x0 : x0 + TILE_OUT, :] = tile_u8

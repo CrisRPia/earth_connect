@@ -23,6 +23,7 @@ import struct
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -47,6 +48,7 @@ Image.MAX_IMAGE_PIXELS = None
 
 BASE_COLS = 24
 BASE_ROWS = 12
+PACKS_PER_BAND = 4  # Four 90° packs per 15° latitude band.
 
 PLANET_SPECS = {
     "moon": {
@@ -110,13 +112,9 @@ class RemoteStripTiff:
         hdr = http_range(url, 0, 16)
         self.order = "<" if hdr[:2] == b"II" else ">"
         self.big = struct.unpack(self.order + "H", hdr[2:4])[0] == 43
-        ifd_off = struct.unpack(
-            self.order + ("Q" if self.big else "I"), hdr[8:16] if self.big else hdr[4:8]
-        )[0]
+        ifd_off = struct.unpack(self.order + ("Q" if self.big else "I"), hdr[8:16] if self.big else hdr[4:8])[0]
         ifd_buf = http_range(url, ifd_off, 65536)
-        n = struct.unpack(
-            self.order + ("Q" if self.big else "H"), ifd_buf[: 8 if self.big else 2]
-        )[0]
+        n = struct.unpack(self.order + ("Q" if self.big else "H"), ifd_buf[: 8 if self.big else 2])[0]
         ent_sz, off0 = (20, 8) if self.big else (12, 2)
         self.tags: dict[int, tuple[int, int, bytes]] = {}
         for i in range(n):
@@ -135,14 +133,8 @@ class RemoteStripTiff:
         self.comp = self._tag_int(259, 1)
         self.sf = self._tag_int(339, 1)
         self.rps = self._tag_int(278, 1)
-        assert self.comp == 1 and self.rps == 1, (
-            f"Expected uncompressed rps=1, got comp={self.comp} rps={self.rps}"
-        )
-        self.dtype = (
-            np.int16
-            if (self.bps == 16 and self.sf == 2)
-            else (np.uint16 if self.bps == 16 else np.uint8)
-        )
+        assert self.comp == 1 and self.rps == 1, f"Expected uncompressed rps=1, got comp={self.comp} rps={self.rps}"
+        self.dtype = np.int16 if (self.bps == 16 and self.sf == 2) else (np.uint16 if self.bps == 16 else np.uint8)
         self.row_bytes = self.w * (self.bps // 8)
         offs = self._strip_offsets(0, 2)
         assert offs[1] == offs[0] + self.row_bytes, "Non-contiguous strips!"
@@ -157,9 +149,7 @@ class RemoteStripTiff:
         if cnt * sz <= max_inline:
             return struct.unpack(self.order + self.TYPE_FMTS[typ], raw[:sz])[0]
         off = struct.unpack(self.order + ("Q" if self.big else "I"), raw)[0]
-        return struct.unpack(
-            self.order + self.TYPE_FMTS[typ], http_range(self.url, off, sz)
-        )[0]
+        return struct.unpack(self.order + self.TYPE_FMTS[typ], http_range(self.url, off, sz))[0]
 
     def _strip_offsets(self, start: int, count: int) -> list[int]:
         typ, _, raw = self.tags[273]
@@ -191,9 +181,7 @@ class RemoteStripTiff:
         return np.frombuffer(buf, dtype=self.dtype).reshape(rows, self.w)
 
 
-def parallel_resize_u8(
-    src: np.ndarray, dst_h: int, dst_w: int, threads: int = 8
-) -> np.ndarray:
+def parallel_resize_u8(src: np.ndarray, dst_h: int, dst_w: int, threads: int = 8) -> np.ndarray:
     """Fast low-RAM multi-threaded exact-box strip resize for huge uint8 latitude bands."""
     sh, sw = src.shape
     out = np.empty((dst_h, dst_w), dtype=np.uint8)
@@ -207,9 +195,7 @@ def parallel_resize_u8(
         sy1 = min(sh, int(np.ceil(fy1)) + 1)
         sub = src[sy0:sy1]
         box = (0.0, fy0 - sy0, float(sw), fy1 - sy0)
-        im = Image.fromarray(sub, mode="L").resize(
-            (dst_w, y1 - y0), Image.Resampling.BILINEAR, box=box
-        )
+        im = Image.fromarray(sub, mode="L").resize((dst_w, y1 - y0), Image.Resampling.BILINEAR, box=box)
         out[y0:y1] = np.asarray(im, dtype=np.uint8)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as ex:
@@ -217,9 +203,7 @@ def parallel_resize_u8(
     return out
 
 
-def parallel_resize_i16(
-    src_i16: np.ndarray, dst_h: int, dst_w: int, threads: int = 8
-) -> np.ndarray:
+def parallel_resize_i16(src_i16: np.ndarray, dst_h: int, dst_w: int, threads: int = 8) -> np.ndarray:
     """Fast low-RAM multi-threaded exact-box strip resize keeping output in int16."""
     sh, sw = src_i16.shape
     out = np.empty((dst_h, dst_w), dtype=np.int16)
@@ -233,9 +217,7 @@ def parallel_resize_i16(
         sy1 = min(sh, int(np.ceil(fy1)) + 1)
         sub = src_i16[sy0:sy1].astype(np.float32)
         box = (0.0, fy0 - sy0, float(sw), fy1 - sy0)
-        im = Image.fromarray(sub, mode="F").resize(
-            (dst_w, y1 - y0), Image.Resampling.BILINEAR, box=box
-        )
+        im = Image.fromarray(sub, mode="F").resize((dst_w, y1 - y0), Image.Resampling.BILINEAR, box=box)
         arr = np.array(im, dtype=np.float32, copy=True)
         np.rint(arr, out=arr)
         np.clip(arr, -32760.0, 32767.0, out=arr)
@@ -280,9 +262,7 @@ def _destripe_block_f32(h: np.ndarray, rx: int, ry: int, clamp_m: float) -> np.n
     return h - stripe
 
 
-def destripe_dem_band_i16(
-    band_i16: np.ndarray, scale_m: float, threads: int = 4
-) -> np.ndarray:
+def destripe_dem_band_i16(band_i16: np.ndarray, scale_m: float, threads: int = 4) -> np.ndarray:
     """Two-scale directional notch destriper on a continuous latitude band (removes LOLA N-S laser tracks
     with zero tile seams and full longitude wrap, using <1.5 GB scratch RAM)."""
     H, W = band_i16.shape
@@ -388,9 +368,7 @@ def _worker_vis(job):
     if tile.max() == 0:
         return key, half, None
     up_tile = _extract_tile(_G_UP, tx, lty, GUTTER) if _G_UP is not None else None
-    res = encode_visual_tile_ecv32(
-        tile, up_tile, allow_prune=_G_ALLOW_PRUNE, speed=_G_SPEED
-    )
+    res = encode_visual_tile_ecv32(tile, up_tile, allow_prune=_G_ALLOW_PRUNE, speed=_G_SPEED)
     return key, half, res
 
 
@@ -398,14 +376,8 @@ def _worker_dem(job):
     key, half, tx, lty = job
     assert _G_BAND is not None
     tile = _extract_tile(_G_BAND, tx, lty, _G_PAD_TOP).astype(np.float32) * _G_DEM_SCALE
-    up_tile = (
-        (_extract_tile(_G_UP, tx, lty, GUTTER).astype(np.float32) * _G_DEM_SCALE)
-        if _G_UP is not None
-        else None
-    )
-    res = encode_height10_tile(
-        tile, up_tile, allow_prune=_G_ALLOW_PRUNE, q=_G_DEM_Q, speed=6, px_m=_G_DEM_PX_M
-    )
+    up_tile = (_extract_tile(_G_UP, tx, lty, GUTTER).astype(np.float32) * _G_DEM_SCALE) if _G_UP is not None else None
+    res = encode_height10_tile(tile, up_tile, allow_prune=_G_ALLOW_PRUNE, q=_G_DEM_Q, speed=6, px_m=_G_DEM_PX_M)
     return key, half, res
 
 
@@ -454,67 +426,34 @@ def upload_file(path: Path, upload_url: str, token: str, key: str) -> None:
             time.sleep(2.0 * (attempt + 1))
 
 
-def pack_band(
-    body: str,
+def _build_band_mips(
+    fine: np.ndarray,
+    pad_top: int,
+    max_lv: int,
+    downsample: Callable[[np.ndarray, int, int], np.ndarray],
+) -> dict[int, tuple[np.ndarray, int]]:
+    mips = {max_lv: (fine, pad_top)}
+    for lv in range(max_lv - 1, -1, -1):
+        parent, parent_pad = mips[lv + 1]
+        core = parent[parent_pad : parent_pad + (1 << (lv + 1)) * INNER]
+        th, tw = (1 << lv) * INNER, (BASE_COLS << lv) * INNER
+        mips[lv] = (np.pad(downsample(core, th, tw), ((GUTTER, GUTTER), (0, 0)), mode="edge"), GUTTER)
+    return mips
+
+
+def _encode_albedo_band(
+    spec: dict,
     band_idx: int,
-    out_dir: Path,
-    speed: int = 8,
-    dem_q: int = 74,
-    workers: int = 16,
-    upload_url: str | None = None,
-    upload_token: str | None = None,
-    keep_local: bool = True,
-    force: bool = False,
-) -> list[dict]:
-    global \
-        _G_BAND, \
-        _G_UP, \
-        _G_PAD_TOP, \
-        _G_DEM_SCALE, \
-        _G_DEM_PX_M, \
-        _G_ALLOW_PRUNE, \
-        _G_SPEED, \
-        _G_DEM_Q
-    assert 0 <= band_idx < BASE_ROWS
-    spec = PLANET_SPECS[body]
-    body_id = BODY_IDS[body]
-    PACKS_PER_BAND = (
-        4  # 4 x 90° quarters per 15° latitude band -> 48 packs/planet (~20-45 MB each)
-    )
-    pack_ids = [band_idx * PACKS_PER_BAND + q for q in range(PACKS_PER_BAND)]
-    out_paths = [out_dir / f"{body}-ecv3-p{pid:02d}.ecv3" for pid in pack_ids]
-    remote_keys = [f"ecv3/{body}/{p.name}" for p in out_paths]
+    lat_top: float,
+    lat_bot: float,
+    workers: int,
+    speed: int,
+    ctx: mp.context.ForkContext,
+    templates_by_half: list[dict[int, tuple[bytes, int, int]]],
+    records_by_half: list[list[Ecv3Record]],
+) -> None:
+    global _G_BAND, _G_UP, _G_PAD_TOP, _G_ALLOW_PRUNE, _G_SPEED
 
-    if not force:
-        if upload_url and upload_token:
-            if all(remote_exists(upload_url, upload_token, k) for k in remote_keys):
-                print(
-                    f"[{body} band {band_idx:02d}] Already uploaded to R2, skipping.",
-                    flush=True,
-                )
-                return []
-        elif all(p.exists() for p in out_paths):
-            print(
-                f"[{body} band {band_idx:02d}] Already exists locally, skipping.",
-                flush=True,
-            )
-            return [verify_ecv3_pack(p, sample_n=2) for p in out_paths]
-
-    t_band = time.time()
-    lat_top = 90.0 - band_idx * (180.0 / BASE_ROWS)
-    lat_bot = 90.0 - (band_idx + 1) * (180.0 / BASE_ROWS)
-    print(
-        f"\n=== [{body} band {band_idx:02d}/11] lat {lat_top:+.1f}° .. {lat_bot:+.1f}° ===",
-        flush=True,
-    )
-
-    templates_by_half: list[dict[int, tuple[bytes, int, int]]] = [
-        {} for _ in range(PACKS_PER_BAND)
-    ]
-    records_by_half: list[list[Ecv3Record]] = [[] for _ in range(PACKS_PER_BAND)]
-    ctx = mp.get_context("fork")
-
-    # ---- STAGE 1: ALBEDO (fetch -> build mips -> encode level-by-level -> free RAM!) ----
     rt_alb = RemoteStripTiff(spec["albedo_url"])
     alb_max_lv = spec["albedo_levels"] - 1
     alb_rows_b = 1 << alb_max_lv
@@ -539,79 +478,84 @@ def pack_band(
     )
     print(f"  Albedo fetched ({alb_w}x{alb_h}) in {time.time() - t0:.1f}s", flush=True)
 
-    if alb_fine is not None:
-        alb_mips: dict[int, tuple[np.ndarray, int]] = {alb_max_lv: (alb_fine, pt_real)}
-        cur, cur_pt = alb_fine, pt_real
-        for lv in range(alb_max_lv - 1, -1, -1):
-            th, tw = (1 << lv) * INNER, (BASE_COLS << lv) * INNER
-            core = cur[cur_pt : cur_pt + (1 << (lv + 1)) * INNER]
-            ds = downsample_2x_u8(core, th, tw)
-            ds_pad = np.pad(ds, ((GUTTER, GUTTER), (0, 0)), mode="edge")
-            del ds
-            alb_mips[lv] = (ds_pad, GUTTER)
-            cur, cur_pt = ds_pad, GUTTER
-        del cur, alb_fine
+    if alb_fine is None:
+        return
 
-        t_enc = time.time()
-        kept_v, pruned_v = 0, 0
-        for lv in range(alb_max_lv + 1):
-            band_arr, pt = alb_mips[lv]
-            rows_b, cols_g = 1 << lv, BASE_COLS << lv
-            q_cols = cols_g // PACKS_PER_BAND
-            up_arr = None
-            if lv > 0:
-                p_arr, p_pt = alb_mips.pop(lv - 1)
-                p_core = p_arr[p_pt : p_pt + (1 << (lv - 1)) * INNER]
-                up_core = parallel_resize_u8(p_core, rows_b * INNER, cols_g * INNER)
-                del p_arr, p_core
-                up_arr = np.pad(up_core, ((GUTTER, GUTTER), (0, 0)), mode="edge")
-                del up_core
+    alb_mips = _build_band_mips(alb_fine, pt_real, alb_max_lv, downsample_2x_u8)
+    del alb_fine
 
-            _G_BAND, _G_UP, _G_PAD_TOP = band_arr, up_arr, pt
-            _G_ALLOW_PRUNE = lv >= (alb_max_lv - 1)
-            _G_SPEED = speed
-            gc.collect()
-            jobs = [
-                (
-                    ecv3_tile_key(0, lv, tx, band_idx * rows_b + lty),
-                    min(PACKS_PER_BAND - 1, tx // q_cols),
-                    tx,
-                    lty,
-                )
-                for lty in range(rows_b)
-                for tx in range(cols_g)
-            ]
-            with ctx.Pool(processes=workers) as pool:
-                for key, half, res in pool.imap_unordered(
-                    _worker_vis, jobs, chunksize=8
-                ):
-                    if res is None:
-                        pruned_v += 1
-                        continue
-                    kept_v += 1
-                    tpl_id, avif_b, grain_u8, used_q = res
-                    hdr, obu, ioff, moff = strip_avif_header(avif_b)
-                    if tpl_id not in templates_by_half[half]:
-                        templates_by_half[half][tpl_id] = (hdr, ioff, moff)
-                    records_by_half[half].append(
-                        Ecv3Record(
-                            key=key,
-                            tpl_id=tpl_id,
-                            obu=obu,
-                            grain_u8=grain_u8,
-                            quality=used_q,
-                        )
-                    )
-            _G_BAND = _G_UP = None
-            del up_arr, band_arr
-        alb_mips.clear()
+    t_enc = time.time()
+    kept_v, pruned_v = 0, 0
+    for lv in range(alb_max_lv + 1):
+        band_arr, pt = alb_mips[lv]
+        rows_b, cols_g = 1 << lv, BASE_COLS << lv
+        q_cols = cols_g // PACKS_PER_BAND
+        up_arr = None
+        if lv > 0:
+            p_arr, p_pt = alb_mips.pop(lv - 1)
+            p_core = p_arr[p_pt : p_pt + (1 << (lv - 1)) * INNER]
+            up_core = parallel_resize_u8(p_core, rows_b * INNER, cols_g * INNER)
+            del p_arr, p_core
+            up_arr = np.pad(up_core, ((GUTTER, GUTTER), (0, 0)), mode="edge")
+            del up_core
+
+        _G_BAND, _G_UP, _G_PAD_TOP = band_arr, up_arr, pt
+        _G_ALLOW_PRUNE = lv >= (alb_max_lv - 1)
+        _G_SPEED = speed
         gc.collect()
-        print(
-            f"  Albedo encoded: {kept_v} kept, {pruned_v} pruned in {time.time() - t_enc:.1f}s",
-            flush=True,
-        )
+        jobs = [
+            (
+                ecv3_tile_key(0, lv, tx, band_idx * rows_b + lty),
+                min(PACKS_PER_BAND - 1, tx // q_cols),
+                tx,
+                lty,
+            )
+            for lty in range(rows_b)
+            for tx in range(cols_g)
+        ]
+        with ctx.Pool(processes=workers) as pool:
+            for key, half, res in pool.imap_unordered(_worker_vis, jobs, chunksize=8):
+                if res is None:
+                    pruned_v += 1
+                    continue
+                kept_v += 1
+                tpl_id, avif_b, grain_u8, used_q = res
+                hdr, obu, ioff, moff = strip_avif_header(avif_b)
+                if tpl_id not in templates_by_half[half]:
+                    templates_by_half[half][tpl_id] = (hdr, ioff, moff)
+                records_by_half[half].append(
+                    Ecv3Record(
+                        key=key,
+                        tpl_id=tpl_id,
+                        obu=obu,
+                        grain_u8=grain_u8,
+                        quality=used_q,
+                    )
+                )
+        _G_BAND = _G_UP = None
+        del up_arr, band_arr
+    alb_mips.clear()
+    gc.collect()
+    print(
+        f"  Albedo encoded: {kept_v} kept, {pruned_v} pruned in {time.time() - t_enc:.1f}s",
+        flush=True,
+    )
 
-    # ---- STAGE 2: 10-BIT HEIGHT DEM (fetch -> build int16 mips -> encode -> free RAM!) ----
+
+def _encode_dem_band(
+    body: str,
+    spec: dict,
+    band_idx: int,
+    lat_top: float,
+    lat_bot: float,
+    workers: int,
+    dem_q: int,
+    ctx: mp.context.ForkContext,
+    templates_by_half: list[dict[int, tuple[bytes, int, int]]],
+    records_by_half: list[list[Ecv3Record]],
+) -> None:
+    global _G_BAND, _G_UP, _G_PAD_TOP, _G_ALLOW_PRUNE, _G_DEM_SCALE, _G_DEM_PX_M, _G_DEM_Q
+
     rt_dem = RemoteStripTiff(spec["dem_url"])
     dem_max_lv = spec["dem_levels"] - 1
     dem_rows_b = 1 << dem_max_lv
@@ -639,89 +583,130 @@ def pack_band(
         flush=True,
     )
 
-    if dem_fine is not None:
-        if body == "moon":
-            t_ds = time.time()
-            dem_clean = destripe_dem_band_i16(dem_fine, spec["dem_scale_m"])
-            del dem_fine
-            dem_fine = dem_clean
-            gc.collect()
-            print(
-                f"  DEM destriped  (2-scale LOLA notch) in {time.time() - t_ds:.1f}s",
-                flush=True,
-            )
-        dem_mips: dict[int, tuple[np.ndarray, int]] = {dem_max_lv: (dem_fine, d_pt)}
-        cur, cur_pt = dem_fine, d_pt
-        for lv in range(dem_max_lv - 1, -1, -1):
-            th, tw = (1 << lv) * INNER, (BASE_COLS << lv) * INNER
-            core = cur[cur_pt : cur_pt + (1 << (lv + 1)) * INNER]
-            ds = downsample_2x_i16(core, th, tw)
-            ds_pad = np.pad(ds, ((GUTTER, GUTTER), (0, 0)), mode="edge")
-            del ds
-            dem_mips[lv] = (ds_pad, GUTTER)
-            cur, cur_pt = ds_pad, GUTTER
-        del cur, dem_fine
+    if dem_fine is None:
+        return
 
-        t_enc = time.time()
-        kept_d, pruned_d = 0, 0
-        for lv in range(dem_max_lv + 1):
-            band_arr, pt = dem_mips[lv]
-            rows_b, cols_g = 1 << lv, BASE_COLS << lv
-            q_cols = cols_g // PACKS_PER_BAND
-            up_arr = None
-            if lv > 0:
-                p_arr, p_pt = dem_mips.pop(lv - 1)
-                p_core = p_arr[p_pt : p_pt + (1 << (lv - 1)) * INNER]
-                up_core = parallel_resize_i16(p_core, rows_b * INNER, cols_g * INNER)
-                del p_arr, p_core
-                up_arr = np.pad(up_core, ((GUTTER, GUTTER), (0, 0)), mode="edge")
-                del up_core
-
-            _G_BAND, _G_UP, _G_PAD_TOP = band_arr, up_arr, pt
-            _G_DEM_SCALE = spec["dem_scale_m"]
-            _G_DEM_PX_M = (math.pi * spec["radius_m"]) / (BASE_ROWS * rows_b * INNER)
-            _G_ALLOW_PRUNE = lv >= (dem_max_lv - 1)
-            _G_DEM_Q = dem_q
-            gc.collect()
-            jobs = [
-                (
-                    ecv3_tile_key(1, lv, tx, band_idx * rows_b + lty),
-                    min(PACKS_PER_BAND - 1, tx // q_cols),
-                    tx,
-                    lty,
-                )
-                for lty in range(rows_b)
-                for tx in range(cols_g)
-            ]
-            with ctx.Pool(processes=workers) as pool:
-                for key, half, res in pool.imap_unordered(
-                    _worker_dem, jobs, chunksize=8
-                ):
-                    if res is None:
-                        pruned_d += 1
-                        continue
-                    kept_d += 1
-                    avif_b, aux, used_q = res
-                    hdr, obu, ioff, moff = strip_avif_header(avif_b)
-                    if TPL_HEIGHT10 not in templates_by_half[half]:
-                        templates_by_half[half][TPL_HEIGHT10] = (hdr, ioff, moff)
-                    records_by_half[half].append(
-                        Ecv3Record(
-                            key=key,
-                            tpl_id=TPL_HEIGHT10,
-                            obu=obu,
-                            quality=used_q,
-                            aux=aux,
-                        )
-                    )
-            _G_BAND = _G_UP = None
-            del up_arr, band_arr
-            print(
-                f"    DEM L{lv}: {kept_d} kept, {pruned_d} pruned ({time.time() - t_enc:.1f}s)",
-                flush=True,
-            )
-        dem_mips.clear()
+    if body == "moon":
+        t_ds = time.time()
+        dem_clean = destripe_dem_band_i16(dem_fine, spec["dem_scale_m"])
+        del dem_fine
+        dem_fine = dem_clean
         gc.collect()
+        print(
+            f"  DEM destriped  (2-scale LOLA notch) in {time.time() - t_ds:.1f}s",
+            flush=True,
+        )
+    dem_mips = _build_band_mips(dem_fine, d_pt, dem_max_lv, downsample_2x_i16)
+    del dem_fine
+
+    t_enc = time.time()
+    kept_d, pruned_d = 0, 0
+    for lv in range(dem_max_lv + 1):
+        band_arr, pt = dem_mips[lv]
+        rows_b, cols_g = 1 << lv, BASE_COLS << lv
+        q_cols = cols_g // PACKS_PER_BAND
+        up_arr = None
+        if lv > 0:
+            p_arr, p_pt = dem_mips.pop(lv - 1)
+            p_core = p_arr[p_pt : p_pt + (1 << (lv - 1)) * INNER]
+            up_core = parallel_resize_i16(p_core, rows_b * INNER, cols_g * INNER)
+            del p_arr, p_core
+            up_arr = np.pad(up_core, ((GUTTER, GUTTER), (0, 0)), mode="edge")
+            del up_core
+
+        _G_BAND, _G_UP, _G_PAD_TOP = band_arr, up_arr, pt
+        _G_DEM_SCALE = spec["dem_scale_m"]
+        _G_DEM_PX_M = (math.pi * spec["radius_m"]) / (BASE_ROWS * rows_b * INNER)
+        _G_ALLOW_PRUNE = lv >= (dem_max_lv - 1)
+        _G_DEM_Q = dem_q
+        gc.collect()
+        jobs = [
+            (
+                ecv3_tile_key(1, lv, tx, band_idx * rows_b + lty),
+                min(PACKS_PER_BAND - 1, tx // q_cols),
+                tx,
+                lty,
+            )
+            for lty in range(rows_b)
+            for tx in range(cols_g)
+        ]
+        with ctx.Pool(processes=workers) as pool:
+            for key, half, res in pool.imap_unordered(_worker_dem, jobs, chunksize=8):
+                if res is None:
+                    pruned_d += 1
+                    continue
+                kept_d += 1
+                avif_b, aux, used_q = res
+                hdr, obu, ioff, moff = strip_avif_header(avif_b)
+                if TPL_HEIGHT10 not in templates_by_half[half]:
+                    templates_by_half[half][TPL_HEIGHT10] = (hdr, ioff, moff)
+                records_by_half[half].append(
+                    Ecv3Record(
+                        key=key,
+                        tpl_id=TPL_HEIGHT10,
+                        obu=obu,
+                        quality=used_q,
+                        aux=aux,
+                    )
+                )
+        _G_BAND = _G_UP = None
+        del up_arr, band_arr
+        print(
+            f"    DEM L{lv}: {kept_d} kept, {pruned_d} pruned ({time.time() - t_enc:.1f}s)",
+            flush=True,
+        )
+    dem_mips.clear()
+    gc.collect()
+
+
+def pack_band(
+    body: str,
+    band_idx: int,
+    out_dir: Path,
+    speed: int = 8,
+    dem_q: int = 74,
+    workers: int = 16,
+    upload_url: str | None = None,
+    upload_token: str | None = None,
+    keep_local: bool = True,
+    force: bool = False,
+) -> list[dict]:
+    assert 0 <= band_idx < BASE_ROWS
+    spec = PLANET_SPECS[body]
+    body_id = BODY_IDS[body]
+    pack_ids = [band_idx * PACKS_PER_BAND + q for q in range(PACKS_PER_BAND)]
+    out_paths = [out_dir / f"{body}-ecv3-p{pid:02d}.ecv3" for pid in pack_ids]
+    remote_keys = [f"ecv3/{body}/{p.name}" for p in out_paths]
+
+    if not force:
+        if upload_url and upload_token:
+            if all(remote_exists(upload_url, upload_token, k) for k in remote_keys):
+                print(
+                    f"[{body} band {band_idx:02d}] Already uploaded to R2, skipping.",
+                    flush=True,
+                )
+                return []
+        elif all(p.exists() for p in out_paths):
+            print(
+                f"[{body} band {band_idx:02d}] Already exists locally, skipping.",
+                flush=True,
+            )
+            return [verify_ecv3_pack(p, sample_n=2) for p in out_paths]
+
+    t_band = time.time()
+    lat_top = 90.0 - band_idx * (180.0 / BASE_ROWS)
+    lat_bot = 90.0 - (band_idx + 1) * (180.0 / BASE_ROWS)
+    print(
+        f"\n=== [{body} band {band_idx:02d}/11] lat {lat_top:+.1f}° .. {lat_bot:+.1f}° ===",
+        flush=True,
+    )
+
+    templates_by_half: list[dict[int, tuple[bytes, int, int]]] = [{} for _ in range(PACKS_PER_BAND)]
+    records_by_half: list[list[Ecv3Record]] = [[] for _ in range(PACKS_PER_BAND)]
+    ctx = mp.get_context("fork")
+
+    _encode_albedo_band(spec, band_idx, lat_top, lat_bot, workers, speed, ctx, templates_by_half, records_by_half)
+    _encode_dem_band(body, spec, band_idx, lat_top, lat_bot, workers, dem_q, ctx, templates_by_half, records_by_half)
 
     summaries = []
     for half in range(PACKS_PER_BAND):
@@ -741,7 +726,8 @@ def pack_band(
         )
         ver = verify_ecv3_pack(out_p, sample_n=6)
         print(
-            f"  Wrote & verified {out_p.name}: {sz / 1e6:.2f} MB ({ver['tiles']} tiles, tpls={ver['templates']}, ok={ver['verified_decoded']})",
+            f"  Wrote & verified {out_p.name}: {sz / 1e6:.2f} MB "
+            f"({ver['tiles']} tiles, tpls={ver['templates']}, ok={ver['verified_decoded']})",
             flush=True,
         )
         if upload_url and upload_token:
@@ -765,18 +751,14 @@ def pack_band(
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--body", choices=["moon", "mars"], required=True)
-    ap.add_argument(
-        "--bands", type=str, default=None, help="Comma-separated band indices 0..11"
-    )
+    ap.add_argument("--bands", type=str, default=None, help="Comma-separated band indices 0..11")
     ap.add_argument("--shard", type=str, default=None, help="Shard spec i/N (e.g. 0/6)")
     ap.add_argument("--out-dir", type=Path, default=Path("temp/ecv3-out"))
     ap.add_argument("--speed", type=int, default=8)
     ap.add_argument("--dem-q", type=int, default=92)
     ap.add_argument("--workers", type=int, default=min(os.cpu_count() or 8, 16))
     ap.add_argument("--upload-url", type=str, default=os.environ.get("ECV3_UPLOAD_URL"))
-    ap.add_argument(
-        "--upload-token", type=str, default=os.environ.get("ECV3_UPLOAD_TOKEN")
-    )
+    ap.add_argument("--upload-token", type=str, default=os.environ.get("ECV3_UPLOAD_TOKEN"))
     ap.add_argument("--delete-after-upload", action="store_true")
     ap.add_argument(
         "--force",
@@ -813,9 +795,7 @@ def main() -> None:
                 force=args.force,
             )
         )
-    print(
-        f"\nDONE {args.body}: {len(all_res)} packs, {sum(r['bytes'] for r in all_res) / 1e6:.2f} MB total."
-    )
+    print(f"\nDONE {args.body}: {len(all_res)} packs, {sum(r['bytes'] for r in all_res) / 1e6:.2f} MB total.")
 
 
 if __name__ == "__main__":

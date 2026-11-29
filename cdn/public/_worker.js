@@ -58,6 +58,155 @@ function sendObject(request, headers, body) {
   return new Response(request.method === 'HEAD' ? null : body, { headers })
 }
 
+function ecv3Headers(object, cacheControl, length = object.size) {
+  return new Headers({
+    ...cors,
+    'Content-Type': 'application/octet-stream',
+    ETag: object.httpEtag,
+    'Accept-Ranges': 'bytes',
+    'Content-Length': String(length),
+    'Cache-Control': cacheControl,
+  })
+}
+
+function unsatisfiableRange(request, size) {
+  return message(request, 416, 'Range not satisfiable', { 'Content-Range': `bytes */${size}` })
+}
+
+function ecv3RangeResponse(body, headers, viaQuery) {
+  if (viaQuery) headers.delete('Content-Range')
+  return new Response(body, { status: viaQuery ? 200 : 206, headers })
+}
+
+async function handleEcv3Head(request, bucket, key, cacheControl, range, viaQuery) {
+  const head = await bucket.head(key)
+  if (!head) return message(request, 404, 'Asset not found')
+  if (!range) return sendObject(request, ecv3Headers(head, cacheControl), null)
+  const { offset } = range
+  if (offset >= head.size) return unsatisfiableRange(request, head.size)
+  const available = head.size - offset
+  const length = Math.min(range.length ?? available, available)
+  const headers = ecv3Headers(head, cacheControl, length)
+  headers.set('Content-Range', `bytes ${offset}-${offset + length - 1}/${head.size}`)
+  return ecv3RangeResponse(null, headers, viaQuery)
+}
+
+function ecv3RangeCacheKey(url, { offset, length }) {
+  const version = url.searchParams.get('v') ?? ''
+  if (length === undefined || length > maxCacheableChunkBytes || (version !== '' && !validVersionParam.test(version))) {
+    return null
+  }
+  const cacheUrl = new URL(url)
+  cacheUrl.search = `?v=${encodeURIComponent(version)}&r=${offset}-${length}`
+  return new Request(cacheUrl)
+}
+
+async function handleEcv3Range(request, bucket, key, context, { range, viaQuery, cacheControl, cacheKey }) {
+  if (cacheKey) {
+    const cached = await caches.default.match(cacheKey)
+    if (cached) {
+      const headers = new Headers(cached.headers)
+      headers.set('Cache-Control', cacheControl)
+      headers.set('Cache-Status', 'EarthConnect; hit')
+      return ecv3RangeResponse(cached.body, headers, viaQuery)
+    }
+  }
+  let object
+  try {
+    object = await bucket.get(key, { range })
+  } catch {
+    const head = await bucket.head(key)
+    if (!head) return message(request, 404, 'Asset not found')
+    return unsatisfiableRange(request, head.size)
+  }
+  if (!object) return message(request, 404, 'Asset not found')
+  const offset = object.range?.offset ?? 0
+  const length = object.range?.length ?? Math.max(0, object.size - offset)
+  if (offset >= object.size || length <= 0) {
+    if (object.body) context.waitUntil(object.body.cancel().catch(() => {}))
+    return unsatisfiableRange(request, object.size)
+  }
+  const headers = ecv3Headers(object, cacheControl, length)
+  headers.set('Content-Range', `bytes ${offset}-${offset + length - 1}/${object.size}`)
+  if (!cacheKey) return ecv3RangeResponse(object.body, headers, viaQuery)
+
+  const [clientStream, cacheStream] = object.body.tee()
+  context.waitUntil(caches.default.put(cacheKey, new Response(cacheStream, { status: 200, headers })).catch(() => {}))
+  headers.set('Cache-Status', 'EarthConnect; fwd=miss')
+  return ecv3RangeResponse(clientStream, headers, viaQuery)
+}
+
+async function handleEcv3Full(request, bucket, key, cacheControl) {
+  const object = await bucket.get(key)
+  if (!object) return message(request, 404, 'Asset not found')
+  return sendObject(request, ecv3Headers(object, cacheControl), object.body)
+}
+
+function handleEcv3(request, bucket, key, url, context) {
+  const rangeHeader = request.headers.get('Range')
+  const queryRange = url.searchParams.get('r')
+  // A distinct URL and 200 response avoid Chromium's per-URL cache writer lock
+  // on 206 Partial Content and avoid a CORS preflight.
+  const viaQuery = !rangeHeader && queryRange !== null
+  const range = viaQuery ? parseQueryRange(queryRange) : parseByteRange(rangeHeader)
+  if (range === 'invalid') return message(request, 416, 'Invalid range')
+  const cacheControl = url.searchParams.has('v') ? 'public, max-age=31536000, immutable' : 'public, max-age=3600'
+  if (request.method === 'HEAD') return handleEcv3Head(request, bucket, key, cacheControl, range, viaQuery)
+  if (!range) return handleEcv3Full(request, bucket, key, cacheControl)
+  return handleEcv3Range(request, bucket, key, context, {
+    range,
+    viaQuery,
+    cacheControl,
+    cacheKey: ecv3RangeCacheKey(url, range),
+  })
+}
+
+async function readAssetObject(request, bucket, key) {
+  if (request.method === 'HEAD') return bucket.head(key)
+  if (request.headers.has('If-None-Match')) {
+    const head = await bucket.head(key)
+    if (!head || matchesEtag(request, head.httpEtag)) return head
+  }
+  return bucket.get(key)
+}
+
+async function handleAsset(request, bucket, key, url, immutable, context) {
+  const headOnly = request.method === 'HEAD'
+  // Object identity is determined by its path. Queries cannot fragment the cache.
+  url.search = ''
+  const cacheKey = new Request(url)
+  if (immutable) {
+    const cached = await caches.default.match(cacheKey)
+    if (cached) {
+      const headers = new Headers(cached.headers)
+      headers.set('Cache-Status', 'EarthConnect; hit')
+      if (cached.body && (request.method === 'HEAD' || matchesEtag(request, headers.get('ETag')))) {
+        context.waitUntil(cached.body.cancel().catch(() => {}))
+      }
+      return sendObject(request, headers, cached.body)
+    }
+  }
+
+  const object = await readAssetObject(request, bucket, key)
+  if (!object) return message(request, 404, 'Asset not found')
+
+  const headers = new Headers(cors)
+  object.writeHttpMetadata(headers)
+  headers.set('ETag', object.httpEtag)
+  headers.set('Content-Length', String(object.size))
+  headers.set('Cache-Control', immutable ? 'public, max-age=31536000, immutable' : 'public, max-age=0, must-revalidate')
+  if (immutable) headers.set('Cache-Status', 'EarthConnect; fwd=miss')
+
+  const response = sendObject(request, headers, object.body)
+  if (response.status === 304 && object.body) {
+    context.waitUntil(object.body.cancel().catch(() => {}))
+  }
+  if (immutable && !headOnly && response.status === 200) {
+    context.waitUntil(caches.default.put(cacheKey, response.clone()).catch(() => {}))
+  }
+  return response
+}
+
 export default {
   async fetch(request, env, context) {
     if (request.method === 'OPTIONS') {
@@ -84,158 +233,7 @@ export default {
     }
 
     const bucket = env.EARTH_ASSETS
-    const headOnly = request.method === 'HEAD'
-
-    if (isEcv3) {
-      const rangeHeader = request.headers.get('Range')
-      const queryRangeParam = url.searchParams.get('r')
-      // Support ?r=offset-length query ranges (returns HTTP 200 with unique per-chunk URL) so browsers
-      // bypass Chromium's per-URL HTTP cache writer lock on 206 Partial Content and avoid CORS preflight.
-      const viaQuery = !rangeHeader && queryRangeParam !== null
-      const parsedRange = viaQuery ? parseQueryRange(queryRangeParam) : parseByteRange(rangeHeader)
-      if (parsedRange === 'invalid') {
-        return message(request, 416, 'Invalid range')
-      }
-      // Versioned ECV3 URLs (?v=q92, ?v=e1) are immutable so browser disk cache and CF edge cache
-      // can retain 64 KiB chunks long-term instead of expiring every hour.
-      const ecv3CacheControl = url.searchParams.has('v')
-        ? 'public, max-age=31536000, immutable'
-        : 'public, max-age=3600'
-      if (headOnly) {
-        const head = await bucket.head(key)
-        if (!head) return message(request, 404, 'Asset not found')
-        const headers = new Headers(cors)
-        headers.set('Content-Type', 'application/octet-stream')
-        headers.set('ETag', head.httpEtag)
-        headers.set('Accept-Ranges', 'bytes')
-        headers.set('Cache-Control', ecv3CacheControl)
-        if (parsedRange) {
-          if (parsedRange.offset >= head.size) {
-            return message(request, 416, 'Range not satisfiable', { 'Content-Range': `bytes */${head.size}` })
-          }
-          const rLen =
-            parsedRange.length !== undefined
-              ? Math.min(parsedRange.length, head.size - parsedRange.offset)
-              : head.size - parsedRange.offset
-          headers.set('Content-Length', String(rLen))
-          if (!viaQuery) {
-            headers.set('Content-Range', `bytes ${parsedRange.offset}-${parsedRange.offset + rLen - 1}/${head.size}`)
-            return new Response(null, { status: 206, headers })
-          }
-          return new Response(null, { status: 200, headers })
-        }
-        headers.set('Content-Length', String(head.size))
-        return sendObject(request, headers, null)
-      }
-      if (parsedRange) {
-        const v = url.searchParams.get('v') ?? ''
-        const cacheableRange =
-          parsedRange.length !== undefined &&
-          parsedRange.length <= maxCacheableChunkBytes &&
-          (v === '' || validVersionParam.test(v))
-        let rangeCacheKey = null
-        if (cacheableRange) {
-          const rangeCacheUrl = new URL(url)
-          rangeCacheUrl.search = `?v=${encodeURIComponent(v)}&r=${parsedRange.offset}-${parsedRange.length}`
-          rangeCacheKey = new Request(rangeCacheUrl)
-          const cached = await caches.default.match(rangeCacheKey)
-          if (cached) {
-            const headers = new Headers(cached.headers)
-            headers.set('Cache-Control', ecv3CacheControl)
-            headers.set('Cache-Status', 'EarthConnect; hit')
-            if (viaQuery) headers.delete('Content-Range')
-            return new Response(cached.body, { status: viaQuery ? 200 : 206, headers })
-          }
-        }
-        let object
-        try {
-          object = await bucket.get(key, { range: parsedRange })
-        } catch {
-          const head = await bucket.head(key)
-          if (!head) return message(request, 404, 'Asset not found')
-          return message(request, 416, 'Range not satisfiable', { 'Content-Range': `bytes */${head.size}` })
-        }
-        if (!object) return message(request, 404, 'Asset not found')
-        const r = object.range ?? { offset: 0, length: object.size }
-        const rOff = r.offset ?? 0
-        const rLen = r.length ?? Math.max(0, object.size - rOff)
-        if (rOff >= object.size || rLen <= 0) {
-          if (object.body) context.waitUntil(object.body.cancel().catch(() => {}))
-          return message(request, 416, 'Range not satisfiable', { 'Content-Range': `bytes */${object.size}` })
-        }
-        const cacheHeaders = new Headers(cors)
-        cacheHeaders.set('Content-Type', 'application/octet-stream')
-        cacheHeaders.set('ETag', object.httpEtag)
-        cacheHeaders.set('Accept-Ranges', 'bytes')
-        cacheHeaders.set('Content-Range', `bytes ${rOff}-${rOff + rLen - 1}/${object.size}`)
-        cacheHeaders.set('Content-Length', String(rLen))
-        cacheHeaders.set('Cache-Control', ecv3CacheControl)
-        if (rangeCacheKey) {
-          const [clientStream, cacheStream] = object.body.tee()
-          context.waitUntil(
-            caches.default
-              .put(rangeCacheKey, new Response(cacheStream, { status: 200, headers: cacheHeaders }))
-              .catch(() => {}),
-          )
-          const clientHeaders = new Headers(cacheHeaders)
-          if (viaQuery) clientHeaders.delete('Content-Range')
-          clientHeaders.set('Cache-Status', 'EarthConnect; fwd=miss')
-          return new Response(clientStream, { status: viaQuery ? 200 : 206, headers: clientHeaders })
-        }
-        const clientHeaders = new Headers(cacheHeaders)
-        if (viaQuery) clientHeaders.delete('Content-Range')
-        return new Response(object.body, { status: viaQuery ? 200 : 206, headers: clientHeaders })
-      }
-      const object = await bucket.get(key)
-      if (!object) return message(request, 404, 'Asset not found')
-      const headers = new Headers(cors)
-      headers.set('Content-Type', 'application/octet-stream')
-      headers.set('ETag', object.httpEtag)
-      headers.set('Accept-Ranges', 'bytes')
-      headers.set('Content-Length', String(object.size))
-      headers.set('Cache-Control', ecv3CacheControl)
-      return sendObject(request, headers, object.body)
-    }
-
-    // Object identity is determined by its path. Queries cannot fragment the cache.
-    url.search = ''
-    const cacheKey = new Request(url)
-    if (immutable) {
-      const cached = await caches.default.match(cacheKey)
-      if (cached) {
-        const headers = new Headers(cached.headers)
-        headers.set('Cache-Status', 'EarthConnect; hit')
-        if (cached.body && (request.method === 'HEAD' || matchesEtag(request, headers.get('ETag')))) {
-          context.waitUntil(cached.body.cancel().catch(() => {}))
-        }
-        return sendObject(request, headers, cached.body)
-      }
-    }
-
-    const ifNoneMatch = request.headers.has('If-None-Match')
-    let object = headOnly || ifNoneMatch ? await bucket.head(key) : await bucket.get(key)
-    if (object && !headOnly && ifNoneMatch && !matchesEtag(request, object.httpEtag)) {
-      object = await bucket.get(key)
-    }
-    if (!object) return message(request, 404, 'Asset not found')
-
-    const headers = new Headers(cors)
-    object.writeHttpMetadata(headers)
-    headers.set('ETag', object.httpEtag)
-    headers.set('Content-Length', String(object.size))
-    headers.set(
-      'Cache-Control',
-      immutable ? 'public, max-age=31536000, immutable' : 'public, max-age=0, must-revalidate',
-    )
-    if (immutable) headers.set('Cache-Status', 'EarthConnect; fwd=miss')
-
-    const response = sendObject(request, headers, object.body)
-    if (response.status === 304 && object.body) {
-      context.waitUntil(object.body.cancel().catch(() => {}))
-    }
-    if (immutable && !headOnly && response.status === 200) {
-      context.waitUntil(caches.default.put(cacheKey, response.clone()).catch(() => {}))
-    }
-    return response
+    if (isEcv3) return handleEcv3(request, bucket, key, url, context)
+    return handleAsset(request, bucket, key, url, immutable, context)
   },
 }

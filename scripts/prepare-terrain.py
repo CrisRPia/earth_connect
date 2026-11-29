@@ -21,9 +21,7 @@ parser.add_argument(
 )
 args = parser.parse_args()
 if args.reuse_elevation:
-    previous_path = (
-        destination if destination.exists() else binary.with_name("earth-elevation.png")
-    )
+    previous_path = destination if destination.exists() else binary.with_name("earth-elevation.png")
     previous = np.asarray(Image.open(previous_path)).astype(np.int32)
     elevation = previous[:, :, 0] * 256 + previous[:, :, 1] - 32768
 else:
@@ -33,12 +31,10 @@ else:
         CPL_VSIL_CURL_ALLOWED_EXTENSIONS=".tif",
     ):
         with rasterio.open(SOURCE) as src:
-            elevation = src.read(
-                1, out_shape=(2048, 4096), resampling=rasterio.enums.Resampling.average
-            ).astype(np.int32)
-assert (
-    np.isfinite(elevation).all() and elevation.min() > -12000 and elevation.max() < 9000
-)
+            elevation = src.read(1, out_shape=(2048, 4096), resampling=rasterio.enums.Resampling.average).astype(
+                np.int32
+            )
+assert np.isfinite(elevation).all() and elevation.min() > -12000 and elevation.max() < 9000
 
 # Only the connected ocean gets a blue boundary. Enclosed negative elevations
 # (e.g. the Caspian basin) remain land for this layer. Join across the dateline.
@@ -53,7 +49,7 @@ def root(label):
     return label
 
 
-for west, east in zip(labels[:, 0], labels[:, -1]):
+for west, east in zip(labels[:, 0], labels[:, -1], strict=True):
     if west and east:
         parents[root(east)] = root(west)
 roots = np.array([root(label) for label in range(count + 1)])
@@ -93,7 +89,5 @@ for longitude, latitude, is_land in [
     x = int((longitude + 180) / 360 * elevation.shape[1])
     y = int((90 - latitude) / 180 * elevation.shape[0])
     assert bool(decoded[y, x, 2] > 128) == is_land, (longitude, latitude)
-print(
-    f"{destination}: {destination.stat().st_size:,} bytes; {elevation.min()}..{elevation.max()} metres"
-)
+print(f"{destination}: {destination.stat().st_size:,} bytes; {elevation.min()}..{elevation.max()} metres")
 print(f"{binary}: {binary.stat().st_size:,} bytes; lossless numeric payload")

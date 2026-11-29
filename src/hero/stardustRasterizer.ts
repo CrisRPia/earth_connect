@@ -238,13 +238,12 @@ function sampleBlueNoiseCandidates(
         const row = ny * gridW
         for (let nx = xMin; nx <= xMax; nx++) {
           const hit = grid[row + nx]
-          if (hit >= 0) {
-            const dx = fx - acceptedX[hit]
-            const dy = fy - acceptedY[hit]
-            if (dx * dx + dy * dy < minDist2) {
-              blocked = true
-              break
-            }
+          if (hit < 0) continue
+          const dx = fx - acceptedX[hit]
+          const dy = fy - acceptedY[hit]
+          if (dx * dx + dy * dy < minDist2) {
+            blocked = true
+            break
           }
         }
       }
@@ -407,35 +406,14 @@ async function buildDustAssets(): Promise<TitleDustAssets> {
   })
   const signedDist = buildSignedDistanceField(fillPixels, FIELD_W, FIELD_H, supersample, 'average2x2')
 
-  const coreOutlineCand = createCandidates()
-  const edgeOutlineCand = createCandidates()
-  const bevelCand = createCandidates()
-
-  for (let y = 0; y < texH; y++) {
-    const ey = (y + 0.5) / supersample - 0.5
-    for (let x = 0; x < texW; x++) {
-      const ex = (x + 0.5) / supersample - 0.5
-      const pIdx = (y * texW + x) * 4
-      const sA = strokePixels[pIdx + 3]
-      const fA = fillPixels[pIdx + 3]
-      if (sA >= 160) {
-        coreOutlineCand.x.push(x)
-        coreOutlineCand.y.push(y)
-        coreOutlineCand.weight.push(Math.min(1, sA / 235))
-      } else if (sA > 78) {
-        edgeOutlineCand.x.push(x)
-        edgeOutlineCand.y.push(y)
-        edgeOutlineCand.weight.push((sA - 60) / 195)
-      } else if (fA > 150) {
-        const sd = sampleBilinear(signedDist, FIELD_W, FIELD_H, ex, ey)
-        if (sd < -0.35 && sd > -3.1) {
-          bevelCand.x.push(x)
-          bevelCand.y.push(y)
-          bevelCand.weight.push(Math.exp(sd / 1.9))
-        }
-      }
-    }
-  }
+  const { coreOutlineCand, edgeOutlineCand, bevelCand } = collectTitleCandidates(
+    texW,
+    texH,
+    strokePixels,
+    fillPixels,
+    signedDist,
+    supersample,
+  )
 
   const rand = mulberry32(0x9e3779b9)
   const targetOutline = Math.floor(MAX_DUST_PARTICLES * 0.82)
@@ -523,6 +501,46 @@ async function buildDustAssets(): Promise<TitleDustAssets> {
   return { dustCount, dustHomeData, dustInitState }
 }
 
+function collectTitleCandidates(
+  texW: number,
+  texH: number,
+  strokePixels: Uint8ClampedArray,
+  fillPixels: Uint8ClampedArray,
+  signedDist: Float32Array,
+  supersample: number,
+) {
+  const coreOutlineCand = createCandidates()
+  const edgeOutlineCand = createCandidates()
+  const bevelCand = createCandidates()
+
+  for (let y = 0; y < texH; y++) {
+    const ey = (y + 0.5) / supersample - 0.5
+    for (let x = 0; x < texW; x++) {
+      const ex = (x + 0.5) / supersample - 0.5
+      const pIdx = (y * texW + x) * 4
+      const sA = strokePixels[pIdx + 3]
+      const fA = fillPixels[pIdx + 3]
+      if (sA >= 160) {
+        coreOutlineCand.x.push(x)
+        coreOutlineCand.y.push(y)
+        coreOutlineCand.weight.push(Math.min(1, sA / 235))
+      } else if (sA > 78) {
+        edgeOutlineCand.x.push(x)
+        edgeOutlineCand.y.push(y)
+        edgeOutlineCand.weight.push((sA - 60) / 195)
+      } else if (fA > 150) {
+        const sd = sampleBilinear(signedDist, FIELD_W, FIELD_H, ex, ey)
+        if (sd < -0.35 && sd > -3.1) {
+          bevelCand.x.push(x)
+          bevelCand.y.push(y)
+          bevelCand.weight.push(Math.exp(sd / 1.9))
+        }
+      }
+    }
+  }
+  return { coreOutlineCand, edgeOutlineCand, bevelCand }
+}
+
 async function buildCtaDustAssets(): Promise<TitleDustAssets> {
   const supersample = 3
   const letters: readonly { glyph: string; size: number }[] = [
@@ -556,22 +574,7 @@ async function buildCtaDustAssets(): Promise<TitleDustAssets> {
   })
   const signedDist = buildSignedDistanceField(fillPixels, CTA_FIELD_W, CTA_FIELD_H, supersample, 'center')
 
-  const coreCand = createCandidates()
-  const edgeCand = createCandidates()
-  for (let y = 0; y < texH; y++) {
-    for (let x = 0; x < texW; x++) {
-      const sA = strokePixels[(y * texW + x) * 4 + 3]
-      if (sA >= 155) {
-        coreCand.x.push(x)
-        coreCand.y.push(y)
-        coreCand.weight.push(Math.min(1, sA / 235))
-      } else if (sA > 72) {
-        edgeCand.x.push(x)
-        edgeCand.y.push(y)
-        edgeCand.weight.push((sA - 55) / 195)
-      }
-    }
-  }
+  const { coreCand, edgeCand } = collectCtaCandidates(texW, texH, strokePixels)
 
   const rand = mulberry32(0x517cc1b7)
   const picked = sampleBlueNoiseCandidates(coreCand, edgeCand, {
@@ -590,6 +593,39 @@ async function buildCtaDustAssets(): Promise<TitleDustAssets> {
   const dustCount = letterCount + streamCount
   const dustHomeData = new Float32Array(dustCount * 8)
   const dustInitState = new Float32Array(dustCount * CTA_STATE_FLOATS)
+  const { minY, maxY } = fillCtaLetterParticles(picked, signedDist, rand, dustHomeData, dustInitState)
+  fillCtaStreamParticles(picked, rand, dustHomeData, dustInitState, letterCount, streamCount, minY, maxY)
+  return { dustCount, dustHomeData, dustInitState }
+}
+
+function collectCtaCandidates(texW: number, texH: number, strokePixels: Uint8ClampedArray) {
+  const coreCand = createCandidates()
+  const edgeCand = createCandidates()
+  for (let y = 0; y < texH; y++) {
+    for (let x = 0; x < texW; x++) {
+      const sA = strokePixels[(y * texW + x) * 4 + 3]
+      if (sA >= 155) {
+        coreCand.x.push(x)
+        coreCand.y.push(y)
+        coreCand.weight.push(Math.min(1, sA / 235))
+      } else if (sA > 72) {
+        edgeCand.x.push(x)
+        edgeCand.y.push(y)
+        edgeCand.weight.push((sA - 55) / 195)
+      }
+    }
+  }
+  return { coreCand, edgeCand }
+}
+
+function fillCtaLetterParticles(
+  picked: CandidateColumns,
+  signedDist: Float32Array,
+  rand: () => number,
+  dustHomeData: Float32Array,
+  dustInitState: Float32Array,
+) {
+  const pickedCount = picked.x.length
   const ctaShadeCfg = {
     keyMin: 0.62,
     keyRange: 0.38,
@@ -642,7 +678,20 @@ async function buildCtaDustAssets(): Promise<TitleDustAssets> {
     dustInitState[sOff] = vx
     dustInitState[sOff + 1] = vy
   }
+  return { minY, maxY }
+}
 
+function fillCtaStreamParticles(
+  picked: CandidateColumns,
+  rand: () => number,
+  dustHomeData: Float32Array,
+  dustInitState: Float32Array,
+  letterCount: number,
+  streamCount: number,
+  minY: number,
+  maxY: number,
+) {
+  const pickedCount = picked.x.length
   const ySpan = Math.max(1, maxY - minY)
   const lowerPool: number[] = []
   for (let i = 0; i < pickedCount; i++) {
@@ -676,8 +725,6 @@ async function buildCtaDustAssets(): Promise<TitleDustAssets> {
     dustInitState[sOff + 1] = vy
     dustInitState[sOff + 4] = age
   }
-
-  return { dustCount, dustHomeData, dustInitState }
 }
 
 let cachedTitleDustAssets: Promise<TitleDustAssets> | undefined

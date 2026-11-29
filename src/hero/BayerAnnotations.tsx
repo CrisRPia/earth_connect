@@ -2,27 +2,12 @@ import { type RefObject, useEffect, useRef } from 'react'
 import { BAYER_ANCHORS, projectStar, smoothstep, VIEW_H, VIEW_W } from './constellationData.ts'
 import { WAKE_RADIUS } from './constellationTitle.ts'
 
-/**
- * Subtle italic Greek Bayer star annotations (α β γ δ ε) synced to pointer
- * parallax and wake focus over the constellation wordmark.
- */
-export function BayerAnnotations({
-  stageRef,
-  boundsRef,
-  svgClassName,
-  labelClassName,
-  active = true,
-  live,
-}: {
-  stageRef: RefObject<HTMLDivElement | null>
-  boundsRef?: RefObject<HTMLElement | null>
-  svgClassName: string
-  labelClassName: string
-  active?: boolean
-  live?: boolean
-}) {
-  const bayerRefs = useRef<(SVGTextElement | null)[]>([])
-
+function useBayerMotion(
+  stageRef: RefObject<HTMLDivElement | null>,
+  boundsRef: RefObject<HTMLElement | null> | undefined,
+  bayerRefs: RefObject<(SVGTextElement | null)[]>,
+  active: boolean,
+) {
   useEffect(() => {
     if (!active) return
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)')
@@ -120,7 +105,30 @@ export function BayerAnnotations({
       window.removeEventListener('pointerleave', onLeave)
       cancelAnimationFrame(raf)
     }
-  }, [stageRef, boundsRef, active])
+  }, [stageRef, boundsRef, bayerRefs, active])
+}
+
+/**
+ * Subtle italic Greek Bayer star annotations (α β γ δ ε) synced to pointer
+ * parallax and wake focus over the constellation wordmark.
+ */
+export function BayerAnnotations({
+  stageRef,
+  boundsRef,
+  svgClassName,
+  labelClassName,
+  active = true,
+  live,
+}: {
+  stageRef: RefObject<HTMLDivElement | null>
+  boundsRef?: RefObject<HTMLElement | null>
+  svgClassName: string
+  labelClassName: string
+  active?: boolean
+  live?: boolean
+}) {
+  const bayerRefs = useRef<(SVGTextElement | null)[]>([])
+  useBayerMotion(stageRef, boundsRef, bayerRefs, active)
 
   return (
     <svg

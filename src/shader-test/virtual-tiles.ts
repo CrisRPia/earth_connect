@@ -91,20 +91,30 @@ export function paintTilePageTable<S extends { level: number; tx: number; ty: nu
     for (let slotIndex = 0; slotIndex < slots.length; slotIndex++) {
       const slot = slots[slotIndex]
       if (!slot || slot.level !== level || !matches(slot)) continue
-      const x0 = slot.tx * span
-      const y0 = slot.ty * span
-      for (let dy = 0; dy < span; dy++) {
-        const rowOff = (y0 + dy) * pageWidth
-        for (let dx = 0; dx < span; dx++) {
-          const idx = (rowOff + x0 + dx) * 4
-          if (data[idx + PAGE_FINEST_SLOT_OFFSET] < TILE_PAGE_EMPTY) {
-            data[idx + PAGE_FALLBACK_SLOT_OFFSET] = data[idx + PAGE_FINEST_SLOT_OFFSET]
-            data[idx + PAGE_FALLBACK_LEVEL_OFFSET] = data[idx + PAGE_FINEST_LEVEL_OFFSET]
-          }
-          data[idx + PAGE_FINEST_SLOT_OFFSET] = slotIndex
-          data[idx + PAGE_FINEST_LEVEL_OFFSET] = level
-        }
+      paintTileSpan(data, pageWidth, slot.tx * span, slot.ty * span, span, slotIndex, level)
+    }
+  }
+}
+
+function paintTileSpan(
+  data: Uint8Array,
+  pageWidth: number,
+  x0: number,
+  y0: number,
+  span: number,
+  slotIndex: number,
+  level: number,
+) {
+  for (let dy = 0; dy < span; dy++) {
+    const rowOff = ((y0 + dy) * pageWidth + x0) * 4
+    for (let dx = 0; dx < span; dx++) {
+      const idx = rowOff + dx * 4
+      if (data[idx + PAGE_FINEST_SLOT_OFFSET] < TILE_PAGE_EMPTY) {
+        data[idx + PAGE_FALLBACK_SLOT_OFFSET] = data[idx + PAGE_FINEST_SLOT_OFFSET]
+        data[idx + PAGE_FALLBACK_LEVEL_OFFSET] = data[idx + PAGE_FINEST_LEVEL_OFFSET]
       }
+      data[idx + PAGE_FINEST_SLOT_OFFSET] = slotIndex
+      data[idx + PAGE_FINEST_LEVEL_OFFSET] = level
     }
   }
 }

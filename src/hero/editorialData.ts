@@ -144,21 +144,26 @@ export function buildSiteShader(
     tychoProminence: boolean
   },
 ): SiteShaderRule {
-  if (site === 'jezero') {
-    if (opts.jezeroBasin && opts.jezeroArid) {
-      return {
-        name: 'Jezero Crater · Arid basin',
-        description: 'Gently rolling arid basin floor enclosed by rugged 21 km relief',
-        filename: 'jezero-basin.wgsl',
-        source: HERO_BRIDGE_SCORE_SHADER,
-      }
+  if (site === 'jezero') return buildJezeroShader(opts.jezeroBasin, opts.jezeroArid)
+  if (site === 'apollo') return buildApolloShader(opts.apolloBare)
+  return buildTychoShader(opts.tychoProminence)
+}
+
+function buildJezeroShader(basin: boolean, arid: boolean): SiteShaderRule {
+  if (basin && arid) {
+    return {
+      name: 'Jezero Crater · Arid basin',
+      description: 'Gently rolling arid basin floor enclosed by rugged 21 km relief',
+      filename: 'jezero-basin.wgsl',
+      source: HERO_BRIDGE_SCORE_SHADER,
     }
-    if (!opts.jezeroBasin && opts.jezeroArid) {
-      return {
-        name: 'Jezero Crater · 5 km arid ground',
-        description: 'Local 5 km relief and dry bare surface without regional basin constraint',
-        filename: 'jezero-local.wgsl',
-        source: `// Jezero Crater — nearby 5 km ground only (dry & bare)
+  }
+  if (!basin && arid) {
+    return {
+      name: 'Jezero Crater · 5 km arid ground',
+      description: 'Local 5 km relief and dry bare surface without regional basin constraint',
+      filename: 'jezero-local.wgsl',
+      source: `// Jezero Crater — nearby 5 km ground only (dry & bare)
 fn score(cell: EarthCell) -> f32 {
   if (cell.terrain_valid_fraction < 0.9 || cell.landcover_valid_fraction < 0.9 ||
       !has_data(cell.relief_5km_m) || !has_data(cell.annual_precip_mm) ||
@@ -170,14 +175,14 @@ fn score(cell: EarthCell) -> f32 {
   let terrain = exp(-0.5 * (local_relief * local_relief + aridity * aridity));
   return terrain * smoothstep(0.15, 0.78, cell.bare_fraction);
 }`,
-      }
     }
-    if (opts.jezeroBasin && !opts.jezeroArid) {
-      return {
-        name: 'Jezero Crater · Basin shape (any climate)',
-        description: '5 km floor inside a 21 km regional basin regardless of rainfall or cover',
-        filename: 'jezero-terrain.wgsl',
-        source: `// Jezero Crater — 5 km floor & 21 km basin shape (any climate)
+  }
+  if (basin && !arid) {
+    return {
+      name: 'Jezero Crater · Basin shape (any climate)',
+      description: '5 km floor inside a 21 km regional basin regardless of rainfall or cover',
+      filename: 'jezero-terrain.wgsl',
+      source: `// Jezero Crater — 5 km floor & 21 km basin shape (any climate)
 fn score(cell: EarthCell) -> f32 {
   if (cell.terrain_valid_fraction < 0.9 || !has_data(cell.relief_5km_m) ||
       !has_data(cell.relief_21km_m) || !has_data(cell.tpi_21km_m)) {
@@ -190,13 +195,13 @@ fn score(cell: EarthCell) -> f32 {
   );
   return exp(-0.5 * dot(difference, difference) * 0.65);
 }`,
-      }
     }
-    return {
-      name: 'Jezero Crater · 5 km relief (any climate)',
-      description: 'Local 5 km rolling terrain anywhere on Earth',
-      filename: 'jezero-local-any.wgsl',
-      source: `// Jezero Crater — nearby 5 km ground only (any climate)
+  }
+  return {
+    name: 'Jezero Crater · 5 km relief (any climate)',
+    description: 'Local 5 km rolling terrain anywhere on Earth',
+    filename: 'jezero-local-any.wgsl',
+    source: `// Jezero Crater — nearby 5 km ground only (any climate)
 fn score(cell: EarthCell) -> f32 {
   if (cell.terrain_valid_fraction < 0.9 || !has_data(cell.relief_5km_m)) {
     return NO_SCORE;
@@ -204,23 +209,23 @@ fn score(cell: EarthCell) -> f32 {
   let local_relief = (cell.relief_5km_m - 95.0) / 110.0;
   return exp(-0.5 * local_relief * local_relief);
 }`,
+  }
+}
+
+function buildApolloShader(bare: boolean): SiteShaderRule {
+  if (bare) {
+    return {
+      name: 'Tranquility Base · Exposed plains',
+      description: 'Flat 1 km slope and gentle 5 km relief on bare exposed ground',
+      filename: 'apollo-11.wgsl',
+      source: HERO_MOON_SCORE_SHADER,
     }
   }
-
-  if (site === 'apollo') {
-    if (opts.apolloBare) {
-      return {
-        name: 'Tranquility Base · Exposed plains',
-        description: 'Flat 1 km slope and gentle 5 km relief on bare exposed ground',
-        filename: 'apollo-11.wgsl',
-        source: HERO_MOON_SCORE_SHADER,
-      }
-    }
-    return {
-      name: 'Tranquility Base · Terrain only',
-      description: 'Flat 1 km slope and gentle 5 km relief across any land cover',
-      filename: 'apollo-11-terrain.wgsl',
-      source: `// Apollo 11 · Tranquility Base (any ground cover)
+  return {
+    name: 'Tranquility Base · Terrain only',
+    description: 'Flat 1 km slope and gentle 5 km relief across any land cover',
+    filename: 'apollo-11-terrain.wgsl',
+    source: `// Apollo 11 · Tranquility Base (any ground cover)
 fn score(cell: EarthCell) -> f32 {
   if (cell.terrain_valid_fraction < 0.9 ||
       !has_data(cell.slope_mean_deg) || !has_data(cell.relief_5km_m)) {
@@ -230,10 +235,11 @@ fn score(cell: EarthCell) -> f32 {
   let relief_err = (cell.relief_5km_m - 65.0) / 85.0;
   return exp(-0.5 * (slope_err * slope_err + relief_err * relief_err));
 }`,
-    }
   }
+}
 
-  if (opts.tychoProminence) {
+function buildTychoShader(prominence: boolean): SiteShaderRule {
+  if (prominence) {
     return {
       name: 'Tycho North Rim · High-prominence ridges',
       description: 'Steep slopes rising prominently above surrounding 21 km relief',

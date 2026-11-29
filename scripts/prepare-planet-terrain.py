@@ -44,9 +44,7 @@ def area_resample_dem(
         band = np.empty((sy1 - sy0, src_w), dtype=np.float32)
         raw = mem[sy0:sy1]
         if np.any(raw == -32768):
-            raise ValueError(
-                f"{source_path} contains missing (-32768) samples in rows {sy0}..{sy1}"
-            )
+            raise ValueError(f"{source_path} contains missing (-32768) samples in rows {sy0}..{sy1}")
         band[:, :half_x] = raw[:, half_x:]
         band[:, half_x:] = raw[:, :half_x]
         band *= scale
@@ -93,9 +91,7 @@ def encode_ect2(elevations: np.ndarray, output: Path, zstd_level: int = 19) -> N
     h, w = elevations.shape
     rounded = np.rint(elevations).astype(np.int32)
     if rounded.min() < -32768 or rounded.max() > 32767:
-        raise ValueError(
-            f"Elevation range {rounded.min()}..{rounded.max()} exceeds int16 metres"
-        )
+        raise ValueError(f"Elevation range {rounded.min()}..{rounded.max()} exceeds int16 metres")
     codes = (rounded + 32768).astype(np.uint16)
 
     # 2D predictor: pred(0,0)=32768, pred(0,x)=left, pred(y,0)=above, pred(y,x)=(left+above)>>1
@@ -103,9 +99,7 @@ def encode_ect2(elevations: np.ndarray, output: Path, zstd_level: int = 19) -> N
     pred[0, 0] = 32768
     pred[0, 1:] = codes[0, :-1]
     pred[1:, 0] = codes[:-1, 0]
-    pred[1:, 1:] = (
-        codes[1:, :-1].astype(np.int32) + codes[:-1, 1:].astype(np.int32)
-    ) >> 1
+    pred[1:, 1:] = (codes[1:, :-1].astype(np.int32) + codes[:-1, 1:].astype(np.int32)) >> 1
 
     delta = (codes.astype(np.int32) - pred) & 0xFFFF
     signed = np.where(delta >= 32768, delta - 65536, delta).astype(np.int32)
@@ -133,9 +127,7 @@ def encode_ect2(elevations: np.ndarray, output: Path, zstd_level: int = 19) -> N
     )
     output.write_bytes(header + proc.stdout)
     size_mb = (len(header) + len(proc.stdout)) / (1024 * 1024)
-    print(
-        f"{output}: {w} × {h} ECT2, {rounded.min()}..{rounded.max()} m, {size_mb:.2f} MiB"
-    )
+    print(f"{output}: {w} × {h} ECT2, {rounded.min()}..{rounded.max()} m, {size_mb:.2f} MiB")
 
 
 def prepare_albedo(
@@ -152,10 +144,7 @@ def prepare_albedo(
     src_arr = np.asarray(im, dtype=np.uint8)
     if float(src_arr[:, 0].mean()) < 10.0 and float(src_arr[:, 1].mean()) > 20.0:
         src_arr = src_arr.copy()
-        src_arr[:, 0] = (
-            (src_arr[:, -1].astype(np.uint16) + src_arr[:, 1].astype(np.uint16) + 1)
-            >> 1
-        ).astype(np.uint8)
+        src_arr[:, 0] = ((src_arr[:, -1].astype(np.uint16) + src_arr[:, 1].astype(np.uint16) + 1) >> 1).astype(np.uint8)
         im.close()
         im = Image.fromarray(src_arr, mode="RGB")
     if im.size != (dst_w, dst_h):
@@ -182,29 +171,21 @@ def prepare_albedo(
     if fmt == "webp":
         out.save(output, format="WEBP", quality=quality, method=6)
     else:
-        out.save(
-            output, format="JPEG", quality=quality, progressive=True, optimize=True
-        )
+        out.save(output, format="JPEG", quality=quality, progressive=True, optimize=True)
     size_mb = output.stat().st_size / (1024 * 1024)
     print(f"{output}: {dst_w} × {dst_h} {fmt.upper()} q{quality}, {size_mb:.2f} MiB")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--moon-dem", type=Path, help="LOLA LDEM_64 (23040x11520 <i2, 0.5 m)"
-    )
+    parser.add_argument("--moon-dem", type=Path, help="LOLA LDEM_64 (23040x11520 <i2, 0.5 m)")
     parser.add_argument(
         "--mars-dem",
         type=Path,
         help="MOLA MEG032 megt90n000fb.img (11520x5760 >i2, 1.0 m)",
     )
-    parser.add_argument(
-        "--moon-albedo", type=Path, help="LRO WAC lroc_color_poles_8k.tif"
-    )
-    parser.add_argument(
-        "--mars-albedo", type=Path, help="USGS Mars_Viking_ClrMosaic_global_925m.tif"
-    )
+    parser.add_argument("--moon-albedo", type=Path, help="LRO WAC lroc_color_poles_8k.tif")
+    parser.add_argument("--mars-albedo", type=Path, help="USGS Mars_Viking_ClrMosaic_global_925m.tif")
     parser.add_argument(
         "--earth-albedo",
         type=Path,
@@ -219,14 +200,10 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=True)
 
     if args.moon_dem:
-        dem = area_resample_dem(
-            args.moon_dem, 23040, 11520, "<i2", 0.5, args.dem_width, args.dem_height
-        )
+        dem = area_resample_dem(args.moon_dem, 23040, 11520, "<i2", 0.5, args.dem_width, args.dem_height)
         encode_ect2(smooth_polar_longitudes(dem), args.output / "moon-terrain.bin")
     if args.mars_dem:
-        dem = area_resample_dem(
-            args.mars_dem, 11520, 5760, ">i2", 1.0, args.dem_width, args.dem_height
-        )
+        dem = area_resample_dem(args.mars_dem, 11520, 5760, ">i2", 1.0, args.dem_width, args.dem_height)
         encode_ect2(smooth_polar_longitudes(dem), args.output / "mars-terrain.bin")
     if args.moon_albedo:
         prepare_albedo(

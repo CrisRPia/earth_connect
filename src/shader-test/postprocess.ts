@@ -59,115 +59,121 @@ function getPostPipelines(device: GPUDevice, format: GPUTextureFormat, reverseDe
   const key = `${format}:${reverseDepth}`
   let pending = byKey.get(key)
   if (!pending) {
-    pending = (async () => {
-      const [bloom, composition, presentation, backdropBlit] = await Promise.all([
-        shaderModule(device, 'Bloom WGSL', bloomShader),
-        shaderModule(device, 'Composition WGSL', compositionShader),
-        shaderModule(device, 'Presentation WGSL', presentationShader),
-        reverseDepth ? shaderModule(device, 'Hero backdrop blit WGSL', backdropBlitShader) : undefined,
-      ])
-      const vertex = (module: GPUShaderModule, entryPoint = 'screenVertex') => ({ module, entryPoint })
-      const alphaBlend: GPUBlendState = {
-        color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
-        alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
-      }
-      const [bp, cp, pp, bbp] = await Promise.all([
-        device.createRenderPipelineAsync({
-          label: 'HDR bloom',
-          layout: 'auto',
-          vertex: vertex(bloom),
-          fragment: { module: bloom, entryPoint: 'bloomFragment', targets: [{ format: 'rgba16float' }] },
-        }),
-        device.createRenderPipelineAsync({
-          label: 'Cached tone map and coverage',
-          layout: 'auto',
-          vertex: vertex(composition),
-          fragment: { module: composition, entryPoint: 'compositeFragment', targets: [{ format }] },
-        }),
-        device.createRenderPipelineAsync({
-          label: 'Cached image and surface markers',
-          layout: 'auto',
-          vertex: vertex(presentation),
-          fragment: { module: presentation, entryPoint: 'presentFragment', targets: [{ format }] },
-        }),
-        backdropBlit
-          ? device.createRenderPipelineAsync({
-              label: 'Hero cached backdrop blit',
-              layout: 'auto',
-              vertex: vertex(backdropBlit),
-              fragment: {
-                module: backdropBlit,
-                entryPoint: 'backdropBlitFragment',
-                targets: [{ format: 'rgba16float' }],
-              },
-              multisample: { count: 4 },
-              depthStencil: { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'always' },
-            })
-          : undefined,
-      ])
-      let motionModule: GPUShaderModule | undefined
-      const getMotionModule = () =>
-        (motionModule ??= device.createShaderModule({ label: 'Camera motion blur WGSL', code: motionBlurShader }))
-      const compileQueue = getPipelineCompileQueue(device)
-      const cursorDeferred = compileQueue.register(10, () => {
-        const mod = device.createShaderModule({ label: 'Cursor WGSL', code: cursorShader })
-        return {
-          label: 'Space cursor',
-          layout: 'auto',
-          vertex: vertex(mod, 'cursorVertex'),
-          fragment: { module: mod, entryPoint: 'cursorFragment', targets: [{ format, blend: alphaBlend }] },
-        }
-      })
-      const motionDeferred = reverseDepth
-        ? compileQueue.register(30, () => ({
-            label: 'Depth-aware camera motion blur',
-            layout: 'auto',
-            vertex: vertex(getMotionModule()),
-            fragment: {
-              module: getMotionModule(),
-              entryPoint: 'blurFragment',
-              targets: [{ format: 'rgba16float' }],
-            },
-          }))
-        : undefined
-      const staticResolveDeferred = reverseDepth
-        ? compileQueue.register(50, () => ({
-            label: 'Per-sample static marker and orbit resolve',
-            layout: 'auto',
-            vertex: vertex(getMotionModule()),
-            fragment: {
-              module: getMotionModule(),
-              entryPoint: 'staticResolveFragment',
-              targets: [{ format: 'rgba16float' }],
-            },
-          }))
-        : undefined
-      const loupeDeferred = compileQueue.register(55, () => {
-        const mod = device.createShaderModule({ label: 'Optical loupe WGSL', code: loupeShader })
-        return {
-          label: 'Optical loupe',
-          layout: 'auto',
-          vertex: vertex(mod, 'loupeVertex'),
-          fragment: { module: mod, entryPoint: 'loupeFragment', targets: [{ format, blend: alphaBlend }] },
-        }
-      })
-      return {
-        bloom: bp,
-        composition: cp,
-        presentation: pp,
-        getCursor: () => cursorDeferred.get(),
-        getLoupe: () => loupeDeferred.get(),
-        getMotion: motionDeferred ? () => motionDeferred.get() : undefined,
-        getStaticResolve: staticResolveDeferred ? () => staticResolveDeferred.get() : undefined,
-        backdropBlit: bbp,
-      }
-    })()
+    pending = compilePostPipelines(device, format, reverseDepth)
     byKey.set(key, pending)
     void pending.catch(() => {
       if (byKey!.get(key) === pending) byKey!.delete(key)
     })
   }
   return pending
+}
+
+async function compilePostPipelines(
+  device: GPUDevice,
+  format: GPUTextureFormat,
+  reverseDepth: boolean,
+): Promise<PostPipelines> {
+  const [bloom, composition, presentation, backdropBlit] = await Promise.all([
+    shaderModule(device, 'Bloom WGSL', bloomShader),
+    shaderModule(device, 'Composition WGSL', compositionShader),
+    shaderModule(device, 'Presentation WGSL', presentationShader),
+    reverseDepth ? shaderModule(device, 'Hero backdrop blit WGSL', backdropBlitShader) : undefined,
+  ])
+  const vertex = (module: GPUShaderModule, entryPoint = 'screenVertex') => ({ module, entryPoint })
+  const alphaBlend: GPUBlendState = {
+    color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
+    alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+  }
+  const [bp, cp, pp, bbp] = await Promise.all([
+    device.createRenderPipelineAsync({
+      label: 'HDR bloom',
+      layout: 'auto',
+      vertex: vertex(bloom),
+      fragment: { module: bloom, entryPoint: 'bloomFragment', targets: [{ format: 'rgba16float' }] },
+    }),
+    device.createRenderPipelineAsync({
+      label: 'Cached tone map and coverage',
+      layout: 'auto',
+      vertex: vertex(composition),
+      fragment: { module: composition, entryPoint: 'compositeFragment', targets: [{ format }] },
+    }),
+    device.createRenderPipelineAsync({
+      label: 'Cached image and surface markers',
+      layout: 'auto',
+      vertex: vertex(presentation),
+      fragment: { module: presentation, entryPoint: 'presentFragment', targets: [{ format }] },
+    }),
+    backdropBlit
+      ? device.createRenderPipelineAsync({
+          label: 'Hero cached backdrop blit',
+          layout: 'auto',
+          vertex: vertex(backdropBlit),
+          fragment: {
+            module: backdropBlit,
+            entryPoint: 'backdropBlitFragment',
+            targets: [{ format: 'rgba16float' }],
+          },
+          multisample: { count: 4 },
+          depthStencil: { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'always' },
+        })
+      : undefined,
+  ])
+  let motionModule: GPUShaderModule | undefined
+  const getMotionModule = () =>
+    (motionModule ??= device.createShaderModule({ label: 'Camera motion blur WGSL', code: motionBlurShader }))
+  const compileQueue = getPipelineCompileQueue(device)
+  const cursorDeferred = compileQueue.register(10, () => {
+    const mod = device.createShaderModule({ label: 'Cursor WGSL', code: cursorShader })
+    return {
+      label: 'Space cursor',
+      layout: 'auto',
+      vertex: vertex(mod, 'cursorVertex'),
+      fragment: { module: mod, entryPoint: 'cursorFragment', targets: [{ format, blend: alphaBlend }] },
+    }
+  })
+  const motionDeferred = reverseDepth
+    ? compileQueue.register(30, () => ({
+        label: 'Depth-aware camera motion blur',
+        layout: 'auto',
+        vertex: vertex(getMotionModule()),
+        fragment: {
+          module: getMotionModule(),
+          entryPoint: 'blurFragment',
+          targets: [{ format: 'rgba16float' }],
+        },
+      }))
+    : undefined
+  const staticResolveDeferred = reverseDepth
+    ? compileQueue.register(50, () => ({
+        label: 'Per-sample static marker and orbit resolve',
+        layout: 'auto',
+        vertex: vertex(getMotionModule()),
+        fragment: {
+          module: getMotionModule(),
+          entryPoint: 'staticResolveFragment',
+          targets: [{ format: 'rgba16float' }],
+        },
+      }))
+    : undefined
+  const loupeDeferred = compileQueue.register(55, () => {
+    const mod = device.createShaderModule({ label: 'Optical loupe WGSL', code: loupeShader })
+    return {
+      label: 'Optical loupe',
+      layout: 'auto',
+      vertex: vertex(mod, 'loupeVertex'),
+      fragment: { module: mod, entryPoint: 'loupeFragment', targets: [{ format, blend: alphaBlend }] },
+    }
+  })
+  return {
+    bloom: bp,
+    composition: cp,
+    presentation: pp,
+    getCursor: () => cursorDeferred.get(),
+    getLoupe: () => loupeDeferred.get(),
+    getMotion: motionDeferred ? () => motionDeferred.get() : undefined,
+    getStaticResolve: staticResolveDeferred ? () => staticResolveDeferred.get() : undefined,
+    backdropBlit: bbp,
+  }
 }
 
 export const LOUPE_TEXTURE_SIZE = 320
@@ -348,6 +354,7 @@ export class PostProcess {
   private displayedMotion = false
   private bakedStaticMarkers = false
   private lastStaticMarkers = new Float32Array(12)
+  private selectedMarkerScratch = new Float32Array(12)
   private pipelines!: PostPipelines
   private backdropBlitPipeline?: GPURenderPipeline
   private motionUniform?: GPUBuffer
@@ -874,10 +881,11 @@ export class PostProcess {
   }
 
   begin(encoder: GPUCommandEncoder, hdr: boolean, storeDepth = false, lowRes = false, tile?: TileRect) {
-    const bank = lowRes ? this.ensureLowBank() : this.high
+    const bank = this.surfaceBank(lowRes)
     if (lowRes && bank !== this.high) this.high.annotationsValid = false
     const firstTile = !tile || tile.index === 0
     const lastTile = !tile || tile.index === tile.count - 1
+    const loadOp = firstTile ? 'clear' : 'load'
     const keepDepth = storeDepth || !lastTile || this.reverseDepth
     // Always preserve multisample color for non-hero banks because presentation reads sceneMsaa
     // whenever reconstructing selected/hovered reticles (including on later overlay-only frames).
@@ -893,14 +901,14 @@ export class PostProcess {
             : hdr
               ? [0.018 / 12.92, 0.026 / 12.92, 0.039 / 12.92, 1]
               : [0.018, 0.026, 0.039, 1],
-          loadOp: firstTile ? 'clear' : 'load',
-          storeOp: bank.hasMultisample || !lastTile ? 'store' : 'discard',
+          loadOp,
+          storeOp: 'store',
         },
       ],
       depthStencilAttachment: {
         view: bank.depthOnlyView,
         depthClearValue: this.reverseDepth ? 0 : 1,
-        depthLoadOp: firstTile ? 'clear' : 'load',
+        depthLoadOp: loadOp,
         depthStoreOp: keepDepth ? 'store' : 'discard',
       },
     })
@@ -966,92 +974,57 @@ export class PostProcess {
       // Intermediate native settle tile: high-res targets are still accumulating, so keep the
       // last completed display image on screen with live hover (using display-space hover when
       // activeBank is high, or full linear hover when activeBank is the untouched low bank).
-      packPostUniforms(this.compositeScratch, {
-        hoverScreen: p.hoverScreen ?? null,
-        hdr: p.hdr,
-        exposure: p.exposure,
-        glow: p.glow,
-        ratio: p.ratio,
-        dataBoundary: p.dataBoundary && this.activeBank.coverageValid,
-        displayOnlyHover: this.activeBank === this.high,
-        hoverBody: p.hoverBody,
-        outWidth: this.outWidth,
-        outHeight: this.outHeight,
-        markers: p.markers,
-        bakedMode: this.displayedMotion ? 2 : this.bakedStaticMarkers ? 1 : 0,
-        hasOrbits: Boolean(this.activeBank.lastOrbitView),
-        bakeMarkers: this.displayedMotion || this.bakedStaticMarkers,
-      })
-      this.device.queue.writeBuffer(this.compositeUniform, 0, this.compositeScratch)
-      const pass = encoder.beginRenderPass({
-        label: 'Present cached surface during tile settle',
-        colorAttachments: [{ view: output, loadOp: 'clear', storeOp: 'store' }],
-      })
-      pass.setPipeline(this.presentationPipeline)
-      pass.setBindGroup(0, this.activeBank.presentationGroup)
-      pass.draw(3)
-      this.drawOverlay(pass, p)
-      pass.end()
+      const bank = this.activeBank
+      this.writePresentationUniforms(p, bank, bank === this.high, this.cachedBakedMode(), bank.lastOrbitView)
+      this.present(encoder, output, p, bank, 'Present cached surface during tile settle')
       return { bloom: false, composition: false, motion: false }
     }
-    const bank = redrawSurface ? (p.lowRes ? this.ensureLowBank() : this.high) : this.activeBank
+    const bank = redrawSurface ? this.surfaceBank(p.lowRes) : this.activeBank
     const bankSwitched = bank !== this.activeBank
     this.activeBank = bank
+    const { motion, staticResolved } = this.resolveScene(encoder, bank, p, redrawSurface, rebuildDisplay)
+    const postSceneOut = redrawSurface ? this.encodePostScene(encoder, bank, p) : null
+    const motionChanged = motion !== this.displayedMotion
+    const sceneUpdated = redrawSurface || staticResolved
+    if (sceneUpdated || motionChanged) bank.bloomValid = false
+    const rebuildBloom = p.hdr && p.glow > 0 && !bank.bloomValid
+    if (rebuildBloom) this.encodeBloom(encoder, bank, p.ratio, motion, postSceneOut)
+    const composition =
+      rebuildDisplay || sceneUpdated || rebuildBloom || motionChanged || bankSwitched || !this.displayValid
+    if (composition) this.encodeComposition(encoder, bank, motion, postSceneOut)
+    this.present(encoder, output, p, bank, 'Present cached surface and markers')
+    this.displayedMotion = motion
+    return { bloom: rebuildBloom, composition, motion }
+  }
+
+  private cachedBakedMode() {
+    return this.displayedMotion ? 2 : this.bakedStaticMarkers ? 1 : 0
+  }
+
+  private surfaceBank(lowRes: boolean | undefined) {
+    return lowRes ? this.ensureLowBank() : this.high
+  }
+
+  private resolveScene(
+    encoder: GPUCommandEncoder,
+    bank: RenderBank,
+    p: Presentation,
+    redrawSurface: boolean,
+    rebuildDisplay: boolean,
+  ) {
     const willBlur = redrawSurface && Boolean(p.motion && this.pipelines.getMotion)
     const orbitView =
       redrawSurface && p.prepareOrbits ? p.prepareOrbits(encoder, bank.depthOnlyView, bank.width, bank.height) : null
     if (redrawSurface) bank.lastOrbitView = orbitView
-    const activeOrbitView = redrawSurface ? orbitView : bank.lastOrbitView
+    const activeOrbitView = bank.lastOrbitView
     const canBakeStatic = Boolean(this.pipelines.getStaticResolve && bank.hasMultisample)
-    const { selEarth, selMoon, selMars } = p.markers
-    const hasSelMarker = selEarth.opacity > 0.005 || selMoon.opacity > 0.005 || selMars.opacity > 0.005
-    const selectedMarkers = [
-      selEarth.u,
-      selEarth.v,
-      selEarth.opacity,
-      selEarth.unitsPerPixel,
-      selMoon.u,
-      selMoon.v,
-      selMoon.opacity,
-      selMoon.unitsPerPixel,
-      selMars.u,
-      selMars.v,
-      selMars.opacity,
-      selMars.unitsPerPixel,
-    ]
-    let staticMarkersChanged = false
-    for (let i = 0; i < 12; i++) {
-      if (this.lastStaticMarkers[i] !== Math.fround(selectedMarkers[i])) {
-        staticMarkersChanged = true
-        break
-      }
-    }
-    const willBakeStaticMarkers = !willBlur && canBakeStatic && hasSelMarker
+    const hasSelectedMarkers = this.packSelectedMarkers(p.markers)
+    const willBakeStaticMarkers = !willBlur && canBakeStatic && hasSelectedMarkers
     const sceneNeedsStaticResolve =
       !willBlur &&
       canBakeStatic &&
-      (redrawSurface
-        ? willBakeStaticMarkers || Boolean(activeOrbitView)
-        : (this.displayedMotion && (willBakeStaticMarkers || Boolean(activeOrbitView))) ||
-          this.bakedStaticMarkers !== willBakeStaticMarkers ||
-          (willBakeStaticMarkers && (staticMarkersChanged || rebuildDisplay || bank.annotationsUpdated)))
-    packPostUniforms(this.compositeScratch, {
-      hoverScreen: p.hoverScreen ?? null,
-      hdr: p.hdr,
-      exposure: p.exposure,
-      glow: p.glow,
-      ratio: p.ratio,
-      dataBoundary: p.dataBoundary && bank.coverageValid,
-      displayOnlyHover: false,
-      hoverBody: p.hoverBody,
-      outWidth: this.outWidth,
-      outHeight: this.outHeight,
-      markers: p.markers,
-      bakedMode: willBlur ? 2 : willBakeStaticMarkers ? 1 : 0,
-      hasOrbits: Boolean(activeOrbitView),
-      bakeMarkers: willBlur || willBakeStaticMarkers,
-    })
-    this.device.queue.writeBuffer(this.compositeUniform, 0, this.compositeScratch)
+      this.needsStaticResolve(redrawSurface, rebuildDisplay, bank, activeOrbitView, willBakeStaticMarkers)
+    this.writePresentationUniforms(p, bank, false, willBlur ? 2 : willBakeStaticMarkers ? 1 : 0, activeOrbitView)
     const motion = redrawSurface && this.encodeMotion(encoder, bank, p.motion, orbitView)
     if (redrawSurface && p.postMotionAtmospheres) {
       p.postMotionAtmospheres(
@@ -1062,18 +1035,93 @@ export class PostProcess {
         bank.depthOnlyView,
       )
     }
-    let staticResolved = false
-    if (sceneNeedsStaticResolve) {
-      staticResolved = this.encodeStaticResolve(encoder, bank, activeOrbitView)
-      this.bakedStaticMarkers = willBakeStaticMarkers
-      for (let i = 0; i < 12; i++) this.lastStaticMarkers[i] = Math.fround(selectedMarkers[i])
-    } else if (redrawSurface && !motion) {
+    const staticResolved = this.resolveStaticMarkers(
+      encoder,
+      bank,
+      activeOrbitView,
+      sceneNeedsStaticResolve,
+      willBakeStaticMarkers,
+      redrawSurface && !motion,
+    )
+    bank.annotationsUpdated = false
+    return { motion, staticResolved }
+  }
+
+  private resolveStaticMarkers(
+    encoder: GPUCommandEncoder,
+    bank: RenderBank,
+    orbitView: GPUTextureView | null,
+    needsResolve: boolean,
+    willBakeMarkers: boolean,
+    clearMarkers: boolean,
+  ) {
+    if (needsResolve) {
+      const resolved = this.encodeStaticResolve(encoder, bank, orbitView)
+      this.bakedStaticMarkers = willBakeMarkers
+      this.lastStaticMarkers.set(this.selectedMarkerScratch)
+      return resolved
+    }
+    if (clearMarkers) {
       this.bakedStaticMarkers = false
       this.lastStaticMarkers.fill(0)
     }
-    bank.annotationsUpdated = false
-    const postSceneOut =
-      redrawSurface && p.postScene ? (p.postScene(encoder, bank.sceneView, bank.width, bank.height) ?? null) : null
+    return false
+  }
+
+  private writePresentationUniforms(
+    p: Presentation,
+    bank: RenderBank,
+    displayOnlyHover: boolean,
+    bakedMode: 0 | 1 | 2,
+    orbitView: GPUTextureView | null,
+  ) {
+    packPostUniforms(this.compositeScratch, {
+      hoverScreen: p.hoverScreen ?? null,
+      hdr: p.hdr,
+      exposure: p.exposure,
+      glow: p.glow,
+      ratio: p.ratio,
+      dataBoundary: p.dataBoundary && bank.coverageValid,
+      displayOnlyHover,
+      hoverBody: p.hoverBody,
+      outWidth: this.outWidth,
+      outHeight: this.outHeight,
+      markers: p.markers,
+      bakedMode,
+      hasOrbits: Boolean(orbitView),
+      bakeMarkers: bakedMode !== 0,
+    })
+    this.device.queue.writeBuffer(this.compositeUniform, 0, this.compositeScratch)
+  }
+
+  private packSelectedMarkers({ selEarth, selMoon, selMars }: PostMarkers) {
+    writeMarkerRecord(this.selectedMarkerScratch, 0, selEarth)
+    writeMarkerRecord(this.selectedMarkerScratch, 4, selMoon)
+    writeMarkerRecord(this.selectedMarkerScratch, 8, selMars)
+    return selEarth.opacity > 0.005 || selMoon.opacity > 0.005 || selMars.opacity > 0.005
+  }
+
+  private needsStaticResolve(
+    redrawSurface: boolean,
+    rebuildDisplay: boolean,
+    bank: RenderBank,
+    orbitView: GPUTextureView | null,
+    willBakeMarkers: boolean,
+  ) {
+    const needsResolve = willBakeMarkers || Boolean(orbitView)
+    if (redrawSurface) return needsResolve
+    if (this.displayedMotion && needsResolve) return true
+    if (this.bakedStaticMarkers !== willBakeMarkers) return true
+    if (!willBakeMarkers) return false
+    if (rebuildDisplay || bank.annotationsUpdated) return true
+    for (let i = 0; i < this.lastStaticMarkers.length; i++) {
+      if (this.lastStaticMarkers[i] !== this.selectedMarkerScratch[i]) return true
+    }
+    return false
+  }
+
+  private encodePostScene(encoder: GPUCommandEncoder, bank: RenderBank, p: Presentation) {
+    const postSceneOut = p.postScene?.(encoder, bank.sceneView, bank.width, bank.height) ?? null
     if (postSceneOut && bank.postSceneSourceView !== postSceneOut) {
       bank.postSceneSourceView = postSceneOut
       bank.postSceneBloomGroup = this.device.createBindGroup({
@@ -1090,54 +1138,71 @@ export class PostProcess {
           : this.emptyCoverageView
       bank.postSceneCompositionGroup = this.compositionBinding(postSceneOut, bank.bloomViews[0], boundCoverageView)
     }
-    const motionChanged = motion !== this.displayedMotion
-    const sceneUpdated = redrawSurface || staticResolved
-    if (sceneUpdated || motionChanged) bank.bloomValid = false
-    const rebuildBloom = p.hdr && p.glow > 0 && !bank.bloomValid
-    if (rebuildBloom) {
-      const bloomRatio = (bank.width / Math.max(1, this.outWidth)) * p.ratio
-      for (let i = 0; i < 3; i++) {
-        this.bloomScratch[0] = i === 0 ? 1 / bank.width : i === 1 ? (2 * bloomRatio) / bank.width : 0
-        this.bloomScratch[1] = i === 0 ? 1 / bank.height : i === 2 ? (2 * bloomRatio) / bank.height : 0
-        this.bloomScratch[2] = Number(i === 0)
-        this.bloomScratch[3] = 0
-        this.device.queue.writeBuffer(this.bloomUniforms[i], 0, this.bloomScratch)
-        const pass = encoder.beginRenderPass({
-          label: `Bloom pass ${i}`,
-          colorAttachments: [{ view: bank.bloomViews[i % 2], loadOp: 'clear', storeOp: 'store' }],
-        })
-        pass.setPipeline(this.bloomPipeline)
-        pass.setBindGroup(
-          0,
-          i === 0 && motion
-            ? bank.motionBloomGroup!
-            : i === 0 && postSceneOut
-              ? bank.postSceneBloomGroup!
-              : bank.bloomGroups[i],
-        )
-        pass.draw(3)
-        pass.end()
-      }
-      bank.bloomValid = true
-    }
-    const composition =
-      rebuildDisplay || sceneUpdated || rebuildBloom || motionChanged || bankSwitched || !this.displayValid
-    if (composition) {
+    return postSceneOut
+  }
+
+  private encodeBloom(
+    encoder: GPUCommandEncoder,
+    bank: RenderBank,
+    ratio: number,
+    motion: boolean,
+    postSceneOut: GPUTextureView | null,
+  ) {
+    const bloomRatio = (bank.width / Math.max(1, this.outWidth)) * ratio
+    for (let i = 0; i < 3; i++) {
+      this.bloomScratch[0] = i === 0 ? 1 / bank.width : i === 1 ? (2 * bloomRatio) / bank.width : 0
+      this.bloomScratch[1] = i === 0 ? 1 / bank.height : i === 2 ? (2 * bloomRatio) / bank.height : 0
+      this.bloomScratch[2] = Number(i === 0)
+      this.bloomScratch[3] = 0
+      this.device.queue.writeBuffer(this.bloomUniforms[i], 0, this.bloomScratch)
       const pass = encoder.beginRenderPass({
-        label: 'Cache tone map and coverage',
-        colorAttachments: [{ view: this.displayView, loadOp: 'clear', storeOp: 'store' }],
+        label: `Bloom pass ${i}`,
+        colorAttachments: [{ view: bank.bloomViews[i % 2], loadOp: 'clear', storeOp: 'store' }],
       })
-      pass.setPipeline(this.compositionPipeline)
+      pass.setPipeline(this.bloomPipeline)
       pass.setBindGroup(
         0,
-        motion ? bank.motionCompositionGroup! : postSceneOut ? bank.postSceneCompositionGroup! : bank.compositionGroup,
+        i === 0 && motion
+          ? bank.motionBloomGroup!
+          : i === 0 && postSceneOut
+            ? bank.postSceneBloomGroup!
+            : bank.bloomGroups[i],
       )
       pass.draw(3)
       pass.end()
-      this.displayValid = true
     }
+    bank.bloomValid = true
+  }
+
+  private encodeComposition(
+    encoder: GPUCommandEncoder,
+    bank: RenderBank,
+    motion: boolean,
+    postSceneOut: GPUTextureView | null,
+  ) {
     const pass = encoder.beginRenderPass({
-      label: 'Present cached surface and markers',
+      label: 'Cache tone map and coverage',
+      colorAttachments: [{ view: this.displayView, loadOp: 'clear', storeOp: 'store' }],
+    })
+    pass.setPipeline(this.compositionPipeline)
+    pass.setBindGroup(
+      0,
+      motion ? bank.motionCompositionGroup! : postSceneOut ? bank.postSceneCompositionGroup! : bank.compositionGroup,
+    )
+    pass.draw(3)
+    pass.end()
+    this.displayValid = true
+  }
+
+  private present(
+    encoder: GPUCommandEncoder,
+    output: GPUTextureView,
+    p: Presentation,
+    bank: RenderBank,
+    label: string,
+  ) {
+    const pass = encoder.beginRenderPass({
+      label,
       colorAttachments: [{ view: output, loadOp: 'clear', storeOp: 'store' }],
     })
     pass.setPipeline(this.presentationPipeline)
@@ -1145,8 +1210,6 @@ export class PostProcess {
     pass.draw(3)
     this.drawOverlay(pass, p)
     pass.end()
-    this.displayedMotion = motion
-    return { bloom: rebuildBloom, composition, motion }
   }
 
   private releaseTargets() {

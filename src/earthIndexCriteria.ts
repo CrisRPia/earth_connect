@@ -71,6 +71,18 @@ export function criteriaFor(datasource: Datasource, previous: Criterion[] = []):
 
 type CriteriaColumn = Pick<Datasource['relations'][number]['columns'][number], 'name' | 'unit' | 'description'>
 
+function availableQualityColumn(key: string, names: ReadonlySet<string>) {
+  const quality = qualityColumn(key)
+  return quality && names.has(quality) ? quality : null
+}
+
+function criteriaGroup(key: string) {
+  if (key.startsWith('surface_')) return 'thermal'
+  if (key.startsWith('relief_')) return 'relief'
+  if (key.startsWith('tpi_')) return 'position'
+  return key
+}
+
 function criteriaForColumns(columns: readonly CriteriaColumn[], previous: Criterion[] = []): Criterion[] {
   const names = new Set(columns.map(column => column.name))
   return columns
@@ -78,20 +90,14 @@ function criteriaForColumns(columns: readonly CriteriaColumn[], previous: Criter
     .map(column => {
       const prior = previous.find(item => item.key === column.name)
       const defaults = FIELD_DEFAULTS[column.name]
-      const quality = qualityColumn(column.name)
+      const quality = availableQualityColumn(column.name, names)
       return {
         ...prior,
         key: column.name,
         label: defaults?.label ?? column.name.replaceAll('_', ' '),
         unit: column.unit,
         description: column.description,
-        group: column.name.startsWith('surface_')
-          ? 'thermal'
-          : column.name.startsWith('relief_')
-            ? 'relief'
-            : column.name.startsWith('tpi_')
-              ? 'position'
-              : column.name,
+        group: criteriaGroup(column.name),
         enabled: prior?.enabled ?? false,
         target: prior?.target ?? null,
         tolerance: prior?.tolerance ?? defaults?.tolerance ?? 1,
@@ -99,7 +105,7 @@ function criteriaForColumns(columns: readonly CriteriaColumn[], previous: Criter
         min: prior?.min ?? null,
         max: prior?.max ?? null,
         categorical: column.unit === 'category_code',
-        qualityKey: quality && names.has(quality) ? quality : null,
+        qualityKey: quality,
       }
     })
 }
@@ -125,13 +131,12 @@ function temperature(measurements: SampleMeasurement[], body: BodyId, id: string
   return null
 }
 
-export function applySample(criteria: Criterion[], body: BodyId, sample: SampleResult): Criterion[] {
-  const next = criteria.map(item => ({ ...item }))
+function applyMeasuredFields(criteria: Criterion[], body: BodyId, measurements: SampleMeasurement[]) {
   let measured = 0
   for (const { key, variableId, unit, toleranceFloor, toleranceFraction } of MEASURED_FIELD_MAPPINGS) {
-    const criterion = next.find(item => item.key === key)
+    const criterion = criteria.find(item => item.key === key)
     if (!criterion) continue
-    criterion.target = numericMeasurement(sample.measurements, `${body}.${variableId}`, unit)
+    criterion.target = numericMeasurement(measurements, `${body}.${variableId}`, unit)
     criterion.kind = 'measured'
     criterion.origin = 'Planet data sampled at roughly 1 km.'
     criterion.enabled = criterion.target != null && (!criterion.selectionTouched || criterion.selectedByUser === true)
@@ -140,15 +145,24 @@ export function applySample(criteria: Criterion[], body: BodyId, sample: SampleR
     }
     if (criterion.enabled) measured++
   }
-  const elevation = next.find(item => item.key === 'elevation_median_m')
+  return measured
+}
+
+function applyElevationAndBare(
+  criteria: Criterion[],
+  body: BodyId,
+  measurements: SampleMeasurement[],
+  measured: number,
+) {
+  const elevation = criteria.find(item => item.key === 'elevation_median_m')
   if (elevation) {
-    elevation.target = numericMeasurement(sample.measurements, `${body}.elevation`, 'm')
+    elevation.target = numericMeasurement(measurements, `${body}.elevation`, 'm')
     elevation.enabled =
       elevation.selectionTouched === true && elevation.selectedByUser === true && elevation.target != null
     elevation.kind = 'manual'
     elevation.origin = 'Moon, Mars and Earth use different elevation datums. Enable this field manually.'
   }
-  const bare = next.find(item => item.key === 'bare_fraction')
+  const bare = criteria.find(item => item.key === 'bare_fraction')
   if (bare) {
     if (!bare.targetTouched) bare.target = 1
     if (!bare.toleranceTouched) bare.tolerance = 0.2
@@ -156,6 +170,9 @@ export function applySample(criteria: Criterion[], body: BodyId, sample: SampleR
     bare.kind = 'preference'
     bare.origin = 'Earth-only preference for bare land.'
   }
+}
+
+function applyThermalFields(criteria: Criterion[], body: BodyId, measurements: SampleMeasurement[]) {
   const thermalMappings: readonly Readonly<{ key: string; variableId: string }>[] = [
     { key: 'surface_low_c', variableId: body === 'moon' ? 'surface_min' : 'modeled_surface_temperature_min' },
     { key: 'surface_high_c', variableId: body === 'moon' ? 'surface_max' : 'modeled_surface_temperature_max' },
@@ -164,9 +181,9 @@ export function applySample(criteria: Criterion[], body: BodyId, sample: SampleR
     { key: 'surface_night_c', variableId: 'surface_midnight' },
   ]
   for (const { key, variableId } of thermalMappings) {
-    const criterion = next.find(item => item.key === key)
+    const criterion = criteria.find(item => item.key === key)
     if (!criterion) continue
-    criterion.target = temperature(sample.measurements, body, variableId)
+    criterion.target = temperature(measurements, body, variableId)
     if (key === 'surface_mean_c' && body !== 'mars') criterion.target = null
     criterion.enabled = criterion.target != null && (!criterion.selectionTouched || criterion.selectedByUser === true)
     if (!criterion.toleranceTouched) criterion.tolerance = 30
@@ -174,5 +191,13 @@ export function applySample(criteria: Criterion[], body: BodyId, sample: SampleR
     criterion.kind = 'approximate'
     criterion.origin = 'Approximate surface-temperature comparison.'
   }
+}
+
+export function applySample(criteria: Criterion[], body: BodyId, sample: SampleResult): Criterion[] {
+  const next = criteria.map(item => ({ ...item }))
+  const { measurements } = sample
+  const measured = applyMeasuredFields(next, body, measurements)
+  applyElevationAndBare(next, body, measurements, measured)
+  applyThermalFields(next, body, measurements)
   return next
 }

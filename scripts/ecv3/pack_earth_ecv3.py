@@ -34,6 +34,7 @@ import os
 import time
 import urllib.error
 import urllib.request
+from multiprocessing.pool import Pool
 from pathlib import Path
 
 import numpy as np
@@ -130,9 +131,7 @@ def pack_canvas_bounds(band: int, lon_blk: int) -> tuple[float, float, float, fl
     )
 
 
-def init_blue_marble_canvas(
-    bm_img: Image.Image, band: int, lon_blk: int, out_w: int, out_h: int
-) -> np.ndarray:
+def init_blue_marble_canvas(bm_img: Image.Image, band: int, lon_blk: int, out_w: int, out_h: int) -> np.ndarray:
     """Fast C/Pillow Blue Marble fallback canvas (handles ±180° wrap & polar clamp in <1s)."""
     bw, bh = bm_img.size
     lon0, lat0, lon1, lat1 = pack_canvas_bounds(band, lon_blk)
@@ -229,38 +228,31 @@ def fetch_copernicus_tile(
                 dem = np.nan_to_num(dem.astype(np.float32), nan=0.0)
                 dem_i16 = np.clip(np.rint(dem * 2.0), -32767, 32767).astype(np.int16)
 
-                # Read 30 m Water Body Mask (0=land, 1=ocean, 2=lake, 3=river) with box averaging for crisp AA coastlines
+                # Read 30 m Water Body Mask (0=land, 1=ocean, 2=lake, 3=river) with box averaging
+                # for crisp AA coastlines
                 try:
                     with rasterio.open(wbm_url) as wsrc:
                         wwin = wsrc.window(w_left, w_bot, w_right, w_top)
                         wraw = wsrc.read(1, window=wwin, boundless=True, fill_value=1)
                         land_u8 = np.where(wraw == 0, 255, 0).astype(np.uint8)
                         land_res = np.asarray(
-                            Image.fromarray(land_u8, mode="L").resize(
-                                (win_w, win_h), Image.Resampling.BOX
-                            ),
+                            Image.fromarray(land_u8, mode="L").resize((win_w, win_h), Image.Resampling.BOX),
                             dtype=np.float32,
                         ) * (1.0 / 255.0)
                         non_ocean_raw = np.where(wraw != 1, 255, 0).astype(np.uint8)
                         non_ocean_u8 = np.asarray(
-                            Image.fromarray(non_ocean_raw, mode="L").resize(
-                                (win_w, win_h), Image.Resampling.BOX
-                            ),
+                            Image.fromarray(non_ocean_raw, mode="L").resize((win_w, win_h), Image.Resampling.BOX),
                             dtype=np.uint8,
                         )
                 except Exception:
                     land_res = (dem > 0.25).astype(np.float32)
                     non_ocean_u8 = np.where(dem > 0.25, 255, 0).astype(np.uint8)
 
-                alpha_u8 = np.clip(np.rint(128.0 + land_res * 127.0), 128, 255).astype(
-                    np.uint8
-                )
+                alpha_u8 = np.clip(np.rint(128.0 + land_res * 127.0), 128, 255).astype(np.uint8)
                 return x0, y0, x1, y1, dem_i16, alpha_u8, non_ocean_u8
         except Exception as exc:
             if attempt == 3:
-                raise RuntimeError(
-                    f"Copernicus DEM fetch failed after 4 attempts: {dem_url}"
-                ) from exc
+                raise RuntimeError(f"Copernicus DEM fetch failed after 4 attempts: {dem_url}") from exc
             time.sleep(0.8 * (attempt + 1))
     raise RuntimeError(f"Copernicus DEM fetch exhausted: {dem_url}")
 
@@ -275,9 +267,7 @@ def s2_reflectance_to_srgb(r: np.ndarray, g: np.ndarray, b: np.ndarray) -> np.nd
     bf = bf / (1.0 + 0.16 * bf)
     lin = np.stack([rf, gf, bf], axis=-1)
     lin = np.clip(lin, 0.0, 1.0)
-    srgb = np.where(
-        lin <= 0.0031308, lin * 12.92, 1.055 * np.power(lin, 1.0 / 2.4) - 0.055
-    )
+    srgb = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(lin, 1.0 / 2.4) - 0.055)
     return np.clip(np.rint(srgb * 255.0), 0, 255).astype(np.uint8)
 
 
@@ -311,9 +301,7 @@ def fetch_sentinel2_tile(
                             src_bounds = src.bounds
                         bands_arr.append(src.read(1))
 
-            w_left, w_bot, w_right, w_top = transform_bounds(
-                src_crs, WGS84, *src_bounds, densify_pts=21
-            )
+            w_left, w_bot, w_right, w_top = transform_bounds(src_crs, WGS84, *src_bounds, densify_pts=21)
             if w_right - w_left > 180.0:
                 lon_ranges = [(-180.0, -165.0), (165.0, 180.0)]
             else:
@@ -346,9 +334,7 @@ def fetch_sentinel2_tile(
                     dst_right = lon0 + x1 * dlon - shift
                     dst_top = lat1 - y0 * dlat
                     dst_bot = lat1 - y1 * dlat
-                    dst_tf = from_bounds(
-                        dst_left, dst_bot, dst_right, dst_top, win_w, win_h
-                    )
+                    dst_tf = from_bounds(dst_left, dst_bot, dst_right, dst_top, win_w, win_h)
 
                     dst_i16 = np.full((3, win_h, win_w), -32768, dtype=np.int16)
                     reproject(
@@ -362,11 +348,7 @@ def fetch_sentinel2_tile(
                         dst_nodata=-32768,
                         resampling=Resampling.bilinear,
                     )
-                    valid = (
-                        (dst_i16[0] != -32768)
-                        & (dst_i16[1] != -32768)
-                        & (dst_i16[2] != -32768)
-                    )
+                    valid = (dst_i16[0] != -32768) & (dst_i16[1] != -32768) & (dst_i16[2] != -32768)
                     if not np.any(valid):
                         continue
                     rgb = s2_reflectance_to_srgb(dst_i16[0], dst_i16[1], dst_i16[2])
@@ -374,9 +356,7 @@ def fetch_sentinel2_tile(
             return results if results else None
         except Exception as exc:
             if attempt == 3:
-                raise RuntimeError(
-                    f"Sentinel-2 fetch failed after 4 attempts: {quarter}/{folder}"
-                ) from exc
+                raise RuntimeError(f"Sentinel-2 fetch failed after 4 attempts: {quarter}/{folder}") from exc
             time.sleep(0.8 * (attempt + 1))
     raise RuntimeError(f"Sentinel-2 fetch exhausted: {quarter}/{folder}")
 
@@ -404,18 +384,11 @@ def blend_open_ocean_to_blue_marble(
         w16 = w_blk.astype(np.uint16)[:, :, None]
         inv16 = np.uint16(255) - w16
         rgb_l5[ys:ye] = (
-            (
-                bm_l5[ys:ye].astype(np.uint16) * inv16
-                + rgb_l5[ys:ye].astype(np.uint16) * w16
-                + 127
-            )
-            // 255
+            (bm_l5[ys:ye].astype(np.uint16) * inv16 + rgb_l5[ys:ye].astype(np.uint16) * w16 + 127) // 255
         ).astype(np.uint8)
 
 
-def downsample2x_rgb_alpha(
-    rgb: np.ndarray, alpha: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
+def downsample2x_rgb_alpha(rgb: np.ndarray, alpha: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Fast C/Pillow exact 2x2 box downsample for RGB + Alpha (~15x faster than NumPy loop)."""
     h, w, _ = rgb.shape
     h2, w2 = h // 2, w // 2
@@ -464,9 +437,7 @@ def _extract_up_u8(up: np.ndarray, ltx: int, lty: int, up_pad: int) -> np.ndarra
     crop = parent[oy - 1 : oy + INNER // 2 + 1, ox - 1 : ox + INNER // 2 + 1]
     mode = "RGB" if crop.ndim == 3 else "L"
     return np.asarray(
-        Image.fromarray(crop, mode=mode).resize(
-            (TILE_SIZE, TILE_SIZE), Image.Resampling.BILINEAR
-        ),
+        Image.fromarray(crop, mode=mode).resize((TILE_SIZE, TILE_SIZE), Image.Resampling.BILINEAR),
         dtype=np.uint8,
     )
 
@@ -479,9 +450,7 @@ def _extract_up_dem_m(up: np.ndarray, ltx: int, lty: int, up_pad: int) -> np.nda
     oy = GUTTER + (lty % 2) * (INNER // 2)
     crop = parent[oy - 1 : oy + INNER // 2 + 1, ox - 1 : ox + INNER // 2 + 1]
     return np.asarray(
-        Image.fromarray(crop, mode="F").resize(
-            (TILE_SIZE, TILE_SIZE), Image.Resampling.BILINEAR
-        ),
+        Image.fromarray(crop, mode="F").resize((TILE_SIZE, TILE_SIZE), Image.Resampling.BILINEAR),
         dtype=np.float32,
     )
 
@@ -499,11 +468,7 @@ def _worker_visual(
 
     if is_inland:
         tile = rgb_tile
-        up_tile = (
-            _extract_up_u8(_G_UP_RGB, ltx, lty, _G_PAD // 2)
-            if _G_UP_RGB is not None
-            else None
-        )
+        up_tile = _extract_up_u8(_G_UP_RGB, ltx, lty, _G_PAD // 2) if _G_UP_RGB is not None else None
     else:
         tile = np.dstack([rgb_tile, a_tile])
         if _G_UP_RGB is not None and _G_UP_ALPHA is not None:
@@ -513,9 +478,7 @@ def _worker_visual(
         else:
             up_tile = None
 
-    res = encode_visual_tile_ecv32(
-        tile, up_tile, allow_prune=_G_ALLOW_PRUNE, speed=_G_SPEED
-    )
+    res = encode_visual_tile_ecv32(tile, up_tile, allow_prune=_G_ALLOW_PRUNE, speed=_G_SPEED)
     if res is None:
         return None
     tpl_id, avif_b, grain_u8, q = res
@@ -529,11 +492,7 @@ def _worker_dem(args: tuple[int, int]) -> tuple[int, int, bytes, int, int] | Non
     if int(a_tile.max()) <= 130:
         return None
     dem_m = _extract_patch(_G_DEM, ltx, lty, _G_PAD).astype(np.float32) * 0.5
-    up_m = (
-        _extract_up_dem_m(_G_UP_DEM, ltx, lty, _G_PAD // 2)
-        if _G_UP_DEM is not None
-        else None
-    )
+    up_m = _extract_up_dem_m(_G_UP_DEM, ltx, lty, _G_PAD // 2) if _G_UP_DEM is not None else None
     res = encode_height10_tile(
         dem_m,
         up_m,
@@ -592,87 +551,20 @@ def upload_pack(upload_url: str, token: str, key: str, path: Path) -> None:
             time.sleep(2.0 * (attempt + 1))
 
 
-def process_pack(
-    pack_id: int,
-    pinfo: dict,
-    bm_img: Image.Image,
-    out_dir: Path,
-    workers: int,
+def _overlay_copernicus(
+    cop_list: list[str],
+    bounds: tuple[float, float, float, float],
+    alpha_l5: np.ndarray,
+    dem_l5: np.ndarray,
+    non_ocean_l5: np.ndarray,
     io_workers: int,
-    dem_q: int,
-    speed: int,
-    upload_url: str | None,
-    upload_token: str | None,
-    force: bool,
-    keep_local: bool,
-) -> dict | None:
-    global _G_RGB, _G_ALPHA, _G_UP_RGB, _G_UP_ALPHA, _G_DEM, _G_UP_DEM
-    global _G_PAD, _G_ALLOW_PRUNE, _G_SPEED, _G_DEM_Q, _G_DEM_PX_M
-
-    r2_key = f"ecv3/earth/earth-ecv3-p{pack_id:03d}.ecv3"
-    out_path = out_dir / f"earth-ecv3-p{pack_id:03d}.ecv3"
-
-    if not force:
-        if (
-            upload_url
-            and upload_token
-            and remote_exists(upload_url, upload_token, r2_key)
-        ):
-            print(
-                f"[earth p{pack_id:03d}] Already uploaded to R2 — skipping.", flush=True
-            )
-            return None
-        if not upload_url and out_path.exists() and out_path.stat().st_size > 1024:
-            print(
-                f"[earth p{pack_id:03d}] Already exists locally — skipping.", flush=True
-            )
-            return None
-
-    t0 = time.time()
-    band = pinfo["band"]
-    lon_blk = pinfo["lon_blk"]
-    lat_mid = 90.0 - (band + 0.5) * LAT_STEP
-    lon0, lat0, lon1, lat1 = pack_canvas_bounds(band, lon_blk)
-    out_w = PACK_W_L5 + 2 * PAD_L5  # 16,384
-    out_h = PACK_H_L5 + 2 * PAD_L5  # 16,384
-
-    cop_list: list[str] = pinfo["cop"]
-    s2_pri: list[str] = pinfo["s2_pri"]
-    s2_fb: list[str] = pinfo["s2_fb"]
-    pri_q: str = pinfo["pri_q"]
-    fb_q: str = pinfo["fb_q"]
-
-    print(
-        f"\n=== [earth p{pack_id:03d}] band={band:02d} lon_blk={lon_blk:02d} "
-        f"lat=[{90 - (band + 1) * LAT_STEP:+.2f},{90 - band * LAT_STEP:+.2f}] "
-        f"lon=[{-180 + lon_blk * LON_STEP:+.2f},{-180 + (lon_blk + 1) * LON_STEP:+.2f}] "
-        f"| cop={len(cop_list)} s2_pri={len(s2_pri)} ({pri_q}) ===",
-        flush=True,
-    )
-
-    # 1. Allocate square L5 pack canvases (Blue Marble base RGB, ocean alpha=128, non_ocean=0, 0m DEM)
-    t_step = time.time()
-    bm_l5 = init_blue_marble_canvas(bm_img, band, lon_blk, out_w, out_h)
-    rgb_l5 = bm_l5.copy()
-    alpha_l5 = np.full((out_h, out_w), 128, dtype=np.uint8)
-    non_ocean_l5 = np.zeros((out_h, out_w), dtype=np.uint8)
-    dem_l5 = np.zeros((out_h, out_w), dtype=np.int16)
-    print(
-        f"  [init] Blue Marble canvas {out_w}x{out_h} in {time.time() - t_step:.1f}s",
-        flush=True,
-    )
-
-    # 2. Stream Copernicus DEM GLO-30 (~60 m) + 30 m Water Body Mask
+) -> float:
+    out_h, out_w = alpha_l5.shape
     t_step = time.time()
     cop_ok = 0
     if cop_list:
         with concurrent.futures.ThreadPoolExecutor(max_workers=io_workers) as ex:
-            futs = [
-                ex.submit(
-                    fetch_copernicus_tile, name, lon0, lat0, lon1, lat1, out_w, out_h
-                )
-                for name in cop_list
-            ]
+            futs = [ex.submit(fetch_copernicus_tile, name, *bounds, out_w, out_h) for name in cop_list]
             for fut in concurrent.futures.as_completed(futs):
                 res = fut.result()
                 if res is None:
@@ -689,56 +581,69 @@ def process_pack(
                 cop_ok += 1
     land_frac = float((alpha_l5 > 130).mean())
     print(
-        f"  [copernicus] {cop_ok}/{len(cop_list)} DEM+WBM tiles in {time.time() - t_step:.1f}s | land={land_frac * 100:.1f}%",
+        f"  [copernicus] {cop_ok}/{len(cop_list)} DEM+WBM tiles in {time.time() - t_step:.1f}s | "
+        f"land={land_frac * 100:.1f}%",
         flush=True,
     )
 
-    if land_frac < 1e-6:
-        print(
-            f"  [earth p{pack_id:03d}] 0.0% land after Copernicus mask — skipping pure-ocean pack.",
-            flush=True,
-        )
-        return None
+    return land_frac
 
-    # 3. Stream Sentinel-2 Cloudless Mosaics (ov_level=1 -> 40m native for sharp antialiased ~61m L5)
-    t_step = time.time()
-    ov_level = 1
-    covered = np.zeros((out_h, out_w), dtype=bool)
+
+def _overlay_sentinel2(
+    quarter: str,
+    folders: list[str],
+    bounds: tuple[float, float, float, float],
+    rgb_l5: np.ndarray,
+    covered: np.ndarray,
+    io_workers: int,
+) -> int:
+    if not folders:
+        return 0
+    out_h, out_w = covered.shape
     s2_ok = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=io_workers) as ex:
+        futs = [
+            ex.submit(
+                fetch_sentinel2_tile,
+                quarter,
+                folder,
+                1,
+                *bounds,
+                out_w,
+                out_h,
+            )
+            for folder in folders
+        ]
+        for fut in concurrent.futures.as_completed(futs):
+            patches = fut.result()
+            if not patches:
+                continue
+            for x0, y0, x1, y1, rgb_p, valid in patches:
+                dst_c = covered[y0:y1, x0:x1]
+                write_m = valid & (~dst_c)
+                if np.any(write_m):
+                    rgb_l5[y0:y1, x0:x1][write_m] = rgb_p[write_m]
+                    dst_c[write_m] = True
+            s2_ok += 1
+    return s2_ok
 
-    if s2_pri:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=io_workers) as ex:
-            futs = [
-                ex.submit(
-                    fetch_sentinel2_tile,
-                    pri_q,
-                    folder,
-                    ov_level,
-                    lon0,
-                    lat0,
-                    lon1,
-                    lat1,
-                    out_w,
-                    out_h,
-                )
-                for folder in s2_pri
-            ]
-            for fut in concurrent.futures.as_completed(futs):
-                patches = fut.result()
-                if not patches:
-                    continue
-                for x0, y0, x1, y1, rgb_p, valid in patches:
-                    dst_c = covered[y0:y1, x0:x1]
-                    write_m = valid & (~dst_c)
-                    if np.any(write_m):
-                        rgb_l5[y0:y1, x0:x1][write_m] = rgb_p[write_m]
-                        dst_c[write_m] = True
-                s2_ok += 1
+
+def _apply_sentinel2(
+    pinfo: dict,
+    bounds: tuple[float, float, float, float],
+    rgb_l5: np.ndarray,
+    alpha_l5: np.ndarray,
+    io_workers: int,
+) -> None:
+    s2_pri, s2_fb = pinfo["s2_pri"], pinfo["s2_fb"]
+    pri_q, fb_q = pinfo["pri_q"], pinfo["fb_q"]
+    t_step = time.time()
+    covered = np.zeros(alpha_l5.shape, dtype=bool)
+
+    s2_ok = _overlay_sentinel2(pri_q, s2_pri, bounds, rgb_l5, covered, io_workers)
 
     land_mask = alpha_l5 > 130
-    uncovered_land = float((land_mask & (~covered)).sum()) / max(
-        1, int(land_mask.sum())
-    )
+    uncovered_land = float((land_mask & (~covered)).sum()) / max(1, int(land_mask.sum()))
     print(
         f"  [sentinel-2 {pri_q}] {s2_ok}/{len(s2_pri)} MGRS tiles in {time.time() - t_step:.1f}s | "
         f"land covered={(1.0 - uncovered_land) * 100:.2f}%",
@@ -748,45 +653,63 @@ def process_pack(
     # 3b. Opposite-quarter fallback if >0.25% of land is still uncovered
     if uncovered_land > 0.0025 and s2_fb:
         t_fb = time.time()
-        fb_ok = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=io_workers) as ex:
-            futs = [
-                ex.submit(
-                    fetch_sentinel2_tile,
-                    fb_q,
-                    folder,
-                    ov_level,
-                    lon0,
-                    lat0,
-                    lon1,
-                    lat1,
-                    out_w,
-                    out_h,
-                )
-                for folder in s2_fb
-            ]
-            for fut in concurrent.futures.as_completed(futs):
-                patches = fut.result()
-                if not patches:
-                    continue
-                for x0, y0, x1, y1, rgb_p, valid in patches:
-                    dst_c = covered[y0:y1, x0:x1]
-                    write_m = valid & (~dst_c)
-                    if np.any(write_m):
-                        rgb_l5[y0:y1, x0:x1][write_m] = rgb_p[write_m]
-                        dst_c[write_m] = True
-                fb_ok += 1
-        uncovered_after = float((land_mask & (~covered)).sum()) / max(
-            1, int(land_mask.sum())
-        )
+        fb_ok = _overlay_sentinel2(fb_q, s2_fb, bounds, rgb_l5, covered, io_workers)
+        uncovered_after = float((land_mask & (~covered)).sum()) / max(1, int(land_mask.sum()))
         print(
             f"  [sentinel-2 fallback {fb_q}] {fb_ok}/{len(s2_fb)} tiles in {time.time() - t_fb:.1f}s | "
             f"land covered={(1.0 - uncovered_after) * 100:.2f}%",
             flush=True,
         )
-    del covered, land_mask
 
-    # 3c. Smoothly crossfade open ocean (WBM == 1 beyond ~1 km coastal shelf) to clean Blue Marble ocean
+
+def _prepare_pack_canvases(
+    pack_id: int,
+    pinfo: dict,
+    bm_img: Image.Image,
+    io_workers: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    band = pinfo["band"]
+    lon_blk = pinfo["lon_blk"]
+    bounds = pack_canvas_bounds(band, lon_blk)
+    out_w = PACK_W_L5 + 2 * PAD_L5  # 16,384
+    out_h = PACK_H_L5 + 2 * PAD_L5  # 16,384
+
+    cop_list: list[str] = pinfo["cop"]
+    s2_pri: list[str] = pinfo["s2_pri"]
+    pri_q: str = pinfo["pri_q"]
+
+    print(
+        f"\n=== [earth p{pack_id:03d}] band={band:02d} lon_blk={lon_blk:02d} "
+        f"lat=[{90 - (band + 1) * LAT_STEP:+.2f},{90 - band * LAT_STEP:+.2f}] "
+        f"lon=[{-180 + lon_blk * LON_STEP:+.2f},{-180 + (lon_blk + 1) * LON_STEP:+.2f}] "
+        f"| cop={len(cop_list)} s2_pri={len(s2_pri)} ({pri_q}) ===",
+        flush=True,
+    )
+
+    # Allocate square L5 canvases with Blue Marble RGB, ocean alpha, and zero elevation.
+    t_step = time.time()
+    bm_l5 = init_blue_marble_canvas(bm_img, band, lon_blk, out_w, out_h)
+    rgb_l5 = bm_l5.copy()
+    alpha_l5 = np.full((out_h, out_w), 128, dtype=np.uint8)
+    non_ocean_l5 = np.zeros((out_h, out_w), dtype=np.uint8)
+    dem_l5 = np.zeros((out_h, out_w), dtype=np.int16)
+    print(
+        f"  [init] Blue Marble canvas {out_w}x{out_h} in {time.time() - t_step:.1f}s",
+        flush=True,
+    )
+
+    land_frac = _overlay_copernicus(cop_list, bounds, alpha_l5, dem_l5, non_ocean_l5, io_workers)
+
+    if land_frac < 1e-6:
+        print(
+            f"  [earth p{pack_id:03d}] 0.0% land after Copernicus mask — skipping pure-ocean pack.",
+            flush=True,
+        )
+        return None
+
+    _apply_sentinel2(pinfo, bounds, rgb_l5, alpha_l5, io_workers)
+
+    # Crossfade open ocean (WBM == 1 beyond ~1 km coastal shelf) to Blue Marble.
     t_oc = time.time()
     blend_open_ocean_to_blue_marble(rgb_l5, bm_l5, non_ocean_l5)
     del bm_l5, non_ocean_l5
@@ -806,7 +729,14 @@ def process_pack(
         alpha_l5[-PAD_L5:] = alpha_l5[-PAD_L5 - 1 : -PAD_L5]
         dem_l5[-PAD_L5:] = dem_l5[-PAD_L5 - 1 : -PAD_L5]
 
-    # 4. Build L5 -> L0 mip pyramids
+    return rgb_l5, alpha_l5, dem_l5
+
+
+def _build_pack_mips(
+    rgb_l5: np.ndarray,
+    alpha_l5: np.ndarray,
+    dem_l5: np.ndarray,
+) -> tuple[list[np.ndarray | None], list[np.ndarray | None], list[np.ndarray | None]]:
     t_mip = time.time()
     rgb_mips: list[np.ndarray | None] = [None] * LEVEL_COUNT
     alpha_mips: list[np.ndarray | None] = [None] * LEVEL_COUNT
@@ -815,17 +745,105 @@ def process_pack(
     rgb_mips[MAX_LEVEL] = rgb_l5
     alpha_mips[MAX_LEVEL] = alpha_l5
     dem_mips[MAX_LEVEL] = dem_l5
+    rgb, alpha, dem = rgb_l5, alpha_l5, dem_l5
     for lv in range(MAX_LEVEL - 1, -1, -1):
-        rgb_mips[lv], alpha_mips[lv] = downsample2x_rgb_alpha(
-            rgb_mips[lv + 1], alpha_mips[lv + 1]
-        )  # type: ignore[arg-type]
-        dem_mips[lv] = downsample2x_i16(dem_mips[lv + 1])  # type: ignore[arg-type]
+        rgb, alpha = downsample2x_rgb_alpha(rgb, alpha)
+        dem = downsample2x_i16(dem)
+        rgb_mips[lv], alpha_mips[lv], dem_mips[lv] = rgb, alpha, dem
     print(
         f"  [mips] Built L5..L0 RGB+Alpha+DEM pyramids in {time.time() - t_mip:.1f}s",
         flush=True,
     )
 
-    # 5. Encode L0..L5 tiles using zero-copy Linux fork pools
+    return rgb_mips, alpha_mips, dem_mips
+
+
+def _collect_vis_tiles(
+    pool: Pool,
+    coords: list[tuple[int, int]],
+    chunksize: int,
+    lv: int,
+    tx_base: int,
+    ty_base: int,
+    templates: dict[int, tuple[bytes, int, int]],
+    records: list[Ecv3Record],
+) -> tuple[int, int]:
+    vis_kept = 0
+    vis_bytes = 0
+    for item in pool.imap_unordered(_worker_visual, coords, chunksize=chunksize):
+        if item is None:
+            continue
+        ltx, lty, tpl_id, avif_b, grain_u8, q = item
+        if tpl_id == TPL_RGBA8:
+            if tpl_id not in templates:
+                templates[tpl_id] = (b"", 0, 0)
+            obu = avif_b
+        else:
+            hdr, obu, iloc_off, mdat_off = strip_avif_header(avif_b)
+            if tpl_id not in templates:
+                templates[tpl_id] = (hdr, iloc_off, mdat_off)
+        records.append(
+            Ecv3Record(
+                key=ecv3_tile_key(0, lv, tx_base + ltx, ty_base + lty),
+                tpl_id=tpl_id,
+                obu=obu,
+                grain_u8=grain_u8,
+                quality=q,
+            )
+        )
+        vis_kept += 1
+        vis_bytes += len(obu)
+    return vis_kept, vis_bytes
+
+
+def _collect_dem_tiles(
+    pool: Pool,
+    coords: list[tuple[int, int]],
+    chunksize: int,
+    lv: int,
+    tx_base: int,
+    ty_base: int,
+    templates: dict[int, tuple[bytes, int, int]],
+    records: list[Ecv3Record],
+) -> tuple[int, int]:
+    dem_kept = 0
+    dem_bytes = 0
+    for item in pool.imap_unordered(_worker_dem, coords, chunksize=chunksize):
+        if item is None:
+            continue
+        ltx, lty, avif_b, aux, q = item
+        hdr, obu, iloc_off, mdat_off = strip_avif_header(avif_b)
+        if TPL_HEIGHT10 not in templates:
+            templates[TPL_HEIGHT10] = (hdr, iloc_off, mdat_off)
+        records.append(
+            Ecv3Record(
+                key=ecv3_tile_key(1, lv, tx_base + ltx, ty_base + lty),
+                tpl_id=TPL_HEIGHT10,
+                obu=obu,
+                quality=q,
+                aux=aux,
+            )
+        )
+        dem_kept += 1
+        dem_bytes += len(obu)
+    return dem_kept, dem_bytes
+
+
+def _encode_pack_mips(
+    band: int,
+    lon_blk: int,
+    rgb_mips: list[np.ndarray | None],
+    alpha_mips: list[np.ndarray | None],
+    dem_mips: list[np.ndarray | None],
+    workers: int,
+    speed: int,
+    dem_q: int,
+) -> tuple[dict[int, tuple[bytes, int, int]], list[Ecv3Record], float]:
+    global _G_RGB, _G_ALPHA, _G_UP_RGB, _G_UP_ALPHA, _G_DEM, _G_UP_DEM
+    global _G_PAD, _G_ALLOW_PRUNE, _G_SPEED, _G_DEM_Q, _G_DEM_PX_M
+
+    lat_mid = 90.0 - (band + 0.5) * LAT_STEP
+    # Encode L0..L5 tiles using zero-copy Linux fork pools.
     templates: dict[int, tuple[bytes, int, int]] = {}
     records: list[Ecv3Record] = []
     ctx = mp.get_context("fork")
@@ -848,34 +866,9 @@ def process_pack(
         _G_SPEED = speed
 
         coords = [(ltx, lty) for lty in range(nty) for ltx in range(ntx)]
-        vis_kept = 0
-        vis_bytes = 0
+        chunksize = max(1, len(coords) // (workers * 4))
         with ctx.Pool(processes=workers) as pool:
-            for item in pool.imap_unordered(
-                _worker_visual, coords, chunksize=max(1, len(coords) // (workers * 4))
-            ):
-                if item is None:
-                    continue
-                ltx, lty, tpl_id, avif_b, grain_u8, q = item
-                if tpl_id == TPL_RGBA8:
-                    if tpl_id not in templates:
-                        templates[tpl_id] = (b"", 0, 0)
-                    obu = avif_b
-                else:
-                    hdr, obu, iloc_off, mdat_off = strip_avif_header(avif_b)
-                    if tpl_id not in templates:
-                        templates[tpl_id] = (hdr, iloc_off, mdat_off)
-                records.append(
-                    Ecv3Record(
-                        key=ecv3_tile_key(0, lv, tx_base + ltx, ty_base + lty),
-                        tpl_id=tpl_id,
-                        obu=obu,
-                        grain_u8=grain_u8,
-                        quality=q,
-                    )
-                )
-                vis_kept += 1
-                vis_bytes += len(obu)
+            vis_kept, vis_bytes = _collect_vis_tiles(pool, coords, chunksize, lv, tx_base, ty_base, templates, records)
 
         _G_DEM = dem_mips[lv]
         _G_UP_DEM = dem_mips[lv - 1] if lv > 0 else None
@@ -885,29 +878,8 @@ def process_pack(
         dx_m = (2.0 * math.pi * EARTH_RADIUS_M * cos_mid) / (cols_lv * INNER)
         _G_DEM_PX_M = math.sqrt(dx_m * dy_m)
 
-        dem_kept = 0
-        dem_bytes = 0
         with ctx.Pool(processes=workers) as pool:
-            for item in pool.imap_unordered(
-                _worker_dem, coords, chunksize=max(1, len(coords) // (workers * 4))
-            ):
-                if item is None:
-                    continue
-                ltx, lty, avif_b, aux, q = item
-                hdr, obu, iloc_off, mdat_off = strip_avif_header(avif_b)
-                if TPL_HEIGHT10 not in templates:
-                    templates[TPL_HEIGHT10] = (hdr, iloc_off, mdat_off)
-                records.append(
-                    Ecv3Record(
-                        key=ecv3_tile_key(1, lv, tx_base + ltx, ty_base + lty),
-                        tpl_id=TPL_HEIGHT10,
-                        obu=obu,
-                        quality=q,
-                        aux=aux,
-                    )
-                )
-                dem_kept += 1
-                dem_bytes += len(obu)
+            dem_kept, dem_bytes = _collect_dem_tiles(pool, coords, chunksize, lv, tx_base, ty_base, templates, records)
 
         print(
             f"  [L{lv}] grid={ntx}x{nty} ({len(coords):4d}) | "
@@ -926,6 +898,50 @@ def process_pack(
     alpha_mips.clear()
     dem_mips.clear()
     gc.collect()
+
+    return templates, records, t_enc
+
+
+def process_pack(
+    pack_id: int,
+    pinfo: dict,
+    bm_img: Image.Image,
+    out_dir: Path,
+    workers: int,
+    io_workers: int,
+    dem_q: int,
+    speed: int,
+    upload_url: str | None,
+    upload_token: str | None,
+    force: bool,
+    keep_local: bool,
+) -> dict | None:
+    r2_key = f"ecv3/earth/earth-ecv3-p{pack_id:03d}.ecv3"
+    out_path = out_dir / f"earth-ecv3-p{pack_id:03d}.ecv3"
+
+    if not force:
+        if upload_url and upload_token and remote_exists(upload_url, upload_token, r2_key):
+            print(f"[earth p{pack_id:03d}] Already uploaded to R2 — skipping.", flush=True)
+            return None
+        if not upload_url and out_path.exists() and out_path.stat().st_size > 1024:
+            print(f"[earth p{pack_id:03d}] Already exists locally — skipping.", flush=True)
+            return None
+
+    t0 = time.time()
+    canvases = _prepare_pack_canvases(pack_id, pinfo, bm_img, io_workers)
+    if canvases is None:
+        return None
+    rgb_mips, alpha_mips, dem_mips = _build_pack_mips(*canvases)
+    templates, records, t_enc = _encode_pack_mips(
+        pinfo["band"],
+        pinfo["lon_blk"],
+        rgb_mips,
+        alpha_mips,
+        dem_mips,
+        workers,
+        speed,
+        dem_q,
+    )
 
     if not records:
         print(f"  [earth p{pack_id:03d}] 0 tiles kept — skipping write.", flush=True)
@@ -969,9 +985,7 @@ def main() -> None:
     )
     ap.add_argument("--blue-marble", type=Path, default=None)
     ap.add_argument("--out-dir", type=Path, default=Path("/tmp/ecv3_earth"))
-    ap.add_argument(
-        "--packs", type=str, default="", help="Comma-separated pack IDs (e.g. 133)"
-    )
+    ap.add_argument("--packs", type=str, default="", help="Comma-separated pack IDs (e.g. 133)")
     ap.add_argument(
         "--shard",
         type=str,
@@ -983,9 +997,7 @@ def main() -> None:
     ap.add_argument("--dem-q", type=int, default=88)
     ap.add_argument("--speed", type=int, default=8)
     ap.add_argument("--upload-url", type=str, default=os.environ.get("UPLOAD_URL", ""))
-    ap.add_argument(
-        "--upload-token", type=str, default=os.environ.get("UPLOAD_TOKEN", "")
-    )
+    ap.add_argument("--upload-token", type=str, default=os.environ.get("UPLOAD_TOKEN", ""))
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--keep-local", action="store_true")
     args = ap.parse_args()

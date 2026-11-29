@@ -45,34 +45,43 @@ const surfaceShader = joinWgsl(colorWgsl, contoursWgsl, quadWgsl, planetCommonWg
 const annotationShader = joinWgsl(planetCommonWgsl, planetAnnotationWgsl)
 const sharedPatchMesh = createPatchMesh()
 
-type PlanetViewUniformParams = {
-  matrix: Float32Array
-  sunlight?: readonly [number, number, number]
-  hdr?: boolean
-  pixelRatio?: number
-  minorDetail?: number
-  fineDetail?: number
-  tilesReady?: number | boolean
-  reliefFade?: number
-  eye?: readonly [number, number, number]
-  isMars: boolean
-  smallView?: Float32Array
-}
-
-function writePlanetViewUniform(out: Float32Array, p: PlanetViewUniformParams) {
-  out.set(p.matrix, 0)
-  if (p.sunlight) out.set(p.sunlight, 16)
-  if (p.hdr !== undefined) out[19] = Number(p.hdr)
-  if (p.pixelRatio !== undefined) out[23] = p.pixelRatio
-  if (p.minorDetail !== undefined) out[27] = p.minorDetail
-  if (p.fineDetail !== undefined) out[31] = p.fineDetail
-  if (p.tilesReady !== undefined) out[32] = Number(p.tilesReady)
+function writePlanetViewUniform(
+  out: Float32Array,
+  matrix: Float32Array,
+  isMars: boolean,
+  eye?: readonly [number, number, number],
+  smallView?: Float32Array,
+) {
+  out.set(matrix, 0)
   out[33] = 0
   out[34] = 0
-  if (p.reliefFade !== undefined) out[35] = p.reliefFade
-  if (p.eye) out.set(p.eye, 36)
-  out[39] = p.isMars ? 1 : 0
-  if (p.smallView) out.set(p.smallView, 40)
+  if (eye) out.set(eye, 36)
+  out[39] = Number(isMars)
+  if (smallView) out.set(smallView, 40)
+}
+
+function writePlanetSurfaceUniform(
+  out: Float32Array,
+  matrix: Float32Array,
+  sunlight: readonly [number, number, number],
+  eye: readonly [number, number, number],
+  metresPerPixel: number,
+  hdr: boolean,
+  pixelRatio: number,
+  isMars: boolean,
+  tileFade: number,
+  reliefFade: number,
+  smallView?: Float32Array,
+) {
+  const [minor, fine] = contourDetail(metresPerPixel)
+  writePlanetViewUniform(out, matrix, isMars, eye, smallView)
+  out.set(sunlight, 16)
+  out[19] = Number(hdr)
+  out[23] = pixelRatio
+  out[27] = minor
+  out[31] = fine
+  out[32] = tileFade
+  out[35] = reliefFade
 }
 
 type SharedBodyTerrain = {
@@ -168,166 +177,200 @@ function getPlanetCache(device: GPUDevice): DevicePlanetCache {
 function getPlanetPipelines(device: GPUDevice): Promise<PlanetPipelines> {
   const cache = getPlanetCache(device)
   if (!cache.pipelines) {
-    const vertexBuffers: GPUVertexBufferLayout[] = [
-      { arrayStride: 12, stepMode: 'vertex', attributes: [{ shaderLocation: 0, format: 'float32x3', offset: 0 }] },
-      {
-        arrayStride: CUBE_INSTANCE_FLOATS * 4,
-        stepMode: 'instance',
-        attributes: [
-          { shaderLocation: 1, format: 'float32x2', offset: 0 },
-          { shaderLocation: 2, format: 'float32', offset: 8 },
-          { shaderLocation: 3, format: 'uint32', offset: 12 },
-          { shaderLocation: 4, format: 'float32', offset: 16 },
-          { shaderLocation: 5, format: 'float32', offset: 20 },
-        ],
-      },
-    ]
-    const vf = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT
-    const bindLayout = device.createBindGroupLayout({
-      label: 'Planetary DEM resources',
-      entries: [
-        { binding: 0, visibility: vf, buffer: { type: 'uniform' } },
-        { binding: 1, visibility: vf, texture: { sampleType: 'float' } },
-        { binding: 2, visibility: vf, sampler: { type: 'filtering' } },
-        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-        { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-        { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint' } },
-        {
-          binding: 6,
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: 'float', viewDimension: '2d-array' },
-        },
-        { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-        { binding: 8, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-      ],
-    })
-    const smallAnnotationLayout = device.createBindGroupLayout({
-      label: 'Planetary analytic annotation resources',
-      entries: [{ binding: 0, visibility: vf, buffer: { type: 'uniform' } }],
-    })
-    const annotationLayout = device.createBindGroupLayout({
-      label: 'Planetary DEM annotation resources',
-      entries: [
-        { binding: 0, visibility: vf, buffer: { type: 'uniform' } },
-        { binding: 1, visibility: GPUShaderStage.VERTEX, texture: { sampleType: 'float' } },
-        { binding: 2, visibility: GPUShaderStage.VERTEX, sampler: { type: 'filtering' } },
-      ],
-    })
-    const layout = device.createPipelineLayout({ bindGroupLayouts: [bindLayout] })
-    const smallAnnotationPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [smallAnnotationLayout] })
-    const annotationPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [annotationLayout] })
-    const surfaceConstants = {
-      PLANET_TILE_PAIRS: planetTilePairCapacity(device),
-      VIRTUAL_TILE_SIZE,
-      VIRTUAL_TILE_INNER,
-      VIRTUAL_TILE_GUTTER,
-      PLANET_TILE_BASE_COLS,
-      PLANET_TILE_BASE_ROWS,
-    }
-    const pending = shaderModule(device, 'Planetary DEM terrain shader', surfaceShader).then(async module => {
-      const surface = await device.createRenderPipelineAsync({
-        label: 'Planetary DEM terrain',
-        layout,
-        vertex: { module, entryPoint: 'vertexMain', buffers: vertexBuffers },
-        fragment: {
-          module,
-          entryPoint: 'fragmentMain',
-          targets: [{ format: 'rgba16float' }],
-          constants: surfaceConstants,
-        },
-        primitive: { topology: 'triangle-list', cullMode: 'back' },
-        multisample: { count: 4 },
-        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
-      })
-      const compileQueue = getPipelineCompileQueue(device)
-      let annotationModule: GPUShaderModule | undefined
-      const getAnnotationModule = () =>
-        (annotationModule ??= device.createShaderModule({
-          label: 'Planetary DEM annotation shader',
-          code: annotationShader,
-        }))
-      const surfaceSmallDeferred = compileQueue.register(42, () => ({
-        label: 'Planetary DEM small per-sample sphere',
-        layout,
-        vertex: { module, entryPoint: 'smallVertex' },
-        fragment: {
-          module,
-          entryPoint: 'smallFragment',
-          targets: [{ format: 'rgba16float' }],
-          constants: surfaceConstants,
-        },
-        primitive: { topology: 'triangle-list', cullMode: 'none' },
-        multisample: { count: 4 },
-        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
-      }))
-      const annotationDeferred = compileQueue.register(62, () => {
-        const annMod = getAnnotationModule()
-        return {
-          label: 'Planetary DEM annotations',
-          layout: annotationPipelineLayout,
-          vertex: { module: annMod, entryPoint: 'vertexMain', buffers: vertexBuffers },
-          fragment: { module: annMod, entryPoint: 'fragmentMain', targets: [{ format: 'rgba16float' }] },
-          primitive: { topology: 'triangle-list', cullMode: 'back' },
-          multisample: { count: 4 },
-          depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
-        }
-      })
-      const annotationSmallDeferred = compileQueue.register(64, () => ({
-        label: 'Planetary DEM small per-sample annotations',
-        layout: smallAnnotationPipelineLayout,
-        vertex: { module, entryPoint: 'smallVertex' },
-        fragment: { module, entryPoint: 'smallAnnotationFragment', targets: [{ format: 'rgba16float' }] },
-        primitive: { topology: 'triangle-list', cullMode: 'none' },
-        multisample: { count: 4 },
-        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
-      }))
-      const annotationCoverageDeferred = compileQueue.register(82, () => {
-        const annMod = getAnnotationModule()
-        return {
-          label: 'Planetary DEM annotations with coverage mask',
-          layout: annotationPipelineLayout,
-          vertex: { module: annMod, entryPoint: 'vertexMain', buffers: vertexBuffers },
-          fragment: {
-            module: annMod,
-            entryPoint: 'fragmentCoverageMain',
-            targets: [{ format: 'rgba16float' }, { format: 'rg8unorm' }],
-          },
-          primitive: { topology: 'triangle-list', cullMode: 'back' },
-          multisample: { count: 4 },
-          depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
-        }
-      })
-      const annotationSmallCoverageDeferred = compileQueue.register(84, () => ({
-        label: 'Planetary DEM small per-sample annotations with coverage mask',
-        layout: smallAnnotationPipelineLayout,
-        vertex: { module, entryPoint: 'smallVertex' },
-        fragment: {
-          module,
-          entryPoint: 'smallAnnotationCoverageFragment',
-          targets: [{ format: 'rgba16float' }, { format: 'rg8unorm' }],
-        },
-        primitive: { topology: 'triangle-list', cullMode: 'none' },
-        multisample: { count: 4 },
-        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
-      }))
-      return {
-        layout: bindLayout,
-        annotationLayout,
-        smallAnnotationLayout,
-        surface,
-        getSurfaceSmall: () => surfaceSmallDeferred.get(),
-        getAnnotationSmall: (includeCoverage: boolean) =>
-          includeCoverage ? annotationSmallCoverageDeferred.get() : annotationSmallDeferred.get(),
-        getAnnotation: (includeCoverage: boolean) =>
-          includeCoverage ? annotationCoverageDeferred.get() : annotationDeferred.get(),
-      }
-    })
+    const pending = compilePlanetPipelines(device)
     cache.pipelines = pending
     void pending.catch(() => {
       if (cache.pipelines === pending) cache.pipelines = undefined
     })
   }
   return cache.pipelines
+}
+
+function createPlanetPipelineLayouts(device: GPUDevice) {
+  const vertexBuffers: GPUVertexBufferLayout[] = [
+    { arrayStride: 12, stepMode: 'vertex', attributes: [{ shaderLocation: 0, format: 'float32x3', offset: 0 }] },
+    {
+      arrayStride: CUBE_INSTANCE_FLOATS * 4,
+      stepMode: 'instance',
+      attributes: [
+        { shaderLocation: 1, format: 'float32x2', offset: 0 },
+        { shaderLocation: 2, format: 'float32', offset: 8 },
+        { shaderLocation: 3, format: 'uint32', offset: 12 },
+        { shaderLocation: 4, format: 'float32', offset: 16 },
+        { shaderLocation: 5, format: 'float32', offset: 20 },
+      ],
+    },
+  ]
+  const vf = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT
+  const bindLayout = device.createBindGroupLayout({
+    label: 'Planetary DEM resources',
+    entries: [
+      { binding: 0, visibility: vf, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: vf, texture: { sampleType: 'float' } },
+      { binding: 2, visibility: vf, sampler: { type: 'filtering' } },
+      { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint' } },
+      {
+        binding: 6,
+        visibility: GPUShaderStage.FRAGMENT,
+        texture: { sampleType: 'float', viewDimension: '2d-array' },
+      },
+      { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 8, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+    ],
+  })
+  const smallAnnotationLayout = device.createBindGroupLayout({
+    label: 'Planetary analytic annotation resources',
+    entries: [{ binding: 0, visibility: vf, buffer: { type: 'uniform' } }],
+  })
+  const annotationLayout = device.createBindGroupLayout({
+    label: 'Planetary DEM annotation resources',
+    entries: [
+      { binding: 0, visibility: vf, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.VERTEX, texture: { sampleType: 'float' } },
+      { binding: 2, visibility: GPUShaderStage.VERTEX, sampler: { type: 'filtering' } },
+    ],
+  })
+  const layout = device.createPipelineLayout({ bindGroupLayouts: [bindLayout] })
+  const smallAnnotationPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [smallAnnotationLayout] })
+  const annotationPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [annotationLayout] })
+  const surfaceConstants = {
+    PLANET_TILE_PAIRS: planetTilePairCapacity(device),
+    VIRTUAL_TILE_SIZE,
+    VIRTUAL_TILE_INNER,
+    VIRTUAL_TILE_GUTTER,
+    PLANET_TILE_BASE_COLS,
+    PLANET_TILE_BASE_ROWS,
+  }
+  return {
+    vertexBuffers,
+    bindLayout,
+    smallAnnotationLayout,
+    annotationLayout,
+    layout,
+    smallAnnotationPipelineLayout,
+    annotationPipelineLayout,
+    surfaceConstants,
+  }
+}
+
+function compilePlanetPipelines(device: GPUDevice): Promise<PlanetPipelines> {
+  const configuration = createPlanetPipelineLayouts(device)
+  const { bindLayout, annotationLayout, smallAnnotationLayout, layout, vertexBuffers, surfaceConstants } = configuration
+  return shaderModule(device, 'Planetary DEM terrain shader', surfaceShader).then(async module => {
+    const surface = await device.createRenderPipelineAsync({
+      label: 'Planetary DEM terrain',
+      layout,
+      vertex: { module, entryPoint: 'vertexMain', buffers: vertexBuffers },
+      fragment: {
+        module,
+        entryPoint: 'fragmentMain',
+        targets: [{ format: 'rgba16float' }],
+        constants: surfaceConstants,
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'back' },
+      multisample: { count: 4 },
+      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
+    })
+    const compileQueue = getPipelineCompileQueue(device)
+    const surfaceSmallDeferred = compileQueue.register(42, () => ({
+      label: 'Planetary DEM small per-sample sphere',
+      layout,
+      vertex: { module, entryPoint: 'smallVertex' },
+      fragment: {
+        module,
+        entryPoint: 'smallFragment',
+        targets: [{ format: 'rgba16float' }],
+        constants: surfaceConstants,
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      multisample: { count: 4 },
+      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
+    }))
+    return {
+      layout: bindLayout,
+      annotationLayout,
+      smallAnnotationLayout,
+      surface,
+      getSurfaceSmall: () => surfaceSmallDeferred.get(),
+      ...registerPlanetAnnotations(device, compileQueue, module, configuration),
+    }
+  })
+}
+
+function registerPlanetAnnotations(
+  device: GPUDevice,
+  compileQueue: ReturnType<typeof getPipelineCompileQueue>,
+  module: GPUShaderModule,
+  {
+    annotationPipelineLayout,
+    smallAnnotationPipelineLayout,
+    vertexBuffers,
+  }: ReturnType<typeof createPlanetPipelineLayouts>,
+) {
+  let annotationModule: GPUShaderModule | undefined
+  const getAnnotationModule = () =>
+    (annotationModule ??= device.createShaderModule({
+      label: 'Planetary DEM annotation shader',
+      code: annotationShader,
+    }))
+  const annotationDeferred = compileQueue.register(62, () => {
+    const annMod = getAnnotationModule()
+    return {
+      label: 'Planetary DEM annotations',
+      layout: annotationPipelineLayout,
+      vertex: { module: annMod, entryPoint: 'vertexMain', buffers: vertexBuffers },
+      fragment: { module: annMod, entryPoint: 'fragmentMain', targets: [{ format: 'rgba16float' }] },
+      primitive: { topology: 'triangle-list', cullMode: 'back' },
+      multisample: { count: 4 },
+      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
+    }
+  })
+  const annotationSmallDeferred = compileQueue.register(64, () => ({
+    label: 'Planetary DEM small per-sample annotations',
+    layout: smallAnnotationPipelineLayout,
+    vertex: { module, entryPoint: 'smallVertex' },
+    fragment: { module, entryPoint: 'smallAnnotationFragment', targets: [{ format: 'rgba16float' }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    multisample: { count: 4 },
+    depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
+  }))
+  const annotationCoverageDeferred = compileQueue.register(82, () => {
+    const annMod = getAnnotationModule()
+    return {
+      label: 'Planetary DEM annotations with coverage mask',
+      layout: annotationPipelineLayout,
+      vertex: { module: annMod, entryPoint: 'vertexMain', buffers: vertexBuffers },
+      fragment: {
+        module: annMod,
+        entryPoint: 'fragmentCoverageMain',
+        targets: [{ format: 'rgba16float' }, { format: 'rg8unorm' }],
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'back' },
+      multisample: { count: 4 },
+      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
+    }
+  })
+  const annotationSmallCoverageDeferred = compileQueue.register(84, () => ({
+    label: 'Planetary DEM small per-sample annotations with coverage mask',
+    layout: smallAnnotationPipelineLayout,
+    vertex: { module, entryPoint: 'smallVertex' },
+    fragment: {
+      module,
+      entryPoint: 'smallAnnotationCoverageFragment',
+      targets: [{ format: 'rgba16float' }, { format: 'rg8unorm' }],
+    },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    multisample: { count: 4 },
+    depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
+  }))
+  return {
+    getAnnotationSmall: (includeCoverage: boolean) =>
+      includeCoverage ? annotationSmallCoverageDeferred.get() : annotationSmallDeferred.get(),
+    getAnnotation: (includeCoverage: boolean) =>
+      includeCoverage ? annotationCoverageDeferred.get() : annotationDeferred.get(),
+  }
 }
 
 function getFallbackAlbedo(device: GPUDevice): GPUTexture {
@@ -490,6 +533,33 @@ async function getSharedBodyTerrain(
   return raceAbort(pending, signal)
 }
 
+async function loadPlanetBodies(
+  bodies: readonly TerrainBody[],
+  loadBody: (body: TerrainBody) => Promise<void>,
+  renderer: PlanetTerrainRenderer,
+  signal: AbortSignal,
+  concurrent: boolean,
+) {
+  let firstError: unknown
+  if (concurrent) {
+    // Downscaled hero albedos fit easily in RAM. Isolate failures per body.
+    const results = await Promise.allSettled(bodies.map(loadBody))
+    signal.throwIfAborted()
+    firstError = results.find((result): result is PromiseRejectedResult => result.status === 'rejected')?.reason
+  } else {
+    // Full 8K workspace albedos load in priority order so the first body renders immediately.
+    for (const body of bodies) {
+      try {
+        await loadBody(body)
+      } catch (error) {
+        if (signal.aborted) throw error
+        firstError ??= error
+      }
+    }
+  }
+  if (renderer.readyBodyCount === 0) throw firstError ?? new Error('Could not load planetary terrain.')
+}
+
 export class PlanetTerrainRenderer {
   private readonly bodies = new Map<TerrainBody, GpuTerrain>()
   private destroyed = false
@@ -565,30 +635,7 @@ export class PlanetTerrainRenderer {
         renderer.attach(body, shared, albedo)
         onTileUpdate?.()
       }
-      if (albedoMaxWidths) {
-        // Downscaled hero albedos fit easily in RAM; load Moon and Mars concurrently.
-        // Isolate failures per body so an already-attached planet stays visible if its sibling fails.
-        const results = await Promise.allSettled(bodies.map(loadBody))
-        signal.throwIfAborted()
-        if (renderer.readyBodyCount === 0) {
-          const firstErr = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')?.reason
-          throw firstErr ?? new Error('Could not load planetary terrain.')
-        }
-      } else {
-        // Full 8K workspace albedos: load prioritized body first so it renders immediately.
-        let firstError: unknown
-        for (const body of bodies) {
-          try {
-            await loadBody(body)
-          } catch (error) {
-            if (signal.aborted) throw error
-            firstError ??= error
-          }
-        }
-        if (renderer.readyBodyCount === 0) {
-          throw firstError ?? new Error('Could not load planetary terrain.')
-        }
-      }
+      await loadPlanetBodies(bodies, loadBody, renderer, signal, Boolean(albedoMaxWidths))
       return renderer
     } catch (error) {
       renderer.destroy()
@@ -855,12 +902,7 @@ export class PlanetTerrainRenderer {
     if (!data) return
     if (isSmall && smallView) {
       const { smallAnnotationParameters, smallAnnotationUniform, smallAnnotationBindGroup } = data
-      writePlanetViewUniform(smallAnnotationParameters, {
-        matrix,
-        eye,
-        isMars: body === 'mars',
-        smallView,
-      })
+      writePlanetViewUniform(smallAnnotationParameters, matrix, body === 'mars', eye, smallView)
       this.device.queue.writeBuffer(smallAnnotationUniform, 0, smallAnnotationParameters)
       pass.setPipeline(this.pipelines.getAnnotationSmall(includeCoverage))
       pass.setBindGroup(0, smallAnnotationBindGroup)
@@ -916,20 +958,19 @@ export class PlanetTerrainRenderer {
       bindGroup,
       patchInstanceBuffer,
     } = data
-    const [minor, fine] = contourDetail(metresPerPixel)
-    writePlanetViewUniform(parameters, {
+    writePlanetSurfaceUniform(
+      parameters,
       matrix,
       sunlight,
+      eye,
+      metresPerPixel,
       hdr,
       pixelRatio,
-      minorDetail: minor,
-      fineDetail: fine,
-      tilesReady: this.tiles.ready(body) ? tileFade : 0,
+      body === 'mars',
+      this.tiles.ready(body) ? tileFade : 0,
       reliefFade,
-      eye,
-      isMars: body === 'mars',
       smallView,
-    })
+    )
     this.device.queue.writeBuffer(uniform, 0, parameters)
     if (isSmall) {
       pass.setPipeline(this.pipelines.getSurfaceSmall())
@@ -978,19 +1019,18 @@ export class PlanetTerrainRenderer {
       1,
     )
     if (patchCount === 0) return
-    const [minor, fine] = contourDetail(metresPerPixel)
-    writePlanetViewUniform(loupeParameters, {
+    writePlanetSurfaceUniform(
+      loupeParameters,
       matrix,
       sunlight,
+      eye,
+      metresPerPixel,
       hdr,
       pixelRatio,
-      minorDetail: minor,
-      fineDetail: fine,
-      tilesReady: this.tiles.ready(body),
-      reliefFade: 1,
-      eye,
-      isMars: body === 'mars',
-    })
+      body === 'mars',
+      Number(this.tiles.ready(body)),
+      1,
+    )
     this.device.queue.writeBuffer(loupeUniform, 0, loupeParameters)
     this.device.queue.writeBuffer(
       loupePatchInstanceBuffer,

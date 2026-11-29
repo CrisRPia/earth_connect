@@ -18,13 +18,9 @@ import duckdb
 import mgrs
 
 COP_LIST_URL = "https://copernicus-dem-30m.s3.eu-central-1.amazonaws.com/tileList.txt"
-S2_MANIFEST_BASE = (
-    "https://data.source.coop/tge-labs/sentinel-2-quarterly-cloudless-mosaics/manifest"
-)
+S2_MANIFEST_BASE = "https://data.source.coop/tge-labs/sentinel-2-quarterly-cloudless-mosaics/manifest"
 
-BANDS = (
-    16  # 11.25° latitude per band (band 0 = [78.75°, 90°], band 15 = [-90°, -78.75°])
-)
+BANDS = 16  # 11.25° latitude per band (band 0 = [78.75°, 90°], band 15 = [-90°, -78.75°])
 LON_BLKS = 32  # 11.25° longitude per block (blk 0 = [-180°, -168.75°], blk 31 = [168.75°, 180°])
 LAT_STEP = 180.0 / BANDS
 LON_STEP = 360.0 / LON_BLKS
@@ -137,9 +133,7 @@ def main() -> None:
             dlon = min(35.0, 6.0 / max(math.cos(math.radians(clat)), 0.12))
             fb_geocoded += 1
         s2_geo[folder] = (clat - dlat, clat + dlat, clon - dlon, clon + dlon)
-    print(
-        f"  Geocoded {len(s2_geo):,} unique Sentinel-2 MGRS tiles ({fb_geocoded} via zone-band fallback, 0 dropped)."
-    )
+    print(f"  Geocoded {len(s2_geo):,} unique Sentinel-2 MGRS tiles ({fb_geocoded} via zone-band fallback, 0 dropped).")
 
     packs: dict[str, dict] = {}
     non_empty = 0
@@ -196,20 +190,17 @@ def main() -> None:
         json.dump(payload, f, separators=(",", ":"))
 
     sz_kb = out_path.stat().st_size / 1024.0
-    print(
-        f"Wrote {out_path} ({sz_kb:.1f} KiB) — {non_empty}/{BANDS * LON_BLKS} land packs indexed."
-    )
+    print(f"Wrote {out_path} ({sz_kb:.1f} KiB) — {non_empty}/{BANDS * LON_BLKS} land packs indexed.")
     # SF Bay / Sierra Nevada is band 4 (33.75°..45°N), lon_blk 5 (-123.75°..-112.5°W) => pid = 4*32 + 5 = 133
     p_sf = packs["133"]
     print(
-        f"  Smoke-test pack p133 (SF/Yosemite): {len(p_sf['cop'])} Copernicus tiles, {len(p_sf['s2_pri'])} S2 primary ({p_sf['pri_q']}), {len(p_sf['s2_fb'])} S2 fallback."
+        f"  Smoke-test pack p133 (SF/Yosemite): {len(p_sf['cop'])} Copernicus tiles, "
+        f"{len(p_sf['s2_pri'])} S2 primary ({p_sf['pri_q']}), {len(p_sf['s2_fb'])} S2 fallback."
     )
     # Check band 0 (Arctic) and band 15 (Antarctica)
     b0 = [pid for pid, p in packs.items() if p["band"] == 0]
     b15 = [pid for pid, p in packs.items() if p["band"] == 15]
-    print(
-        f"  Arctic band 0 packs ({len(b0)}): {b0[:8]} ... | Antarctic band 15 packs ({len(b15)}): {b15[:8]} ..."
-    )
+    print(f"  Arctic band 0 packs ({len(b0)}): {b0[:8]} ... | Antarctic band 15 packs ({len(b15)}): {b15[:8]} ...")
 
 
 if __name__ == "__main__":

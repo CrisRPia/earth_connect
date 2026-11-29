@@ -101,9 +101,7 @@ def load_vips_rgb(path: Path, size: int) -> np.ndarray:
     return arr
 
 
-def is_open_ocean(
-    tile_rgb: np.ndarray, coast_mask: np.ndarray, tx: int, ty: int, cols: int, rows: int
-) -> bool:
+def is_open_ocean(tile_rgb: np.ndarray, coast_mask: np.ndarray, tx: int, ty: int, cols: int, rows: int) -> bool:
     """Return True only if the tile is guaranteed pure open ocean (no land/islands)."""
     ch, cw = coast_mask.shape
     x0 = max(0, int((tx - 0.15) * cw / cols))
@@ -118,11 +116,7 @@ def is_open_ocean(
     g = tile_rgb[:, :, 1]
     b = tile_rgb[:, :, 2]
     # NASA BMNG open ocean is very dark blue (R <= 28, G <= 52, B <= 98, B > R + 6)
-    non_ocean = (
-        (r > 32)
-        | (g > 58)
-        | ((r > 18) & (r.astype(np.int16) >= b.astype(np.int16) - 4))
-    )
+    non_ocean = (r > 32) | (g > 58) | ((r > 18) & (r.astype(np.int16) >= b.astype(np.int16) - 4))
     if int(np.count_nonzero(non_ocean)) > 12:
         return False
     return True
@@ -158,9 +152,7 @@ def pad_octant(
         south = arrays[(ox, 1)]
         padded[GUTTER + size :, GUTTER : GUTTER + size] = south[:GUTTER, :]
         padded[GUTTER + size :, :GUTTER] = arrays[((ox - 1) % 4, 1)][:GUTTER, -GUTTER:]
-        padded[GUTTER + size :, GUTTER + size :] = arrays[((ox + 1) % 4, 1)][
-            :GUTTER, :GUTTER
-        ]
+        padded[GUTTER + size :, GUTTER + size :] = arrays[((ox + 1) % 4, 1)][:GUTTER, :GUTTER]
     else:
         # South pole: replicate last row
         north = arrays[(ox, 0)]
@@ -191,9 +183,7 @@ def main() -> None:
     t1 = time.time()
     panel_paths: dict[tuple[int, int], dict[int, Path]] = {}
     with ProcessPoolExecutor(max_workers=4) as pool:
-        results = list(
-            pool.map(resize_panel, [(name, src_dir, work_dir) for name, _, _ in PANELS])
-        )
+        results = list(pool.map(resize_panel, [(name, src_dir, work_dir) for name, _, _ in PANELS]))
     by_name = dict(results)
     for name, ox, oy in PANELS:
         panel_paths[(ox, oy)] = by_name[name]
@@ -203,9 +193,7 @@ def main() -> None:
     level_arrays: dict[int, dict[tuple[int, int], np.ndarray]] = {0: {}, 1: {}, 2: {}}
     for level, _, _, _, octant_px in LEVEL_SPECS:
         for _, ox, oy in PANELS:
-            level_arrays[level][(ox, oy)] = load_vips_rgb(
-                panel_paths[(ox, oy)][level], octant_px
-            )
+            level_arrays[level][(ox, oy)] = load_vips_rgb(panel_paths[(ox, oy)][level], octant_px)
 
     # 3. Slice and WebP-encode each of the 8 regional packs
     total_tiles = 0

@@ -1,3 +1,5 @@
+import * as v from 'valibot'
+
 export const BLOCK_SIZE = 128
 export const WORKGROUP_SIZE = 256
 export const TILE_SIZE = 278
@@ -33,82 +35,112 @@ export type ScoreManifest = Readonly<{
   chunks: readonly ChunkAsset[]
 }>
 
-function integer(value: number, min: number, max: number) {
-  return Number.isSafeInteger(value) && value >= min && value <= max
+const tileRows = TILE_SIZE ** 2
+const boundedInteger = (min: number, max: number) =>
+  v.pipe(v.number(), v.safeInteger(), v.minValue(min), v.maxValue(max))
+const positiveFinite = v.pipe(v.number(), v.finite(), v.gtValue(0))
+const dimensionsSchema = v.object({
+  format: v.literal('earth-score-v1'),
+  rows: v.number(),
+  tileSize: v.literal(TILE_SIZE),
+  sites: v.pipe(v.custom<unknown[]>(Array.isArray), v.minLength(1), v.maxLength(648)),
+})
+const siteKeysSchema = v.object({
+  sites: v.array(v.pipe(v.string(), v.regex(/^h(?:[0-2]\d|3[0-5])v(?:0\d|1[0-7])$/))),
+})
+const fieldsSchema = v.object({
+  columns: v.pipe(v.array(v.pipe(v.string(), v.regex(/^[a-z][a-z0-9_]*$/))), v.maxLength(25)),
+  encodings: v.array(
+    v.object({
+      origin: boundedInteger(-1_000_000, 1_000_000),
+      denominator: boundedInteger(1, 1_000_000),
+    }),
+  ),
+})
+const baselineSchema = v.object({
+  features: v.pipe(
+    v.array(
+      v.object({
+        field: v.string(),
+        target: v.pipe(v.number(), v.finite()),
+        tolerance: positiveFinite,
+        weight: positiveFinite,
+        group: boundedInteger(0, GROUP_COUNT - 1),
+      }),
+    ),
+    v.length(FEATURE_COUNT),
+  ),
+})
+const chunksSchema = v.object({
+  chunks: v.pipe(
+    v.array(
+      v.object({
+        file: v.pipe(v.string(), v.regex(/^[a-zA-Z0-9_-]+\.zst$/)),
+        rows: v.pipe(v.number(), v.safeInteger(), v.minValue(tileRows), v.multipleOf(tileRows)),
+        packedBytes: v.pipe(boundedInteger(16, maxChunkBytes), v.multipleOf(4)),
+        compressedBytes: boundedInteger(1, maxChunkBytes),
+      }),
+    ),
+    v.minLength(1),
+  ),
+})
+
+function allUnique(values: readonly (string | number)[]) {
+  return new Set(values).size === values.length
+}
+
+function validChunkLayout({
+  chunks,
+  sites,
+  rows,
+  columns,
+}: Pick<ScoreManifest, 'chunks' | 'sites' | 'rows' | 'columns'>) {
+  return (
+    chunks.length <= sites.length &&
+    chunks.every(
+      chunk => chunk.rows <= rows && chunk.packedBytes >= 16 + 8 * columns.length * Math.ceil(chunk.rows / BLOCK_SIZE),
+    ) &&
+    allUnique(chunks.map(({ file }) => file)) &&
+    chunks.reduce((total, chunk) => total + chunk.rows, 0) === rows
+  )
+}
+
+function hasValidChunkCount(data: unknown, maxChunks: number) {
+  const chunks = (data as { chunks?: unknown }).chunks
+  return Array.isArray(chunks) && chunks.length > 0 && chunks.length <= maxChunks
 }
 
 export function parseManifest(data: unknown): ScoreManifest {
-  const m = data as ScoreManifest
-  if (
-    m?.format !== 'earth-score-v1' ||
-    m.tileSize !== TILE_SIZE ||
-    !Array.isArray(m.sites) ||
-    !m.sites.length ||
-    m.sites.length > 648 ||
-    m.rows !== m.sites.length * TILE_SIZE ** 2
-  ) {
+  if (!v.is(dimensionsSchema, data) || data.rows !== data.sites.length * tileRows) {
     throw new Error('Invalid Earth Score manifest or tile dimensions')
   }
-  if (
-    m.sites.some(site => typeof site !== 'string' || !/^h(?:[0-2]\d|3[0-5])v(?:0\d|1[0-7])$/.test(site)) ||
-    new Set(m.sites).size !== m.sites.length
-  ) {
+  if (!v.is(siteKeysSchema, data) || !allUnique(data.sites)) {
     throw new Error('Invalid or duplicate Earth Score site keys')
   }
-  if (
-    !Array.isArray(m.columns) ||
-    !Array.isArray(m.encodings) ||
-    m.columns.length !== m.encodings.length ||
-    m.columns.length > 25 ||
-    m.columns.some(field => typeof field !== 'string' || !/^[a-z][a-z0-9_]*$/.test(field)) ||
-    new Set(m.columns).size !== m.columns.length ||
-    m.encodings.some(e => !e || !integer(e.origin, -1_000_000, 1_000_000) || !integer(e.denominator, 1, 1_000_000))
-  ) {
+  if (!v.is(fieldsSchema, data) || data.columns.length !== data.encodings.length || !allUnique(data.columns)) {
     throw new Error('Invalid Earth Score field encodings')
   }
+  const { columns } = data
   if (
-    !Array.isArray(m.features) ||
-    m.features.length !== FEATURE_COUNT ||
-    m.features.some(
-      f =>
-        !f ||
-        !m.columns.includes(f.field) ||
-        !Number.isFinite(f.target) ||
-        !Number.isFinite(f.tolerance) ||
-        f.tolerance <= 0 ||
-        !Number.isFinite(f.weight) ||
-        f.weight <= 0 ||
-        !integer(f.group, 0, GROUP_COUNT - 1),
-    ) ||
-    new Set(m.features.map(f => f.field)).size !== FEATURE_COUNT ||
-    new Set(m.features.map(f => f.group)).size !== GROUP_COUNT ||
-    COVERAGE_FIELDS.some(field => !m.columns.includes(field))
+    !v.is(baselineSchema, data) ||
+    !data.features.every(({ field }) => columns.includes(field)) ||
+    !allUnique(data.features.map(({ field }) => field)) ||
+    new Set(data.features.map(({ group }) => group)).size !== GROUP_COUNT ||
+    !COVERAGE_FIELDS.every(field => columns.includes(field))
   ) {
     throw new Error('Invalid Earth Score baseline features')
   }
-  if (
-    !Array.isArray(m.chunks) ||
-    !m.chunks.length ||
-    m.chunks.length > m.sites.length ||
-    m.chunks.some(
-      c =>
-        !c ||
-        typeof c.file !== 'string' ||
-        !/^[a-zA-Z0-9_-]+\.zst$/.test(c.file) ||
-        !integer(c.rows, TILE_SIZE ** 2, m.rows) ||
-        c.rows % TILE_SIZE ** 2 !== 0 ||
-        !integer(c.packedBytes, 16 + 8 * m.columns.length * Math.ceil(c.rows / BLOCK_SIZE), maxChunkBytes) ||
-        c.packedBytes % 4 !== 0 ||
-        !integer(c.compressedBytes, 1, maxChunkBytes),
-    ) ||
-    new Set(m.chunks.map(c => c.file)).size !== m.chunks.length ||
-    m.chunks.reduce((rows, c) => rows + c.rows, 0) !== m.rows
-  ) {
+  if (!hasValidChunkCount(data, data.sites.length) || !v.is(chunksSchema, data) || !validChunkLayout(data)) {
     throw new Error('Invalid Earth Score chunk layout')
   }
-  m.encodings.forEach(Object.freeze)
-  m.features.forEach(Object.freeze)
-  m.chunks.forEach(Object.freeze)
-  for (const list of [m.sites, m.columns, m.encodings, m.features, m.chunks]) Object.freeze(list)
-  return Object.freeze(m)
+
+  // Freeze the validated input itself so callers keep the original arrays and records.
+  const manifest: ScoreManifest = data
+  manifest.encodings.forEach(Object.freeze)
+  manifest.features.forEach(Object.freeze)
+  manifest.chunks.forEach(Object.freeze)
+  for (const list of [manifest.sites, manifest.columns, manifest.encodings, manifest.features, manifest.chunks]) {
+    Object.freeze(list)
+  }
+  return Object.freeze(manifest)
 }

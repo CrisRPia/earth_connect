@@ -22,47 +22,22 @@ class WgslRequestError extends Error {
 
 const file = 'shaders/score.wgsl'
 
-export async function startWgslLanguageServer(
-  source: () => string,
-  publishDiagnostics: ((value: PublishDiagnosticsParams) => void) | null,
-  onFailure: () => void,
-  signal: AbortSignal,
+function connect(
+  server: WgslAnalyzerServer,
+  receiveDiagnostics: (params: PublishDiagnosticsParams | undefined) => boolean,
+  refreshDiagnostics: () => void,
 ) {
-  const { WgslAnalyzerServer } = await import('wgsl-analyzer-web')
-  signal.throwIfAborted()
-  const server: WgslAnalyzerServer = await WgslAnalyzerServer.start({
-    files: { 'wesl.toml': 'edition = "2026_pre"\n', [file]: source() },
-    onExit: onFailure,
-  })
-  if (signal.aborted) {
-    server.dispose()
-    signal.throwIfAborted()
-  }
-
-  const uri = server.uriOf(file)
-  const analysisUri = server.uriOf('shaders/analyze.wgsl')
-  let analysisOpened = false
-  let analysisVersion = 0
-  let analysisText: string | undefined
-  let analysisQueue = Promise.resolve()
   let id = 0
-  let version = 1
   let disposed = false
-  let diagnosticTimer: ReturnType<typeof setTimeout> | undefined
   const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>()
   const subscription = server.onMessage(message => {
     const reply = message as Reply
-    if (
-      reply.method === 'textDocument/publishDiagnostics' &&
-      reply.params?.uri === uri &&
-      (reply.params.version === undefined || reply.params.version === version)
-    ) {
-      publishDiagnostics?.(reply.params)
-    } else if (reply.method && reply.id != null) {
+    if (reply.method === 'textDocument/publishDiagnostics' && receiveDiagnostics(reply.params)) return
+    if (reply.method && reply.id != null) {
       // A server request needs a reply even when the client has no handler.
       const result = reply.method === 'workspace/configuration' ? [] : null
       server.sendMessage({ jsonrpc: '2.0', id: reply.id, result })
-      if (reply.method === 'workspace/diagnostic/refresh') scheduleDiagnostics()
+      if (reply.method === 'workspace/diagnostic/refresh') refreshDiagnostics()
     } else if (reply.id != null) {
       const request = pending.get(reply.id)
       pending.delete(reply.id)
@@ -86,6 +61,109 @@ export async function startWgslLanguageServer(
       server.sendMessage({ jsonrpc: '2.0', id: requestId, method, params })
     })
   }
+
+  return {
+    notify,
+    request,
+    dispose() {
+      if (disposed) return
+      disposed = true
+      subscription.dispose()
+      server.dispose()
+      for (const request of pending.values()) request.reject(new Error('WGSL analysis has stopped.'))
+      pending.clear()
+    },
+  }
+}
+
+async function requestSyntaxTree(
+  request: ReturnType<typeof connect>['request'],
+  targetUri: string,
+  signal?: AbortSignal,
+) {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    signal?.throwIfAborted()
+    try {
+      const tree = await request<string>('wgsl-analyzer/viewSyntaxTree', { textDocument: { uri: targetUri } })
+      if (tree) return tree
+    } catch (error) {
+      // Initial indexing and edits can invalidate an analyzer snapshot.
+      if (!(error instanceof WgslRequestError) || error.code !== -32801) throw error
+    }
+    await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)))
+  }
+  throw new Error('The WGSL analyzer could not produce a syntax tree.')
+}
+
+function createAnalysisDocument(
+  analysisUri: string,
+  { notify, request }: ReturnType<typeof connect>,
+  isDisposed: () => boolean,
+) {
+  let analysisOpened = false
+  let analysisVersion = 0
+  let analysisText: string | undefined
+  let analysisQueue = Promise.resolve()
+  return function syntaxTreeFor(text: string, signal?: AbortSignal) {
+    const task = analysisQueue.then(async () => {
+      signal?.throwIfAborted()
+      if (isDisposed()) throw new Error('WGSL analysis has stopped.')
+      if (!analysisOpened) {
+        analysisOpened = true
+        analysisVersion = 1
+        analysisText = text
+        notify('textDocument/didOpen', {
+          textDocument: { uri: analysisUri, languageId: 'wesl', version: analysisVersion, text },
+        })
+      } else if (analysisText !== text) {
+        analysisText = text
+        notify('textDocument/didChange', {
+          textDocument: { uri: analysisUri, version: ++analysisVersion },
+          contentChanges: [{ text }],
+        })
+      }
+      return requestSyntaxTree(request, analysisUri, signal)
+    })
+    analysisQueue = task.then(
+      () => undefined,
+      () => undefined,
+    )
+    return task
+  }
+}
+
+export async function startWgslLanguageServer(
+  source: () => string,
+  publishDiagnostics: ((value: PublishDiagnosticsParams) => void) | null,
+  onFailure: () => void,
+  signal: AbortSignal,
+) {
+  const { WgslAnalyzerServer } = await import('wgsl-analyzer-web')
+  signal.throwIfAborted()
+  const server: WgslAnalyzerServer = await WgslAnalyzerServer.start({
+    files: { 'wesl.toml': 'edition = "2026_pre"\n', [file]: source() },
+    onExit: onFailure,
+  })
+  if (signal.aborted) {
+    server.dispose()
+    signal.throwIfAborted()
+  }
+
+  const uri = server.uriOf(file)
+  const analysisUri = server.uriOf('shaders/analyze.wgsl')
+  let version = 1
+  let disposed = false
+  let diagnosticTimer: ReturnType<typeof setTimeout> | undefined
+  const connection = connect(
+    server,
+    params => {
+      if (params?.uri !== uri || (params.version !== undefined && params.version !== version)) return false
+      publishDiagnostics?.(params)
+      return true
+    },
+    scheduleDiagnostics,
+  )
+  const { notify, request } = connection
 
   function scheduleDiagnostics() {
     if (!publishDiagnostics) return
@@ -111,10 +189,7 @@ export async function startWgslLanguageServer(
     disposed = true
     clearTimeout(diagnosticTimer)
     signal.removeEventListener('abort', dispose)
-    subscription.dispose()
-    server.dispose()
-    for (const request of pending.values()) request.reject(new Error('WGSL analysis has stopped.'))
-    pending.clear()
+    connection.dispose()
   }
 
   signal.addEventListener('abort', dispose, { once: true })
@@ -163,49 +238,9 @@ export async function startWgslLanguageServer(
       return request<Hover | null>('textDocument/hover', { textDocument: { uri }, position })
     },
     async syntaxTree(signal?: AbortSignal) {
-      return requestSyntaxTree(uri, signal)
+      return requestSyntaxTree(request, uri, signal)
     },
-    syntaxTreeFor(text: string, signal?: AbortSignal) {
-      const task = analysisQueue.then(async () => {
-        signal?.throwIfAborted()
-        if (disposed) throw new Error('WGSL analysis has stopped.')
-        if (!analysisOpened) {
-          analysisOpened = true
-          analysisVersion = 1
-          analysisText = text
-          notify('textDocument/didOpen', {
-            textDocument: { uri: analysisUri, languageId: 'wesl', version: analysisVersion, text },
-          })
-        } else if (analysisText !== text) {
-          analysisText = text
-          notify('textDocument/didChange', {
-            textDocument: { uri: analysisUri, version: ++analysisVersion },
-            contentChanges: [{ text }],
-          })
-        }
-        return requestSyntaxTree(analysisUri, signal)
-      })
-      analysisQueue = task.then(
-        () => undefined,
-        () => undefined,
-      )
-      return task
-    },
+    syntaxTreeFor: createAnalysisDocument(analysisUri, connection, () => disposed),
     dispose,
-  }
-
-  async function requestSyntaxTree(targetUri: string, signal?: AbortSignal) {
-    for (let attempt = 0; attempt < 8; attempt++) {
-      signal?.throwIfAborted()
-      try {
-        const tree = await request<string>('wgsl-analyzer/viewSyntaxTree', { textDocument: { uri: targetUri } })
-        if (tree) return tree
-      } catch (error) {
-        // Initial indexing and edits can invalidate an analyzer snapshot.
-        if (!(error instanceof WgslRequestError) || error.code !== -32801) throw error
-      }
-      await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)))
-    }
-    throw new Error('The WGSL analyzer could not produce a syntax tree.')
   }
 }

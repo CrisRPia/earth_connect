@@ -18,6 +18,232 @@ function measureLogoLayout(canvas: HTMLElement, stage: HTMLElement): LogoLayoutR
   }
 }
 
+class ConstellationLogoScene {
+  private disposed = false
+  private worker: Worker | null = null
+  private fallbackRaf = 0
+  private fallbackRenderer: StandaloneLogoRenderer | null = null
+  private scheduleFallbackFrame: (() => void) | null = null
+  private canvasGeneration = 0
+  private canvas: HTMLCanvasElement
+  private cachedLayout: LogoLayoutRect
+  private readonly reducedMedia: MediaQueryList
+  private readonly resizeObserver: ResizeObserver
+
+  constructor(
+    private readonly wrap: HTMLDivElement,
+    private readonly stage: HTMLDivElement,
+    private readonly setGpuLive: (live: boolean) => void,
+    private readonly setGpuFailed: (failed: boolean) => void,
+    private readonly onReady: () => void,
+  ) {
+    this.canvas = this.createLogoCanvas()
+    this.cachedLayout = measureLogoLayout(this.canvas, stage)
+    this.reducedMedia = window.matchMedia('(prefers-reduced-motion: reduce)')
+    this.resizeObserver = new ResizeObserver(this.pushLayout)
+  }
+
+  start() {
+    this.resizeObserver.observe(this.wrap)
+    this.resizeObserver.observe(this.stage)
+    this.resizeObserver.observe(this.canvas)
+    window.addEventListener('resize', this.pushLayout, { passive: true })
+    this.reducedMedia.addEventListener('change', this.onReducedChange)
+    window.addEventListener('pointermove', this.onPointerMove, { passive: true })
+    window.addEventListener('pointerleave', this.onPointerLeave)
+    void this.boot()
+  }
+
+  destroy() {
+    this.disposed = true
+    cancelAnimationFrame(this.fallbackRaf)
+    this.resizeObserver.disconnect()
+    window.removeEventListener('resize', this.pushLayout)
+    window.removeEventListener('pointermove', this.onPointerMove)
+    window.removeEventListener('pointerleave', this.onPointerLeave)
+    this.reducedMedia.removeEventListener('change', this.onReducedChange)
+    this.scheduleFallbackFrame = null
+    this.retireWorker()
+    this.fallbackRenderer?.destroy()
+    this.fallbackRenderer = null
+    this.canvas.remove()
+  }
+
+  // Create the canvas element imperatively per effect lifecycle so React StrictMode double-mounts
+  // always get a fresh canvas for transferControlToOffscreen().
+  private createLogoCanvas() {
+    this.canvasGeneration++
+    const el = document.createElement('canvas')
+    el.className = 'startup-constellation-canvas'
+    el.setAttribute('aria-hidden', 'true')
+    this.wrap.insertBefore(el, this.stage)
+    return el
+  }
+
+  private readonly pushLayout = () => {
+    if (this.disposed) return
+    this.cachedLayout = measureLogoLayout(this.canvas, this.stage)
+    this.worker?.postMessage({ type: 'layout', layout: this.cachedLayout } satisfies LogoWorkerInMessage)
+    this.scheduleFallbackFrame?.()
+  }
+
+  private readonly onReducedChange = () => {
+    this.worker?.postMessage({ type: 'reducedMotion', value: this.reducedMedia.matches } satisfies LogoWorkerInMessage)
+    if (this.reducedMedia.matches && this.fallbackRaf) {
+      cancelAnimationFrame(this.fallbackRaf)
+      this.fallbackRaf = 0
+    }
+    this.scheduleFallbackFrame?.()
+  }
+
+  private readonly onPointerMove = (event: PointerEvent) => {
+    const coalesced = event.getCoalescedEvents?.()
+    const latest = coalesced && coalesced.length > 0 ? coalesced[coalesced.length - 1] : event
+    this.worker?.postMessage({ type: 'pointer', x: latest.clientX, y: latest.clientY } satisfies LogoWorkerInMessage)
+    this.fallbackRenderer?.setPointer(latest.clientX, latest.clientY)
+  }
+  private readonly onPointerLeave = () => {
+    this.worker?.postMessage({ type: 'pointer', x: null, y: null } satisfies LogoWorkerInMessage)
+    this.fallbackRenderer?.setPointer(null, null)
+  }
+
+  private retireWorker(target?: Worker | null) {
+    const w = target ?? this.worker
+    if (!w) return
+    w.terminate()
+    if (this.worker === w) this.worker = null
+  }
+
+  private markLive(gen: number) {
+    if (this.disposed || gen !== this.canvasGeneration) return
+    this.canvas.setAttribute('data-live', 'true')
+    this.setGpuFailed(false)
+    this.setGpuLive(true)
+    this.onReady()
+  }
+
+  private readonly failToFallbackText = () => {
+    if (this.disposed) return
+    this.retireWorker()
+    this.setGpuLive(false)
+    this.setGpuFailed(true)
+    this.onReady()
+  }
+
+  // Fallback: dedicated main-thread GPUDevice via the shared StandaloneLogoRenderer.
+  private async startMainThreadFallback(assets: TitleDustAssets) {
+    if (this.disposed || !navigator.gpu) {
+      this.failToFallbackText()
+      return
+    }
+    try {
+      this.canvas.remove()
+      this.canvas = this.createLogoCanvas()
+      this.resizeObserver.observe(this.canvas)
+      const gen = this.canvasGeneration
+      this.setGpuLive(false)
+      this.cachedLayout = measureLogoLayout(this.canvas, this.stage)
+
+      const created = await StandaloneLogoRenderer.create(this.canvas, assets, this.cachedLayout, () => this.disposed)
+      if (!created || this.disposed) return
+      this.fallbackRenderer = created
+
+      let announced = false
+      const frame = () => {
+        this.fallbackRaf = 0
+        if (this.disposed || !this.fallbackRenderer) return
+        if (this.fallbackRenderer.renderFrame(this.cachedLayout, this.reducedMedia.matches) && !announced) {
+          announced = true
+          requestAnimationFrame(() => {
+            if (!this.disposed) this.markLive(gen)
+          })
+        }
+        if (!this.reducedMedia.matches) {
+          this.fallbackRaf = requestAnimationFrame(frame)
+        }
+      }
+      this.scheduleFallbackFrame = () => {
+        if (!this.disposed && this.fallbackRenderer && !this.fallbackRaf) {
+          this.fallbackRaf = requestAnimationFrame(frame)
+        }
+      }
+      this.scheduleFallbackFrame()
+    } catch {
+      this.failToFallbackText()
+    }
+  }
+
+  private async boot() {
+    try {
+      const canUseWorker = typeof this.canvas.transferControlToOffscreen === 'function' && typeof Worker === 'function'
+      if (!canUseWorker) {
+        const assets = await getTitleDustAssets()
+        if (!this.disposed) await this.startMainThreadFallback(assets)
+        return
+      }
+
+      // Boot the worker + its dedicated GPUDevice immediately in parallel with font loading & EDT.
+      const workerGen = this.canvasGeneration
+      const offscreen = this.canvas.transferControlToOffscreen()
+      const logoWorker = new Worker(new URL('./constellationLogo.worker.ts', import.meta.url), { type: 'module' })
+      this.worker = logoWorker
+
+      const assetsPromise = getTitleDustAssets()
+      let fellBack = false
+      const fallbackFromWorker = (reason?: string) => {
+        if (fellBack || this.disposed) return
+        fellBack = true
+        if (reason) console.warn('Constellation logo worker fallback:', reason)
+        this.retireWorker(logoWorker)
+        void assetsPromise.then(assets => {
+          if (!this.disposed) void this.startMainThreadFallback(assets)
+        }, this.failToFallbackText)
+      }
+
+      logoWorker.onmessage = (event: MessageEvent<LogoWorkerOutMessage>) => {
+        if (this.disposed) return
+        if (event.data.type === 'ready') this.markLive(workerGen)
+        else if (event.data.type === 'error') fallbackFromWorker(event.data.message)
+      }
+      logoWorker.onerror = event => {
+        event.preventDefault()
+        if (!this.disposed) fallbackFromWorker(event.message || 'Worker error')
+      }
+
+      this.cachedLayout = measureLogoLayout(this.canvas, this.stage)
+      logoWorker.postMessage(
+        {
+          type: 'boot',
+          canvas: offscreen,
+          layout: this.cachedLayout,
+          reducedMotion: this.reducedMedia.matches,
+        } satisfies LogoWorkerInMessage,
+        [offscreen],
+      )
+
+      const assets = await assetsPromise
+      if (this.disposed || this.worker !== logoWorker) return
+
+      // Clone Float32Arrays for zero-copy transfer so the cached arrays stay intact for BridgeHero.
+      const homeCopy = assets.dustHomeData.slice()
+      const stateCopy = assets.dustInitState.slice()
+      logoWorker.postMessage(
+        {
+          type: 'assets',
+          assets: {
+            dustCount: assets.dustCount,
+            dustHomeData: homeCopy,
+            dustInitState: stateCopy,
+          },
+        } satisfies LogoWorkerInMessage,
+        [homeCopy.buffer, stateCopy.buffer],
+      )
+    } catch {
+      this.failToFallbackText()
+    }
+  }
+}
+
 export function ConstellationLogo({ active = true, onReady }: { active?: boolean; onReady?: () => void }) {
   const wrapRef = useRef<HTMLDivElement>(null)
   const stageRef = useRef<HTMLDivElement>(null)
@@ -42,215 +268,9 @@ export function ConstellationLogo({ active = true, onReady }: { active?: boolean
       return
     }
 
-    let disposed = false
-    let worker: Worker | null = null
-    let fallbackRaf = 0
-    let fallbackRenderer: StandaloneLogoRenderer | null = null
-    let scheduleFallbackFrame: (() => void) | null = null
-
-    // Create the canvas element imperatively per effect lifecycle so React StrictMode double-mounts
-    // always get a fresh canvas for transferControlToOffscreen().
-    let canvasGeneration = 0
-    const createLogoCanvas = () => {
-      canvasGeneration++
-      const el = document.createElement('canvas')
-      el.className = 'startup-constellation-canvas'
-      el.setAttribute('aria-hidden', 'true')
-      wrap.insertBefore(el, stage)
-      return el
-    }
-
-    let canvas = createLogoCanvas()
-    let cachedLayout = measureLogoLayout(canvas, stage)
-    const reducedMedia = window.matchMedia('(prefers-reduced-motion: reduce)')
-
-    const pushLayout = () => {
-      if (disposed) return
-      cachedLayout = measureLogoLayout(canvas, stage)
-      worker?.postMessage({ type: 'layout', layout: cachedLayout } satisfies LogoWorkerInMessage)
-      scheduleFallbackFrame?.()
-    }
-
-    const resizeObserver = new ResizeObserver(pushLayout)
-    resizeObserver.observe(wrap)
-    resizeObserver.observe(stage)
-    resizeObserver.observe(canvas)
-    window.addEventListener('resize', pushLayout, { passive: true })
-
-    const onReducedChange = () => {
-      worker?.postMessage({ type: 'reducedMotion', value: reducedMedia.matches } satisfies LogoWorkerInMessage)
-      if (reducedMedia.matches && fallbackRaf) {
-        cancelAnimationFrame(fallbackRaf)
-        fallbackRaf = 0
-      }
-      scheduleFallbackFrame?.()
-    }
-    reducedMedia.addEventListener('change', onReducedChange)
-
-    const onPointerMove = (event: PointerEvent) => {
-      const coalesced = event.getCoalescedEvents?.()
-      const latest = coalesced && coalesced.length > 0 ? coalesced[coalesced.length - 1] : event
-      worker?.postMessage({ type: 'pointer', x: latest.clientX, y: latest.clientY } satisfies LogoWorkerInMessage)
-      fallbackRenderer?.setPointer(latest.clientX, latest.clientY)
-    }
-    const onPointerLeave = () => {
-      worker?.postMessage({ type: 'pointer', x: null, y: null } satisfies LogoWorkerInMessage)
-      fallbackRenderer?.setPointer(null, null)
-    }
-
-    window.addEventListener('pointermove', onPointerMove, { passive: true })
-    window.addEventListener('pointerleave', onPointerLeave)
-
-    const retireWorker = (target?: Worker | null) => {
-      const w = target ?? worker
-      if (!w) return
-      w.terminate()
-      if (worker === w) worker = null
-    }
-
-    const markLive = (gen: number) => {
-      if (disposed || gen !== canvasGeneration) return
-      canvas.setAttribute('data-live', 'true')
-      setGpuFailed(false)
-      setGpuLive(true)
-      onReadyRef.current?.()
-    }
-
-    const failToFallbackText = () => {
-      if (disposed) return
-      retireWorker()
-      setGpuLive(false)
-      setGpuFailed(true)
-      onReadyRef.current?.()
-    }
-
-    // Fallback: dedicated main-thread GPUDevice via the shared StandaloneLogoRenderer.
-    const startMainThreadFallback = async (assets: TitleDustAssets) => {
-      if (disposed || !navigator.gpu) {
-        failToFallbackText()
-        return
-      }
-      try {
-        canvas.remove()
-        canvas = createLogoCanvas()
-        resizeObserver.observe(canvas)
-        const gen = canvasGeneration
-        setGpuLive(false)
-        cachedLayout = measureLogoLayout(canvas, stage)
-
-        const created = await StandaloneLogoRenderer.create(canvas, assets, cachedLayout, () => disposed)
-        if (!created || disposed) return
-        fallbackRenderer = created
-
-        let announced = false
-        const frame = () => {
-          fallbackRaf = 0
-          if (disposed || !fallbackRenderer) return
-          if (fallbackRenderer.renderFrame(cachedLayout, reducedMedia.matches) && !announced) {
-            announced = true
-            requestAnimationFrame(() => {
-              if (!disposed) markLive(gen)
-            })
-          }
-          if (!reducedMedia.matches) {
-            fallbackRaf = requestAnimationFrame(frame)
-          }
-        }
-        scheduleFallbackFrame = () => {
-          if (!disposed && fallbackRenderer && !fallbackRaf) {
-            fallbackRaf = requestAnimationFrame(frame)
-          }
-        }
-        scheduleFallbackFrame()
-      } catch {
-        failToFallbackText()
-      }
-    }
-
-    void (async () => {
-      try {
-        const canUseWorker = typeof canvas.transferControlToOffscreen === 'function' && typeof Worker === 'function'
-        if (!canUseWorker) {
-          const assets = await getTitleDustAssets()
-          if (!disposed) await startMainThreadFallback(assets)
-          return
-        }
-
-        // Boot the worker + its dedicated GPUDevice immediately in parallel with font loading & EDT.
-        const workerGen = canvasGeneration
-        const offscreen = canvas.transferControlToOffscreen()
-        const logoWorker = new Worker(new URL('./constellationLogo.worker.ts', import.meta.url), { type: 'module' })
-        worker = logoWorker
-
-        const assetsPromise = getTitleDustAssets()
-        let fellBack = false
-        const fallbackFromWorker = (reason?: string) => {
-          if (fellBack || disposed) return
-          fellBack = true
-          if (reason) console.warn('Constellation logo worker fallback:', reason)
-          retireWorker(logoWorker)
-          void assetsPromise.then(assets => {
-            if (!disposed) void startMainThreadFallback(assets)
-          }, failToFallbackText)
-        }
-
-        logoWorker.onmessage = (event: MessageEvent<LogoWorkerOutMessage>) => {
-          if (disposed) return
-          if (event.data.type === 'ready') markLive(workerGen)
-          else if (event.data.type === 'error') fallbackFromWorker(event.data.message)
-        }
-        logoWorker.onerror = event => {
-          event.preventDefault()
-          if (!disposed) fallbackFromWorker(event.message || 'Worker error')
-        }
-
-        cachedLayout = measureLogoLayout(canvas, stage)
-        logoWorker.postMessage(
-          {
-            type: 'boot',
-            canvas: offscreen,
-            layout: cachedLayout,
-            reducedMotion: reducedMedia.matches,
-          } satisfies LogoWorkerInMessage,
-          [offscreen],
-        )
-
-        const assets = await assetsPromise
-        if (disposed || worker !== logoWorker) return
-
-        // Clone Float32Arrays for zero-copy transfer so the cached arrays stay intact for BridgeHero.
-        const homeCopy = assets.dustHomeData.slice()
-        const stateCopy = assets.dustInitState.slice()
-        logoWorker.postMessage(
-          {
-            type: 'assets',
-            assets: {
-              dustCount: assets.dustCount,
-              dustHomeData: homeCopy,
-              dustInitState: stateCopy,
-            },
-          } satisfies LogoWorkerInMessage,
-          [homeCopy.buffer, stateCopy.buffer],
-        )
-      } catch {
-        failToFallbackText()
-      }
-    })()
-
-    return () => {
-      disposed = true
-      cancelAnimationFrame(fallbackRaf)
-      resizeObserver.disconnect()
-      window.removeEventListener('resize', pushLayout)
-      window.removeEventListener('pointermove', onPointerMove)
-      window.removeEventListener('pointerleave', onPointerLeave)
-      reducedMedia.removeEventListener('change', onReducedChange)
-      scheduleFallbackFrame = null
-      retireWorker()
-      fallbackRenderer?.destroy()
-      fallbackRenderer = null
-      canvas.remove()
-    }
+    const logo = new ConstellationLogoScene(wrap, stage, setGpuLive, setGpuFailed, () => onReadyRef.current?.())
+    logo.start()
+    return () => logo.destroy()
   }, [active])
 
   return (

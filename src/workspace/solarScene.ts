@@ -16,6 +16,7 @@ import solarOrbitAccumWgsl from './shaders/solar-orbit-accum.wgsl?raw'
 import solarOrbitWgsl from './shaders/solar-orbit.wgsl?raw'
 import solarSkyWgsl from './shaders/solar-sky.wgsl?raw'
 import { orbitPolyline, solarSystemAt, type BodyId, type Vec3 } from './solarSystem.ts'
+import { OrbitGeometry } from './solarSceneOrbitGeometry.ts'
 import { loadSkyMap } from './skyMap.ts'
 import {
   add,
@@ -100,223 +101,290 @@ const solarPipelines = new WeakMap<GPUDevice, Promise<SolarPipelines>>()
 function getSolarPipelines(device: GPUDevice): Promise<SolarPipelines> {
   let pending = solarPipelines.get(device)
   if (!pending) {
-    pending = (async () => {
-      const [sky, body, halo, earthAtmo] = await Promise.all([
-        shaderModule(device, 'Inertial sky', skyShader),
-        shaderModule(device, 'Solar bodies', bodyShader),
-        shaderModule(device, 'Sunlight halo', haloShader),
-        shaderModule(device, 'Earth Rayleigh atmosphere', earthAtmoShader),
-      ])
-      const color: GPUColorTargetState = { format: 'rgba16float' }
-      const depth: GPUDepthStencilState = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' }
-      const common = { layout: 'auto' as const, multisample: { count: 4 } }
-      const additive: GPUBlendState = {
-        color: { srcFactor: 'one', dstFactor: 'one' },
-        alpha: { srcFactor: 'zero', dstFactor: 'one' },
-      }
-      const maxBlend: GPUBlendState = {
-        color: { operation: 'max', srcFactor: 'one', dstFactor: 'one' },
-        alpha: { operation: 'max', srcFactor: 'one', dstFactor: 'one' },
-      }
-      const premulOver: GPUBlendState = {
-        color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
-        alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
-      }
-      const bodyAnnotationLayout = device.createBindGroupLayout({
-        label: 'Billboard body annotation bind group layout',
-        entries: [
-          { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-          {
-            binding: 1,
-            visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-            buffer: { type: 'read-only-storage' },
-          },
-        ],
-      })
-      const bodyAnnotationPipelineLayout = device.createPipelineLayout({
-        label: 'Billboard body annotation pipeline layout',
-        bindGroupLayouts: [bodyAnnotationLayout],
-      })
-      const [skyPipeline, bodyPipeline, haloPipeline, lensFlarePipeline, earthAtmoPipeline] = await Promise.all([
-        device.createRenderPipelineAsync({
-          ...common,
-          label: 'Inertial sky',
-          vertex: { module: sky, entryPoint: 'screenVertex' },
-          fragment: { module: sky, entryPoint: 'skyFragment', targets: [color] },
-          depthStencil: { ...depth, depthWriteEnabled: false, depthCompare: 'equal' },
-        }),
-        device.createRenderPipelineAsync({
-          ...common,
-          label: 'Sun and planet disks',
-          vertex: { module: body, entryPoint: 'bodyVertex' },
-          fragment: { module: body, entryPoint: 'bodyFragment', targets: [color] },
-          depthStencil: depth,
-        }),
-        device.createRenderPipelineAsync({
-          ...common,
-          label: 'Solar halo with occlusion',
-          vertex: { module: halo, entryPoint: 'screenVertex' },
-          fragment: { module: halo, entryPoint: 'haloFragment', targets: [{ ...color, blend: additive }] },
-          depthStencil: { ...depth, depthWriteEnabled: false },
-        }),
-        device.createRenderPipelineAsync({
-          ...common,
-          label: 'Camera lens flare',
-          vertex: { module: halo, entryPoint: 'screenVertex' },
-          fragment: { module: halo, entryPoint: 'lensFlareFragment', targets: [{ ...color, blend: additive }] },
-          depthStencil: { ...depth, depthWriteEnabled: false, depthCompare: 'always' },
-        }),
-        device.createRenderPipelineAsync({
-          ...common,
-          label: 'Earth Rayleigh atmosphere',
-          vertex: { module: earthAtmo, entryPoint: 'screenVertex' },
-          fragment: { module: earthAtmo, entryPoint: 'earthAtmoFragment', targets: [{ ...color, blend: additive }] },
-          depthStencil: { ...depth, depthWriteEnabled: false },
-        }),
-      ])
-      const compileQueue = getPipelineCompileQueue(device)
-      const earthAtmoMotionDeferred = compileQueue.register(32, () => {
-        const earthAtmoMotion = device.createShaderModule({
-          label: 'Earth Rayleigh atmosphere post-motion',
-          code: earthAtmoMotionShader,
-        })
-        return {
-          layout: 'auto',
-          multisample: { count: 1 },
-          label: 'Earth Rayleigh atmosphere post-motion',
-          vertex: { module: earthAtmoMotion, entryPoint: 'screenVertex' },
-          fragment: {
-            module: earthAtmoMotion,
-            entryPoint: 'earthAtmoMotionFragment',
-            targets: [{ ...color, blend: additive }],
-          },
-        }
-      })
-      const bodyAnnotationDeferred = compileQueue.register(66, () => ({
-        layout: bodyAnnotationPipelineLayout,
-        multisample: { count: 4 },
-        label: 'Billboard body annotation occluders',
-        vertex: { module: body, entryPoint: 'bodyVertex' },
-        fragment: { module: body, entryPoint: 'bodyAnnotationFragment', targets: [color] },
-        depthStencil: depth,
-      }))
-      const bodyAnnotationCoverageDeferred = compileQueue.register(86, () => ({
-        layout: bodyAnnotationPipelineLayout,
-        multisample: { count: 4 },
-        label: 'Billboard body annotation coverage occluders',
-        vertex: { module: body, entryPoint: 'bodyVertex' },
-        fragment: {
-          module: body,
-          entryPoint: 'bodyAnnotationCoverageFragment',
-          targets: [color, { format: 'rg8unorm' }],
-        },
-        depthStencil: depth,
-      }))
-      let orbitMod: GPUShaderModule | undefined
-      let orbitCoverageLayout: GPUPipelineLayout | undefined
-      const getOrbitCoverageShared = () => {
-        if (!orbitMod) orbitMod = device.createShaderModule({ label: 'Planetary paths', code: orbitShader })
-        if (!orbitCoverageLayout) {
-          const orbitCoverageBindGroupLayout = device.createBindGroupLayout({
-            label: 'Orbit coverage depth bind group layout',
-            entries: [
-              {
-                binding: 0,
-                visibility: GPUShaderStage.FRAGMENT,
-                texture: { sampleType: 'depth', multisampled: true },
-              },
-            ],
-          })
-          orbitCoverageLayout = device.createPipelineLayout({
-            label: 'Orbit coverage pipeline layout',
-            bindGroupLayouts: [orbitCoverageBindGroupLayout],
-          })
-        }
-        return { orbit: orbitMod, layout: orbitCoverageLayout }
-      }
-      const channelMasks = [GPUColorWrite.RED, GPUColorWrite.GREEN, GPUColorWrite.BLUE, GPUColorWrite.ALPHA]
-      const orbitCoverageDeferred = channelMasks.map((writeMask, i) =>
-        compileQueue.register(90 + i, () => {
-          const { orbit, layout } = getOrbitCoverageShared()
-          return {
-            layout,
-            multisample: { count: 4 },
-            label: `Ephemeris orbit coverage ${i}`,
-            vertex: {
-              module: orbit,
-              entryPoint: 'orbitVertex',
-              buffers: [
-                {
-                  arrayStride: 48,
-                  attributes: [
-                    { shaderLocation: 0, offset: 0, format: 'float32x4' },
-                    { shaderLocation: 1, offset: 16, format: 'float32x4' },
-                    { shaderLocation: 2, offset: 32, format: 'float32x4' },
-                  ],
-                },
-              ],
-            },
-            fragment: {
-              module: orbit,
-              entryPoint: 'orbitCoverageFragment',
-              targets: [{ format: 'rgba8unorm', blend: maxBlend, writeMask }],
-            },
-            primitive: { topology: 'triangle-list', cullMode: 'none' },
-          }
-        }),
-      )
-      const orbitAccumDeferred = compileQueue.register(94, () => {
-        const orbitComposite = device.createShaderModule({
-          label: 'Planetary path accumulate',
-          code: orbitCompositeShader,
-        })
-        const orbitAccumBindGroupLayout = device.createBindGroupLayout({
-          label: 'Orbit accumulate bind group layout',
-          entries: [
-            { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-            {
-              binding: 1,
-              visibility: GPUShaderStage.FRAGMENT,
-              texture: { sampleType: 'unfilterable-float', multisampled: true },
-            },
-          ],
-        })
-        const orbitAccumLayout = device.createPipelineLayout({
-          label: 'Orbit accumulate pipeline layout',
-          bindGroupLayouts: [orbitAccumBindGroupLayout],
-        })
-        return {
-          layout: orbitAccumLayout,
-          multisample: { count: 4 },
-          label: 'Ephemeris orbit accumulate',
-          vertex: { module: orbitComposite, entryPoint: 'screenVertex' },
-          fragment: {
-            module: orbitComposite,
-            entryPoint: 'orbitAccumFragment',
-            targets: [{ ...color, blend: premulOver }],
-          },
-        }
-      })
-      return {
-        skyPipeline,
-        bodyPipeline,
-        bodyAnnotationLayout,
-        getBodyAnnotationPipeline: (includeCoverage: boolean) =>
-          includeCoverage ? bodyAnnotationCoverageDeferred.get() : bodyAnnotationDeferred.get(),
-        getOrbitCoveragePipelines: () => orbitCoverageDeferred.map(d => d.get()),
-        getOrbitAccumPipeline: () => orbitAccumDeferred.get(),
-        haloPipeline,
-        lensFlarePipeline,
-        earthAtmoPipeline,
-        getEarthAtmoMotionPipeline: () => earthAtmoMotionDeferred.get(),
-      }
-    })()
+    pending = compileSolarPipelines(device)
     solarPipelines.set(device, pending)
     void pending.catch(() => {
       if (solarPipelines.get(device) === pending) solarPipelines.delete(device)
     })
   }
   return pending
+}
+
+async function compileSolarPipelines(device: GPUDevice): Promise<SolarPipelines> {
+  const [sky, body, halo, earthAtmo] = await Promise.all([
+    shaderModule(device, 'Inertial sky', skyShader),
+    shaderModule(device, 'Solar bodies', bodyShader),
+    shaderModule(device, 'Sunlight halo', haloShader),
+    shaderModule(device, 'Earth Rayleigh atmosphere', earthAtmoShader),
+  ])
+  const color: GPUColorTargetState = { format: 'rgba16float' }
+  const depth: GPUDepthStencilState = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' }
+  const common = { layout: 'auto' as const, multisample: { count: 4 } }
+  const additive: GPUBlendState = {
+    color: { srcFactor: 'one', dstFactor: 'one' },
+    alpha: { srcFactor: 'zero', dstFactor: 'one' },
+  }
+  const bodyAnnotationLayout = device.createBindGroupLayout({
+    label: 'Billboard body annotation bind group layout',
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      {
+        binding: 1,
+        visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+        buffer: { type: 'read-only-storage' },
+      },
+    ],
+  })
+  const bodyAnnotationPipelineLayout = device.createPipelineLayout({
+    label: 'Billboard body annotation pipeline layout',
+    bindGroupLayouts: [bodyAnnotationLayout],
+  })
+  const [skyPipeline, bodyPipeline, haloPipeline, lensFlarePipeline, earthAtmoPipeline] = await Promise.all([
+    device.createRenderPipelineAsync({
+      ...common,
+      label: 'Inertial sky',
+      vertex: { module: sky, entryPoint: 'screenVertex' },
+      fragment: { module: sky, entryPoint: 'skyFragment', targets: [color] },
+      depthStencil: { ...depth, depthWriteEnabled: false, depthCompare: 'equal' },
+    }),
+    device.createRenderPipelineAsync({
+      ...common,
+      label: 'Sun and planet disks',
+      vertex: { module: body, entryPoint: 'bodyVertex' },
+      fragment: { module: body, entryPoint: 'bodyFragment', targets: [color] },
+      depthStencil: depth,
+    }),
+    device.createRenderPipelineAsync({
+      ...common,
+      label: 'Solar halo with occlusion',
+      vertex: { module: halo, entryPoint: 'screenVertex' },
+      fragment: { module: halo, entryPoint: 'haloFragment', targets: [{ ...color, blend: additive }] },
+      depthStencil: { ...depth, depthWriteEnabled: false },
+    }),
+    device.createRenderPipelineAsync({
+      ...common,
+      label: 'Camera lens flare',
+      vertex: { module: halo, entryPoint: 'screenVertex' },
+      fragment: { module: halo, entryPoint: 'lensFlareFragment', targets: [{ ...color, blend: additive }] },
+      depthStencil: { ...depth, depthWriteEnabled: false, depthCompare: 'always' },
+    }),
+    device.createRenderPipelineAsync({
+      ...common,
+      label: 'Earth Rayleigh atmosphere',
+      vertex: { module: earthAtmo, entryPoint: 'screenVertex' },
+      fragment: { module: earthAtmo, entryPoint: 'earthAtmoFragment', targets: [{ ...color, blend: additive }] },
+      depthStencil: { ...depth, depthWriteEnabled: false },
+    }),
+  ])
+  const compileQueue = getPipelineCompileQueue(device)
+  return {
+    skyPipeline,
+    bodyPipeline,
+    bodyAnnotationLayout,
+    haloPipeline,
+    lensFlarePipeline,
+    earthAtmoPipeline,
+    ...registerSolarAnnotationPipelines(
+      device,
+      compileQueue,
+      body,
+      bodyAnnotationPipelineLayout,
+      color,
+      depth,
+      additive,
+    ),
+    ...registerOrbitPipelines(device, compileQueue, color),
+  }
+}
+
+function registerSolarAnnotationPipelines(
+  device: GPUDevice,
+  compileQueue: ReturnType<typeof getPipelineCompileQueue>,
+  body: GPUShaderModule,
+  bodyAnnotationPipelineLayout: GPUPipelineLayout,
+  color: GPUColorTargetState,
+  depth: GPUDepthStencilState,
+  additive: GPUBlendState,
+) {
+  const earthAtmoMotionDeferred = compileQueue.register(32, () => {
+    const earthAtmoMotion = device.createShaderModule({
+      label: 'Earth Rayleigh atmosphere post-motion',
+      code: earthAtmoMotionShader,
+    })
+    return {
+      layout: 'auto',
+      multisample: { count: 1 },
+      label: 'Earth Rayleigh atmosphere post-motion',
+      vertex: { module: earthAtmoMotion, entryPoint: 'screenVertex' },
+      fragment: {
+        module: earthAtmoMotion,
+        entryPoint: 'earthAtmoMotionFragment',
+        targets: [{ ...color, blend: additive }],
+      },
+    }
+  })
+  const bodyAnnotationDeferred = compileQueue.register(66, () => ({
+    layout: bodyAnnotationPipelineLayout,
+    multisample: { count: 4 },
+    label: 'Billboard body annotation occluders',
+    vertex: { module: body, entryPoint: 'bodyVertex' },
+    fragment: { module: body, entryPoint: 'bodyAnnotationFragment', targets: [color] },
+    depthStencil: depth,
+  }))
+  const bodyAnnotationCoverageDeferred = compileQueue.register(86, () => ({
+    layout: bodyAnnotationPipelineLayout,
+    multisample: { count: 4 },
+    label: 'Billboard body annotation coverage occluders',
+    vertex: { module: body, entryPoint: 'bodyVertex' },
+    fragment: {
+      module: body,
+      entryPoint: 'bodyAnnotationCoverageFragment',
+      targets: [color, { format: 'rg8unorm' }],
+    },
+    depthStencil: depth,
+  }))
+  return {
+    getBodyAnnotationPipeline: (includeCoverage: boolean) =>
+      includeCoverage ? bodyAnnotationCoverageDeferred.get() : bodyAnnotationDeferred.get(),
+    getEarthAtmoMotionPipeline: () => earthAtmoMotionDeferred.get(),
+  }
+}
+
+function registerOrbitPipelines(
+  device: GPUDevice,
+  compileQueue: ReturnType<typeof getPipelineCompileQueue>,
+  color: GPUColorTargetState,
+) {
+  const maxBlend: GPUBlendState = {
+    color: { operation: 'max', srcFactor: 'one', dstFactor: 'one' },
+    alpha: { operation: 'max', srcFactor: 'one', dstFactor: 'one' },
+  }
+  const premulOver: GPUBlendState = {
+    color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+    alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+  }
+  let orbitMod: GPUShaderModule | undefined
+  let orbitCoverageLayout: GPUPipelineLayout | undefined
+  const getOrbitCoverageShared = () => {
+    if (!orbitMod) orbitMod = device.createShaderModule({ label: 'Planetary paths', code: orbitShader })
+    if (!orbitCoverageLayout) {
+      const orbitCoverageBindGroupLayout = device.createBindGroupLayout({
+        label: 'Orbit coverage depth bind group layout',
+        entries: [
+          {
+            binding: 0,
+            visibility: GPUShaderStage.FRAGMENT,
+            texture: { sampleType: 'depth', multisampled: true },
+          },
+        ],
+      })
+      orbitCoverageLayout = device.createPipelineLayout({
+        label: 'Orbit coverage pipeline layout',
+        bindGroupLayouts: [orbitCoverageBindGroupLayout],
+      })
+    }
+    return { orbit: orbitMod, layout: orbitCoverageLayout }
+  }
+  const channelMasks = [GPUColorWrite.RED, GPUColorWrite.GREEN, GPUColorWrite.BLUE, GPUColorWrite.ALPHA]
+  const orbitCoverageDeferred = channelMasks.map((writeMask, i) =>
+    compileQueue.register(90 + i, () => {
+      const { orbit, layout } = getOrbitCoverageShared()
+      return {
+        layout,
+        multisample: { count: 4 },
+        label: `Ephemeris orbit coverage ${i}`,
+        vertex: {
+          module: orbit,
+          entryPoint: 'orbitVertex',
+          buffers: [
+            {
+              arrayStride: 48,
+              attributes: [
+                { shaderLocation: 0, offset: 0, format: 'float32x4' },
+                { shaderLocation: 1, offset: 16, format: 'float32x4' },
+                { shaderLocation: 2, offset: 32, format: 'float32x4' },
+              ],
+            },
+          ],
+        },
+        fragment: {
+          module: orbit,
+          entryPoint: 'orbitCoverageFragment',
+          targets: [{ format: 'rgba8unorm', blend: maxBlend, writeMask }],
+        },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+      }
+    }),
+  )
+  const orbitAccumDeferred = compileQueue.register(94, () => {
+    const orbitComposite = device.createShaderModule({
+      label: 'Planetary path accumulate',
+      code: orbitCompositeShader,
+    })
+    const orbitAccumBindGroupLayout = device.createBindGroupLayout({
+      label: 'Orbit accumulate bind group layout',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        {
+          binding: 1,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'unfilterable-float', multisampled: true },
+        },
+      ],
+    })
+    const orbitAccumLayout = device.createPipelineLayout({
+      label: 'Orbit accumulate pipeline layout',
+      bindGroupLayouts: [orbitAccumBindGroupLayout],
+    })
+    return {
+      layout: orbitAccumLayout,
+      multisample: { count: 4 },
+      label: 'Ephemeris orbit accumulate',
+      vertex: { module: orbitComposite, entryPoint: 'screenVertex' },
+      fragment: {
+        module: orbitComposite,
+        entryPoint: 'orbitAccumFragment',
+        targets: [{ ...color, blend: premulOver }],
+      },
+    }
+  })
+  let coveragePipelines: GPURenderPipeline[] | undefined
+  return {
+    getOrbitCoveragePipelines: () => (coveragePipelines ??= orbitCoverageDeferred.map(deferred => deferred.get())),
+    getOrbitAccumPipeline: () => orbitAccumDeferred.get(),
+  }
+}
+
+function writeFloat4(out: Float32Array, offset: number, x: number, y: number, z: number, w: number) {
+  out[offset] = x
+  out[offset + 1] = y
+  out[offset + 2] = z
+  out[offset + 3] = w
+}
+
+function createUniformBuffer(device: GPUDevice, label: string, size: number) {
+  return device.createBuffer({ label, size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.UNIFORM })
+}
+
+function bindSceneBuffers(device: GPUDevice, layout: GPUBindGroupLayout, view: GPUBuffer, data: GPUBuffer) {
+  return device.createBindGroup({
+    layout,
+    entries: [
+      { binding: 0, resource: { buffer: view } },
+      { binding: 1, resource: { buffer: data } },
+    ],
+  })
+}
+
+function createSkyPlaceholder(device: GPUDevice) {
+  const texture = device.createTexture({
+    label: 'Dark sky placeholder',
+    size: [1, 1],
+    format: 'rgba8unorm-srgb',
+    usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
+  })
+  device.queue.writeTexture({ texture: texture }, new Uint8Array([6, 6, 7, 255]), {}, [1, 1])
+  return texture
 }
 
 export class SolarScene {
@@ -357,7 +425,7 @@ export class SolarScene {
   private orbitCoverageKey = ''
   private readonly orbits: { id: BodyId; vertices: readonly Vec3[] }[]
   private readonly bodyData = new Float32Array(ids.length * 12)
-  private readonly orbitData: Float32Array<ArrayBuffer>
+  private readonly orbitGeometry: OrbitGeometry
   private skyGroup: GPUBindGroup
   private loupeSkyGroup: GPUBindGroup
   private skyTexture: GPUTexture
@@ -413,68 +481,26 @@ export class SolarScene {
       ? []
       : ids.flatMap(id => {
           const vertices = orbitPolyline(id, date)
-          return vertices.length ? [{ id, vertices }] : []
+          return vertices.length > 1 ? [{ id, vertices }] : []
         })
-    // Per orbit: one 6-vertex capsule quad per segment (12 floats/vertex).
-    this.orbitData = new Float32Array(
-      Math.max(
-        12,
-        this.orbits.reduce((count, path) => count + (path.vertices.length - 1) * 6 * 12, 0),
-      ),
-    )
+    this.orbitGeometry = new OrbitGeometry(this.orbits)
     this.orbitBuffer = device.createBuffer({
       label: 'Camera-relative orbit ribbons',
-      size: this.orbitData.byteLength,
+      size: this.orbitGeometry.data.byteLength,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.VERTEX,
     })
     const batchCount = Math.max(1, Math.ceil(this.orbits.length / 4))
     this.orbitBatchBuffers = Array.from({ length: batchCount }, (_, i) =>
-      device.createBuffer({
-        label: `Orbit batch colors ${i}`,
-        size: 64,
-        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.UNIFORM,
-      }),
+      createUniformBuffer(device, `Orbit batch colors ${i}`, 64),
     )
-    this.viewBuffer = device.createBuffer({
-      label: 'Heliocentric camera basis',
-      size: 96,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.UNIFORM,
-    })
-    this.annotationViewBuffer = device.createBuffer({
-      label: 'Annotation camera basis',
-      size: 96,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.UNIFORM,
-    })
-    this.loupeViewBuffer = device.createBuffer({
-      label: 'Loupe sky camera basis',
-      size: 96,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.UNIFORM,
-    })
-    this.earthAtmoBuffer = device.createBuffer({
-      label: 'Earth atmosphere sphere',
-      size: 48,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.UNIFORM,
-    })
-    this.loupeEarthAtmoBuffer = device.createBuffer({
-      label: 'Loupe Earth atmosphere sphere',
-      size: 48,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.UNIFORM,
-    })
-    this.marsAtmoBuffer = device.createBuffer({
-      label: 'Mars atmosphere sphere',
-      size: 48,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.UNIFORM,
-    })
-    this.loupeMarsAtmoBuffer = device.createBuffer({
-      label: 'Loupe Mars atmosphere sphere',
-      size: 48,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.UNIFORM,
-    })
-    this.haloBuffer = device.createBuffer({
-      label: 'Solar glare and lens ghosts',
-      size: 16,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.UNIFORM,
-    })
+    this.viewBuffer = createUniformBuffer(device, 'Heliocentric camera basis', 96)
+    this.annotationViewBuffer = createUniformBuffer(device, 'Annotation camera basis', 96)
+    this.loupeViewBuffer = createUniformBuffer(device, 'Loupe sky camera basis', 96)
+    this.earthAtmoBuffer = createUniformBuffer(device, 'Earth atmosphere sphere', 48)
+    this.loupeEarthAtmoBuffer = createUniformBuffer(device, 'Loupe Earth atmosphere sphere', 48)
+    this.marsAtmoBuffer = createUniformBuffer(device, 'Mars atmosphere sphere', 48)
+    this.loupeMarsAtmoBuffer = createUniformBuffer(device, 'Loupe Mars atmosphere sphere', 48)
+    this.haloBuffer = createUniformBuffer(device, 'Solar glare and lens ghosts', 16)
     this.bodyBuffer = device.createBuffer({
       label: 'Solar system centers in camera space',
       size: this.bodyData.byteLength,
@@ -493,71 +519,63 @@ export class SolarScene {
       mipmapFilter: 'linear',
       maxAnisotropy: 4,
     })
-    this.skyTexture = device.createTexture({
-      label: 'Dark sky placeholder',
-      size: [1, 1],
-      format: 'rgba8unorm-srgb',
-      usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
-    })
-    device.queue.writeTexture({ texture: this.skyTexture }, new Uint8Array([6, 6, 7, 255]), {}, [1, 1])
+    this.skyTexture = createSkyPlaceholder(device)
     this.skyGroup = this.bindSky(this.viewBuffer, this.skyTexture)
     this.loupeSkyGroup = this.bindSky(this.loupeViewBuffer, this.skyTexture)
-    this.haloGroup = device.createBindGroup({
-      layout: pipelines.haloPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this.viewBuffer } },
-        { binding: 1, resource: { buffer: this.haloBuffer } },
-      ],
-    })
+    this.haloGroup = bindSceneBuffers(
+      device,
+      pipelines.haloPipeline.getBindGroupLayout(0),
+      this.viewBuffer,
+      this.haloBuffer,
+    )
     this.lensFlareGroup = device.createBindGroup({
       layout: pipelines.lensFlarePipeline.getBindGroupLayout(0),
       entries: [{ binding: 1, resource: { buffer: this.haloBuffer } }],
     })
-    this.earthAtmoGroup = device.createBindGroup({
-      layout: pipelines.earthAtmoPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this.viewBuffer } },
-        { binding: 1, resource: { buffer: this.earthAtmoBuffer } },
-      ],
-    })
-    this.loupeEarthAtmoGroup = device.createBindGroup({
-      layout: pipelines.earthAtmoPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this.loupeViewBuffer } },
-        { binding: 1, resource: { buffer: this.loupeEarthAtmoBuffer } },
-      ],
-    })
-    this.marsAtmoGroup = device.createBindGroup({
-      layout: pipelines.earthAtmoPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this.viewBuffer } },
-        { binding: 1, resource: { buffer: this.marsAtmoBuffer } },
-      ],
-    })
-    this.loupeMarsAtmoGroup = device.createBindGroup({
-      layout: pipelines.earthAtmoPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this.loupeViewBuffer } },
-        { binding: 1, resource: { buffer: this.loupeMarsAtmoBuffer } },
-      ],
-    })
-    this.bodyGroup = device.createBindGroup({
-      layout: pipelines.bodyPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this.viewBuffer } },
-        { binding: 1, resource: { buffer: this.bodyBuffer } },
-      ],
-    })
-    this.bodyAnnotationGroup = device.createBindGroup({
-      layout: pipelines.bodyAnnotationLayout,
-      entries: [
-        { binding: 0, resource: { buffer: this.annotationViewBuffer } },
-        { binding: 1, resource: { buffer: this.annotationBodyBuffer } },
-      ],
-    })
+    this.earthAtmoGroup = bindSceneBuffers(
+      device,
+      pipelines.earthAtmoPipeline.getBindGroupLayout(0),
+      this.viewBuffer,
+      this.earthAtmoBuffer,
+    )
+    this.loupeEarthAtmoGroup = bindSceneBuffers(
+      device,
+      pipelines.earthAtmoPipeline.getBindGroupLayout(0),
+      this.loupeViewBuffer,
+      this.loupeEarthAtmoBuffer,
+    )
+    this.marsAtmoGroup = bindSceneBuffers(
+      device,
+      pipelines.earthAtmoPipeline.getBindGroupLayout(0),
+      this.viewBuffer,
+      this.marsAtmoBuffer,
+    )
+    this.loupeMarsAtmoGroup = bindSceneBuffers(
+      device,
+      pipelines.earthAtmoPipeline.getBindGroupLayout(0),
+      this.loupeViewBuffer,
+      this.loupeMarsAtmoBuffer,
+    )
+    this.bodyGroup = bindSceneBuffers(
+      device,
+      pipelines.bodyPipeline.getBindGroupLayout(0),
+      this.viewBuffer,
+      this.bodyBuffer,
+    )
+    this.bodyAnnotationGroup = bindSceneBuffers(
+      device,
+      pipelines.bodyAnnotationLayout,
+      this.annotationViewBuffer,
+      this.annotationBodyBuffer,
+    )
+    this.skyPromise = this.loadSky()
+    if (options?.eagerTerrain) this.loadTerrain()
+  }
+
+  private loadSky() {
     const { signal } = this.controller
-    this.skyPromise = this.assetUrl('textures/nasa-deep-star-map.webp', signal)
-      .then(webpUrl => loadSkyMap(device, signal, webpUrl))
+    return this.assetUrl('textures/nasa-deep-star-map.webp', signal)
+      .then(webpUrl => loadSkyMap(this.device, signal, webpUrl))
       .then(texture => {
         if (signal.aborted) return
         const group = this.bindSky(this.viewBuffer, texture)
@@ -576,7 +594,6 @@ export class SolarScene {
         this.skySettled = true
         this.invalidate()
       })
-    if (options?.eagerTerrain) this.loadTerrain()
   }
 
   setBodies(bodies: SolarBodies) {
@@ -749,10 +766,10 @@ export class SolarScene {
     const centerNdcX = (cx * invDepth) / tanX
     const centerNdcY = (cy * invDepth) / tanY
     const out = this.smallViewScratch
-    out.set([right[0], right[1], right[2], tanX], 0)
-    out.set([up[0], up[1], up[2], tanY], 4)
-    out.set([back[0], back[1], back[2], depthKm * unitScale], 8)
-    out.set([centerNdcX, centerNdcY, 2 / Math.max(1, outWidth), 2 / Math.max(1, outHeight)], 12)
+    writeFloat4(out, 0, right[0], right[1], right[2], tanX)
+    writeFloat4(out, 4, up[0], up[1], up[2], tanY)
+    writeFloat4(out, 8, back[0], back[1], back[2], depthKm * unitScale)
+    writeFloat4(out, 12, centerNdcX, centerNdcY, 2 / Math.max(1, outWidth), 2 / Math.max(1, outHeight))
     return out
   }
 
@@ -776,8 +793,8 @@ export class SolarScene {
     this.viewScratch[11] = frame.near
     this.viewScratch.set(sunRel, 12)
     this.viewScratch[15] = (tangent * 2 * Math.min(cropScaleX, cropScaleY)) / Math.max(1, height)
-    this.viewScratch.set([cropCenterX, cropCenterY, cropScaleX, cropScaleY], 16)
-    this.viewScratch.set([2 / Math.max(1, width), 2 / Math.max(1, height), 0, 0], 20)
+    writeFloat4(this.viewScratch, 16, cropCenterX, cropCenterY, cropScaleX, cropScaleY)
+    writeFloat4(this.viewScratch, 20, 2 / Math.max(1, width), 2 / Math.max(1, height), 0, 0)
     this.device.queue.writeBuffer(buffer, 0, this.viewScratch)
     return { tangent, sunRel }
   }
@@ -816,7 +833,7 @@ export class SolarScene {
       }
     }
     this.haloVisible = haloVisible
-    this.haloScratch.set([sunNdcX, sunNdcY, sunVis, frame.aspect])
+    writeFloat4(this.haloScratch, 0, sunNdcX, sunNdcY, sunVis, frame.aspect)
     queue.writeBuffer(this.haloBuffer, 0, this.haloScratch)
   }
 
@@ -862,10 +879,10 @@ export class SolarScene {
       // Scale CSS disk minimum radius by pixelRatio so billboard disks keep identical CSS size
       // between moving DPR-1 frames and settled DPR-2 passes.
       const minDiskPx = id === 'sun' ? 0 : (overview ? 1.9 : 1 + 2.2 * glint) * pixelRatio
-      this.bodyData.set(
-        [...position, body.radius, ...color, Number(id === 'sun'), Number(!mesh), minDiskPx, glint, 0],
-        index * 12,
-      )
+      const offset = index * 12
+      writeFloat4(this.bodyData, offset, position[0], position[1], position[2], body.radius)
+      writeFloat4(this.bodyData, offset + 4, color[0], color[1], color[2], Number(id === 'sun'))
+      writeFloat4(this.bodyData, offset + 8, Number(!mesh), minDiskPx, glint, 0)
     }
     this.device.queue.writeBuffer(buffer, 0, this.bodyData)
     return { ordered, meshFlags }
@@ -1001,20 +1018,9 @@ export class SolarScene {
   private writeEarthAtmo(buffer: GPUBuffer, frame: SolarFrame, strength: number, isSmall: boolean) {
     const pos = relativeToEye(frame, this.bodies.earth.center)
     const pole = toView(frame, this.bodies.earth.rotation[2])
-    this.earthAtmoScratch.set([
-      pos[0],
-      pos[1],
-      pos[2],
-      EARTH_EQUATORIAL_KM,
-      strength,
-      0,
-      Number(isSmall),
-      0,
-      pole[0],
-      pole[1],
-      pole[2],
-      EARTH_POLAR_STRETCH,
-    ])
+    writeFloat4(this.earthAtmoScratch, 0, pos[0], pos[1], pos[2], EARTH_EQUATORIAL_KM)
+    writeFloat4(this.earthAtmoScratch, 4, strength, 0, Number(isSmall), 0)
+    writeFloat4(this.earthAtmoScratch, 8, pole[0], pole[1], pole[2], EARTH_POLAR_STRETCH)
     this.device.queue.writeBuffer(buffer, 0, this.earthAtmoScratch)
   }
 
@@ -1045,7 +1051,9 @@ export class SolarScene {
   private writeMarsAtmo(buffer: GPUBuffer, frame: SolarFrame, strength: number, isSmall: boolean) {
     const mars = this.bodies.mars
     const pos = relativeToEye(frame, mars.center)
-    this.marsAtmoScratch.set([pos[0], pos[1], pos[2], mars.radius, strength, 1, Number(isSmall), 0, 0, 1, 0, 0])
+    writeFloat4(this.marsAtmoScratch, 0, pos[0], pos[1], pos[2], mars.radius)
+    writeFloat4(this.marsAtmoScratch, 4, strength, 1, Number(isSmall), 0)
+    writeFloat4(this.marsAtmoScratch, 8, 0, 1, 0, 0)
     this.device.queue.writeBuffer(buffer, 0, this.marsAtmoScratch)
   }
 
@@ -1332,158 +1340,10 @@ export class SolarScene {
   ): GPUTextureView | null {
     if (!this.orbits.length) return null
     this.ensureOrbitCoverage(width, height)
-    const f = 1 / Math.tan(FOV / 2)
-    const widthPx = Math.max(1, width)
-    const heightPx = Math.max(1, height)
-    const ndcPerPxX = 2 / widthPx
-    const ndcPerPxY = 2 / heightPx
-    const halfWidthPx = 0.55 * pixelRatio
-    // Include the maximum MSAA sample offset at every DPR so analytical fringe pixels never drop a sample.
-    const geomPadPx = halfWidthPx + 1.65
-    const clipMargin = geomPadPx + 2
-    const minX = -clipMargin,
-      maxX = widthPx + clipMargin
-    const minY = -clipMargin,
-      maxY = heightPx + clipMargin
-    const near = frame.near
-    const data = this.orbitData
-    let offset = 0
-    const emitVert = (
-      cx: number,
-      cy: number,
-      cw: number,
-      oxPx: number,
-      oyPx: number,
-      axPx: number,
-      ayPx: number,
-      zA: number,
-      bxPx: number,
-      byPx: number,
-      zB: number,
-    ) => {
-      data[offset] = cx + oxPx * ndcPerPxX * cw
-      data[offset + 1] = cy + oyPx * ndcPerPxY * cw
-      data[offset + 2] = 0.5 * cw
-      data[offset + 3] = cw
-      data[offset + 4] = axPx
-      data[offset + 5] = ayPx
-      data[offset + 6] = zA
-      data[offset + 7] = halfWidthPx
-      data[offset + 8] = bxPx
-      data[offset + 9] = byPx
-      data[offset + 10] = zB
-      data[offset + 11] = 0
-      offset += 12
-    }
-    const ranges: { id: BodyId; firstVertex: number; vertexCount: number }[] = []
-    for (const { id, vertices } of this.orbits) {
-      const segCount = vertices.length - 1
-      if (segCount <= 0) continue
-      const firstVertex = offset / 12
-      let prev = relativeToEye(frame, vertices[0])
-      for (let i = 0; i < segCount; i++) {
-        const next = relativeToEye(frame, vertices[i + 1])
-        let [x0, y0, z0] = prev
-        let [x1, y1, z1] = next
-        prev = next
-        if (z0 >= -near && z1 >= -near) continue
-        if (z0 >= -near) {
-          const t = (-near - z0) / (z1 - z0)
-          x0 += (x1 - x0) * t
-          y0 += (y1 - y0) * t
-          z0 = -near
-        } else if (z1 >= -near) {
-          const t = (-near - z0) / (z1 - z0)
-          x1 = x0 + (x1 - x0) * t
-          y1 = y0 + (y1 - y0) * t
-          z1 = -near
-        }
-        const aw0 = -z0,
-          bw0 = -z1
-        const axPx0 = (((x0 * f) / frame.aspect / aw0) * 0.5 + 0.5) * widthPx
-        const ayPx0 = (0.5 - ((y0 * f) / aw0) * 0.5) * heightPx
-        const bxPx0 = (((x1 * f) / frame.aspect / bw0) * 0.5 + 0.5) * widthPx
-        const byPx0 = (0.5 - ((y1 * f) / bw0) * 0.5) * heightPx
-        const zA0 = near / aw0,
-          zB0 = near / bw0
-        // Clip long offscreen segments in CPU f64 against the stroke-expanded viewport so
-        // endpoint coordinates stay O(viewport) with full f32 precision in the fragment shader.
-        const sdx = bxPx0 - axPx0,
-          sdy = byPx0 - ayPx0
-        let t0 = 0,
-          t1 = 1
-        const clipEdge = (p: number, q: number) => {
-          if (p === 0) return q >= 0
-          const r = q / p
-          if (p < 0) {
-            if (r > t1) return false
-            if (r > t0) t0 = r
-          } else {
-            if (r < t0) return false
-            if (r < t1) t1 = r
-          }
-          return true
-        }
-        if (
-          !clipEdge(-sdx, axPx0 - minX) ||
-          !clipEdge(sdx, maxX - axPx0) ||
-          !clipEdge(-sdy, ayPx0 - minY) ||
-          !clipEdge(sdy, maxY - ayPx0)
-        )
-          continue
-        const axPx = axPx0 + sdx * t0
-        const ayPx = ayPx0 + sdy * t0
-        const bxPx = axPx0 + sdx * t1
-        const byPx = ayPx0 + sdy * t1
-        const zA = zA0 + (zB0 - zA0) * t0
-        const zB = zA0 + (zB0 - zA0) * t1
-        const aw = near / Math.max(1e-30, zA)
-        const bw = near / Math.max(1e-30, zB)
-        const ax = ((axPx / widthPx) * 2 - 1) * aw
-        const ay = (1 - (ayPx / heightPx) * 2) * aw
-        const bx = ((bxPx / widthPx) * 2 - 1) * bw
-        const by = (1 - (byPx / heightPx) * 2) * bw
-        // Clip-space Y-up tangent & normal (ayPx - byPx flips framebuffer Y-down to clip Y-up).
-        const dx = bxPx - axPx
-        const dy = ayPx - byPx
-        const len = Math.hypot(dx, dy)
-        if (offset + 72 > data.length) break
-        if (len < 1e-4) {
-          // End-on / degenerate projected segment: emit an axis-aligned padded quad carrying
-          // exact (a, zA) and (b, zB) so per-sample depth-interval clipping stays continuous.
-          const nearA = zA >= zB
-          const cx = nearA ? ax : bx,
-            cy = nearA ? ay : by,
-            cw = nearA ? aw : bw
-          emitVert(cx, cy, cw, -geomPadPx, -geomPadPx, axPx, ayPx, zA, bxPx, byPx, zB)
-          emitVert(cx, cy, cw, geomPadPx, -geomPadPx, axPx, ayPx, zA, bxPx, byPx, zB)
-          emitVert(cx, cy, cw, -geomPadPx, geomPadPx, axPx, ayPx, zA, bxPx, byPx, zB)
-          emitVert(cx, cy, cw, -geomPadPx, geomPadPx, axPx, ayPx, zA, bxPx, byPx, zB)
-          emitVert(cx, cy, cw, geomPadPx, -geomPadPx, axPx, ayPx, zA, bxPx, byPx, zB)
-          emitVert(cx, cy, cw, geomPadPx, geomPadPx, axPx, ayPx, zA, bxPx, byPx, zB)
-        } else {
-          const tx = dx / len,
-            ty = dy / len
-          const nx = -ty,
-            ny = tx
-          const tOx = tx * geomPadPx,
-            tOy = ty * geomPadPx
-          const nOx = nx * geomPadPx,
-            nOy = ny * geomPadPx
-          // Finite-capsule quad padded in both longitudinal and perpendicular directions.
-          // Under operation:'max' blend, max_i f(dist_capsule(P, visible(S_i))) == f(dist(P, visible(polyline))).
-          emitVert(ax, ay, aw, -tOx - nOx, -tOy - nOy, axPx, ayPx, zA, bxPx, byPx, zB)
-          emitVert(bx, by, bw, tOx - nOx, tOy - nOy, axPx, ayPx, zA, bxPx, byPx, zB)
-          emitVert(ax, ay, aw, -tOx + nOx, -tOy + nOy, axPx, ayPx, zA, bxPx, byPx, zB)
-          emitVert(ax, ay, aw, -tOx + nOx, -tOy + nOy, axPx, ayPx, zA, bxPx, byPx, zB)
-          emitVert(bx, by, bw, tOx - nOx, tOy - nOy, axPx, ayPx, zA, bxPx, byPx, zB)
-          emitVert(bx, by, bw, tOx + nOx, tOy + nOy, axPx, ayPx, zA, bxPx, byPx, zB)
-        }
-      }
-      ranges.push({ id, firstVertex, vertexCount: offset / 12 - firstVertex })
-    }
-    if (!offset) return null
-    this.device.queue.writeBuffer(this.orbitBuffer, 0, data.subarray(0, offset))
+    const { data, firstVertices, vertexCounts } = this.orbitGeometry
+    const size = this.orbitGeometry.write(frame, width, height, pixelRatio)
+    if (!size) return null
+    this.device.queue.writeBuffer(this.orbitBuffer, 0, data, 0, size)
     const orbitCoveragePipelines = this.pipelines.getOrbitCoveragePipelines()
     const orbitAccumPipeline = this.pipelines.getOrbitAccumPipeline()
     const covMsaaView = this.orbitCoverageMsaaView!
@@ -1496,14 +1356,18 @@ export class SolarScene {
       })
       this.orbitDepthGroups.set(depthView, coverageDepthGroup)
     }
-    const activeBatches: { batch: number; slice: typeof ranges }[] = []
+    let accumulated = false
     for (let batch = 0; batch < this.orbitBatchBuffers.length; batch++) {
-      const slice = ranges.slice(batch * 4, batch * 4 + 4)
-      if (slice.some(r => r.vertexCount > 0)) activeBatches.push({ batch, slice })
-    }
-    if (!activeBatches.length) return null
-    for (let bIdx = 0; bIdx < activeBatches.length; bIdx++) {
-      const { batch, slice } = activeBatches[bIdx]
+      const firstPath = batch * 4
+      const endPath = Math.min(firstPath + 4, this.orbits.length)
+      let active = false
+      for (let path = firstPath; path < endPath; path++) {
+        if (vertexCounts[path]) {
+          active = true
+          break
+        }
+      }
+      if (!active) continue
       this.orbitBatchScratch.fill(0)
       const covPass = encoder.beginRenderPass({
         label: `Orbit coverage batch ${batch}`,
@@ -1517,14 +1381,16 @@ export class SolarScene {
         ],
       })
       covPass.setVertexBuffer(0, this.orbitBuffer)
-      for (let ch = 0; ch < slice.length; ch++) {
-        const { id, firstVertex, vertexCount } = slice[ch]
+      for (let path = firstPath; path < endPath; path++) {
+        const vertexCount = vertexCounts[path]
         if (!vertexCount) continue
-        const color = colors[id]
-        this.orbitBatchScratch.set([color[0], color[1], color[2], 0.42], ch * 4)
-        covPass.setPipeline(orbitCoveragePipelines[ch])
+        const channel = path - firstPath
+        const color = colors[this.orbits[path].id]
+        const colorOffset = channel * 4
+        writeFloat4(this.orbitBatchScratch, colorOffset, color[0], color[1], color[2], 0.42)
+        covPass.setPipeline(orbitCoveragePipelines[channel])
         covPass.setBindGroup(0, coverageDepthGroup)
-        covPass.draw(vertexCount, 1, firstVertex, 0)
+        covPass.draw(vertexCount, 1, firstVertices[path], 0)
       }
       covPass.end()
       this.device.queue.writeBuffer(this.orbitBatchBuffers[batch], 0, this.orbitBatchScratch)
@@ -1534,7 +1400,7 @@ export class SolarScene {
           {
             view: accumMsaaView,
             clearValue: [0, 0, 0, 0],
-            loadOp: bIdx === 0 ? 'clear' : 'load',
+            loadOp: accumulated ? 'load' : 'clear',
             storeOp: 'store',
           },
         ],
@@ -1543,6 +1409,7 @@ export class SolarScene {
       accumPass.setBindGroup(0, this.orbitAccumGroups[batch])
       accumPass.draw(3)
       accumPass.end()
+      accumulated = true
     }
     return accumMsaaView
   }
@@ -1618,62 +1485,61 @@ function pickTerrain(
   let nearest = Infinity
   for (const block of blocks) {
     if (!intersectsBlock(block, eye, ray, nearest, blockPad)) continue
-    for (let row = block.y; row < block.endY; row++)
-      for (let col = block.x; col < block.endX; col++) {
-        const base = (row * columns + col) * 6
-        for (let tri = 0; tri < 6; tri += 3) {
-          const i = base + tri
-          const a = indices[i] * 3,
-            b = indices[i + 1] * 3,
-            c = indices[i + 2] * 3
-          let ax = positions[a],
-            ay = positions[a + 1],
-            az = positions[a + 2]
-          let bx = positions[b],
-            by = positions[b + 1],
-            bz = positions[b + 2]
-          let cx = positions[c],
-            cy = positions[c + 1],
-            cz = positions[c + 2]
-          if (tapered) {
-            const sa = reliefFade + (1 - reliefFade) * (radius / Math.hypot(ax, ay, az))
-            const sb = reliefFade + (1 - reliefFade) * (radius / Math.hypot(bx, by, bz))
-            const sc = reliefFade + (1 - reliefFade) * (radius / Math.hypot(cx, cy, cz))
-            ax *= sa
-            ay *= sa
-            az *= sa
-            bx *= sb
-            by *= sb
-            bz *= sb
-            cx *= sc
-            cy *= sc
-            cz *= sc
-          }
-          const ex = bx - ax,
-            ey = by - ay,
-            ez = bz - az
-          const fx = cx - ax,
-            fy = cy - ay,
-            fz = cz - az
-          const px = dy * fz - dz * fy,
-            py = dz * fx - dx * fz,
-            pz = dx * fy - dy * fx
-          const determinant = ex * px + ey * py + ez * pz
-          if (Math.abs(determinant) < 1e-8) continue
-          const sx = ox - ax,
-            sy = oy - ay,
-            sz = oz - az
-          const u = (sx * px + sy * py + sz * pz) / determinant
-          if (u < -1e-8 || u > 1 + 1e-8) continue
-          const qx = sy * ez - sz * ey,
-            qy = sz * ex - sx * ez,
-            qz = sx * ey - sy * ex
-          const v = (dx * qx + dy * qy + dz * qz) / determinant
-          if (v < -1e-8 || u + v > 1 + 1e-8) continue
-          const distance = (fx * qx + fy * qy + fz * qz) / determinant
-          if (distance > 0 && distance < nearest) nearest = distance
+    for (let row = block.y; row < block.endY; row++) {
+      const rowStart = row * columns
+      const end = (rowStart + block.endX) * 6
+      for (let i = (rowStart + block.x) * 6; i < end; i += 3) {
+        const a = indices[i] * 3,
+          b = indices[i + 1] * 3,
+          c = indices[i + 2] * 3
+        let ax = positions[a],
+          ay = positions[a + 1],
+          az = positions[a + 2]
+        let bx = positions[b],
+          by = positions[b + 1],
+          bz = positions[b + 2]
+        let cx = positions[c],
+          cy = positions[c + 1],
+          cz = positions[c + 2]
+        if (tapered) {
+          const sa = reliefFade + (1 - reliefFade) * (radius / Math.hypot(ax, ay, az))
+          const sb = reliefFade + (1 - reliefFade) * (radius / Math.hypot(bx, by, bz))
+          const sc = reliefFade + (1 - reliefFade) * (radius / Math.hypot(cx, cy, cz))
+          ax *= sa
+          ay *= sa
+          az *= sa
+          bx *= sb
+          by *= sb
+          bz *= sb
+          cx *= sc
+          cy *= sc
+          cz *= sc
         }
+        const ex = bx - ax,
+          ey = by - ay,
+          ez = bz - az
+        const fx = cx - ax,
+          fy = cy - ay,
+          fz = cz - az
+        const px = dy * fz - dz * fy,
+          py = dz * fx - dx * fz,
+          pz = dx * fy - dy * fx
+        const determinant = ex * px + ey * py + ez * pz
+        if (Math.abs(determinant) < 1e-8) continue
+        const sx = ox - ax,
+          sy = oy - ay,
+          sz = oz - az
+        const u = (sx * px + sy * py + sz * pz) / determinant
+        if (u < -1e-8 || u > 1 + 1e-8) continue
+        const qx = sy * ez - sz * ey,
+          qy = sz * ex - sx * ez,
+          qz = sx * ey - sy * ex
+        const v = (dx * qx + dy * qy + dz * qz) / determinant
+        if (v < -1e-8 || u + v > 1 + 1e-8) continue
+        const distance = (fx * qx + fy * qy + fz * qz) / determinant
+        if (distance > 0 && distance < nearest) nearest = distance
       }
+    }
   }
   return nearest
 }

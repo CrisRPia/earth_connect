@@ -185,6 +185,36 @@ export class BridgeOverlay {
     mirror = false,
   ) {
     if (this.destroyed || opacity <= 0.001) return
+    this.uploadUniforms(frame, width, height, ratio, timeSeconds, reducedMotion, opacity, mirror)
+    this.uploadArc(frame, endpoints, mirror)
+
+    const marsAnchor = relativeToEye(frame, add(endpoints.marsPoint, scale(endpoints.marsNormal, 26)))
+    const earthAnchor = relativeToEye(frame, add(endpoints.earthPoint, scale(endpoints.earthNormal, 48)))
+    this.anchorData.set([marsAnchor[0], marsAnchor[1], marsAnchor[2], 0, 10.5 * ratio], 0)
+    this.anchorData.set([earthAnchor[0], earthAnchor[1], earthAnchor[2], 1, 9.5 * ratio], 5)
+    this.device.queue.writeBuffer(this.anchorBuffer, 0, this.anchorData)
+
+    pass.setPipeline(this.pipelines.arc)
+    pass.setBindGroup(0, this.bindGroup)
+    pass.setVertexBuffer(0, this.arcBuffer)
+    pass.draw(6, ARC_SEGMENTS)
+
+    pass.setPipeline(this.pipelines.anchor)
+    pass.setBindGroup(0, this.bindGroup)
+    pass.setVertexBuffer(0, this.anchorBuffer)
+    pass.draw(6, ANCHOR_INSTANCE_COUNT)
+  }
+
+  private uploadUniforms(
+    frame: SolarFrame,
+    width: number,
+    height: number,
+    ratio: number,
+    timeSeconds: number,
+    reducedMotion: boolean,
+    opacity: number,
+    mirror: boolean,
+  ) {
     const tanY = Math.tan(FOV / 2)
     const tanX = tanY * frame.aspect
     const halfWidthPx = 5.5 * ratio
@@ -200,7 +230,9 @@ export class BridgeOverlay {
       this.uniformData.set([1.55, 0.62, 0.36, 0], 12)
     }
     this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformData)
+  }
 
+  private uploadArc(frame: SolarFrame, endpoints: BridgeEndpoints, mirror: boolean) {
     // Compute a single graceful, non-hooking 3D cubic Bezier arch sweeping across
     // space from Mars/Moon (p0) into Earth's glowing analogue peak (p3).
     const p0 = add(endpoints.marsPoint, scale(endpoints.marsNormal, mirror ? 18 : 22))
@@ -255,22 +287,6 @@ export class BridgeOverlay {
       prev = next
     }
     this.device.queue.writeBuffer(this.arcBuffer, 0, this.arcData)
-
-    const marsAnchor = relativeToEye(frame, add(endpoints.marsPoint, scale(endpoints.marsNormal, 26)))
-    const earthAnchor = relativeToEye(frame, add(endpoints.earthPoint, scale(endpoints.earthNormal, 48)))
-    this.anchorData.set([marsAnchor[0], marsAnchor[1], marsAnchor[2], 0, 10.5 * ratio], 0)
-    this.anchorData.set([earthAnchor[0], earthAnchor[1], earthAnchor[2], 1, 9.5 * ratio], 5)
-    this.device.queue.writeBuffer(this.anchorBuffer, 0, this.anchorData)
-
-    pass.setPipeline(this.pipelines.arc)
-    pass.setBindGroup(0, this.bindGroup)
-    pass.setVertexBuffer(0, this.arcBuffer)
-    pass.draw(6, ARC_SEGMENTS)
-
-    pass.setPipeline(this.pipelines.anchor)
-    pass.setBindGroup(0, this.bindGroup)
-    pass.setVertexBuffer(0, this.anchorBuffer)
-    pass.draw(6, ANCHOR_INSTANCE_COUNT)
   }
 
   destroy() {

@@ -13,14 +13,18 @@ import {
   type Ecv3Pack,
   type Ecv3TileEntry,
 } from './ecv3.ts'
+import { FOV } from './geometry.ts'
 import { generateMipmaps } from './gpu.ts'
 import {
   createTileSampler,
   findLruSlot,
+  intersectUnitSphere,
   paintTilePageTable,
   TILE_PAGE_EMPTY,
   toPackHandle,
+  VIRTUAL_TILE_INNER,
   VIRTUAL_TILE_SIZE,
+  type TileVec3,
 } from './virtual-tiles.ts'
 
 export const ECV3_CDN_BASE = 'https://earth-connect-assets.pages.dev'
@@ -32,6 +36,82 @@ const MAX_READY_UPLOADS = 16
 const TILE_FADE_MS = 180
 const ZOOM_SETTLE_DELAY_MS = 90
 const CONE_PREFETCH_IDLE_MS = 220
+const VIEW_TAN_HALF = Math.tan(FOV / 2)
+
+function createViewAxis(size: number, extent: number) {
+  return Array.from({ length: size }, (_, i) => {
+    const ndc = ((i / (size - 1)) * 2 - 1) * extent
+    return { slope: ndc * VIEW_TAN_HALF, distSq: ndc * ndc, offscreen: Math.abs(ndc) > 1.02 }
+  })
+}
+
+const EARTH_VIEW_AXIS = createViewAxis(15, 1.24)
+const PLANET_VIEW_AXIS = createViewAxis(15, 1.28)
+const EARTH_PREWARM_AXIS = createViewAxis(5, 0.65)
+
+export type Ecv3TileLoupe = { lon: number; lat: number; zoom: number }
+
+type Ecv3RayHit = { lon: number; lat: number; cosIncidence: number }
+type Ecv3ViewCamera = {
+  eye: TileVec3
+  right: TileVec3
+  up: TileVec3
+  back: TileVec3
+  aspect: number
+  intersect: (
+    eye: TileVec3,
+    right: TileVec3,
+    up: TileVec3,
+    back: TileVec3,
+    sx: number,
+    sy: number,
+    morph: number,
+  ) => Ecv3RayHit | null
+  morph: number
+  planetary: boolean
+}
+
+type Ecv3ViewMotion = {
+  dx: number
+  dy: number
+  dz: number
+  panSpeed: number
+  zoomRatio: number
+  moved: boolean
+  prevMpp: number
+}
+type Ecv3ViewRay = { lon: number; lat: number; effectiveMpp: number; priority: number }
+type Ecv3ViewDemand<B extends string> = {
+  body: B
+  camera: Ecv3ViewCamera
+  mpp: number
+  l0TexelM: number
+  entryThreshold: number
+  selectionThreshold: number
+  albedo: Map<number, Ecv3TileJob<B>>
+  normal: Map<number, Ecv3TileJob<B>>
+  onscreenMissing: number
+  maxLevel: number
+}
+
+function tileU(lon: number) {
+  return (((lon / (2 * Math.PI) + 0.5) % 1) + 1) % 1
+}
+
+function tileV(lat: number) {
+  return Math.max(0, Math.min(0.999999, 0.5 - lat / Math.PI))
+}
+
+function intersectView({ eye, right, up, back, aspect, intersect, morph }: Ecv3ViewCamera, x: number, y: number) {
+  return intersect(eye, right, up, back, x * VIEW_TAN_HALF * aspect, y * VIEW_TAN_HALF, morph)
+}
+
+function hasMissingTiles(desired: ReadonlyMap<number, unknown>, resident: ReadonlyMap<number, number>) {
+  for (const key of desired.keys()) {
+    if (!resident.has(key)) return true
+  }
+  return false
+}
 
 export type Ecv3TileSlot<B extends string> = {
   body: B
@@ -434,64 +514,440 @@ export abstract class Ecv3TileCacheBase<B extends string> {
     }
   }
 
+  protected updateTileView(
+    body: B,
+    camera: Ecv3ViewCamera,
+    radiusMetres: number,
+    mpp: number,
+    loupe?: Ecv3TileLoupe | null,
+  ) {
+    this.pausedForFlight = false
+    const state = this.bodies[body]
+    const motion = this.trackViewMotion(state, camera.eye, mpp)
+    const l0TexelM = (2 * Math.PI * radiusMetres) / (this.baseCols * VIRTUAL_TILE_INNER)
+    const entryThreshold = l0TexelM * (camera.planetary ? 2.4 : 2.75)
+    const selectionThreshold = camera.planetary ? entryThreshold : l0TexelM * 3.8
+    const loupeMpp = loupe ? mpp / Math.max(1, loupe.zoom) : Infinity
+    if (Math.min(mpp, loupeMpp) > selectionThreshold) {
+      this.prewarmOrbitalView(body, camera, mpp, entryThreshold)
+      return
+    }
+
+    if (camera.planetary && state.indexed) this.ensureGpuPool()
+    const frame = ++this.frameCounter
+    const zoomSuppressing = this.updateZoomSettle(performance.now(), motion.zoomRatio > 1.08 || motion.zoomRatio < 0.92)
+    const demand: Ecv3ViewDemand<B> = {
+      body,
+      camera,
+      mpp,
+      l0TexelM,
+      entryThreshold,
+      selectionThreshold,
+      albedo: new Map(),
+      normal: new Map(),
+      onscreenMissing: 0,
+      maxLevel: 0,
+    }
+    this.selectViewDemand(demand, motion, zoomSuppressing, loupe, loupeMpp)
+    this.commitViewDemand(body, demand.albedo, demand.normal, demand.maxLevel, zoomSuppressing, frame)
+  }
+
+  private selectViewDemand(
+    demand: Ecv3ViewDemand<B>,
+    motion: Ecv3ViewMotion,
+    zoomSuppressing: boolean,
+    loupe: Ecv3TileLoupe | null | undefined,
+    loupeMpp: number,
+  ) {
+    const { body, camera, mpp, entryThreshold, selectionThreshold } = demand
+    const activeLoupe = loupe && loupeMpp <= entryThreshold ? loupe : null
+    const onscreen: Ecv3ViewRay[] = []
+    const offscreen: Ecv3ViewRay[] = []
+    const samplesView = mpp <= selectionThreshold
+    if (samplesView) this.collectViewRays(demand, onscreen, offscreen, !zoomSuppressing)
+    // On Moon and Mars the loupe also gates secondary warming. Earth processes it after warming.
+    if (camera.planetary && activeLoupe) {
+      this.requestViewPoint(demand, activeLoupe.lon, activeLoupe.lat, loupeMpp, -2, 1, 0, false, true)
+    }
+    if (samplesView && demand.onscreenMissing === 0) {
+      if (mpp > entryThreshold) this.prefetchSettledCenter(body, camera, 1)
+      else if (!zoomSuppressing) this.warmSecondaryView(demand, motion, onscreen, offscreen)
+    }
+    if (!camera.planetary && activeLoupe) {
+      this.requestViewPoint(demand, activeLoupe.lon, activeLoupe.lat, loupeMpp, -2, 1, 0, false, true)
+    }
+  }
+
+  private trackViewMotion(state: Ecv3BodyState, eye: TileVec3, mpp: number): Ecv3ViewMotion {
+    const prevEye = state.lastEye
+    const prevMpp = state.lastMpp
+    const dx = prevEye ? eye[0] - prevEye[0] : 0
+    const dy = prevEye ? eye[1] - prevEye[1] : 0
+    const dz = prevEye ? eye[2] - prevEye[2] : 0
+    const panSpeed = Math.hypot(dx, dy, dz)
+    const zoomRatio = Number.isFinite(prevMpp) && mpp > 0 ? prevMpp / mpp : 1
+    const moved = prevEye === null || panSpeed > 1e-4 || Math.abs(zoomRatio - 1) > 0.015
+    this.scheduleConePrefetch(moved)
+    state.lastEye = [eye[0], eye[1], eye[2]]
+    state.lastMpp = mpp
+    return { dx, dy, dz, panSpeed, zoomRatio, moved, prevMpp }
+  }
+
+  private prefetchSettledCenter(body: B, camera: Ecv3ViewCamera, level: number) {
+    if (!this.coneSettled) return
+    const center = intersectView(camera, 0, 0)
+    if (center) this.prefetchZoomCone(body, center.lon, center.lat, level)
+  }
+
+  private prewarmOrbitalView(body: B, camera: Ecv3ViewCamera, mpp: number, entryThreshold: number) {
+    this.pendingQueue.length = 0
+    // Moon and Mars can warm the visible L0 packs and tiles from farther out than Earth.
+    const jobs = camera.planetary && mpp <= entryThreshold * 5 ? this.collectOrbitalTiles(body, camera) : null
+    if (jobs?.length) {
+      jobs.sort((a, b) => a.priority - b.priority)
+      jobs.length = Math.min(jobs.length, 16)
+      this.replaceViewQueue(new Set(jobs.map(job => `${job.body}:${job.key}`)), jobs)
+    } else {
+      this.activeDemand.clear()
+      this.pruneStaleReadyUploads()
+    }
+    this.prefetchSettledCenter(body, camera, 0)
+  }
+
+  private collectOrbitalTiles(body: B, camera: Ecv3ViewCamera) {
+    const state = this.bodies[body]
+    const jobs: Ecv3TileJob<B>[] = []
+    const seen = new Set<number>()
+    for (let gy = -2; gy <= 2; gy++) {
+      for (let gx = -2; gx <= 2; gx++) {
+        const hit = intersectView(camera, gx * 0.35, gy * 0.35)
+        if (!hit) continue
+        const tx = Math.floor(tileU(hit.lon) * this.baseCols) % this.baseCols
+        const ty = Math.max(0, Math.min(this.baseRows - 1, Math.floor(tileV(hit.lat) * this.baseRows)))
+        const packId = this.packIdForTile(0, tx, ty)
+        if (!state.packs[packId]) {
+          this.ensurePackLoaded(body, packId)
+          continue
+        }
+        for (const kind of [0, 1] as const) {
+          const key = ecv3TileKey(kind, 0, tx, ty)
+          if (seen.has(key) || !state.index.has(key) || state.inFlight.has(key)) continue
+          const resident = kind === 0 ? state.residentAlbedo : state.residentNormal
+          if (resident.has(key)) continue
+          seen.add(key)
+          jobs.push({ body, kind, key, level: 0, tx, ty, priority: gx * gx + gy * gy + kind * 0.1 })
+        }
+      }
+    }
+    return jobs
+  }
+
+  private collectViewRays(
+    demand: Ecv3ViewDemand<B>,
+    onscreen: Ecv3ViewRay[],
+    offscreen: Ecv3ViewRay[],
+    retainRays: boolean,
+  ) {
+    const { camera, mpp, entryThreshold } = demand
+    const prewarm = mpp > entryThreshold
+    const { eye, right, up, back, aspect, morph, intersect, planetary } = camera
+    const axis = prewarm ? EARTH_PREWARM_AXIS : planetary ? PLANET_VIEW_AXIS : EARTH_VIEW_AXIS
+    const minIncidence = planetary ? 0.55 : 0.45
+    let retainForWarming = retainRays && !prewarm
+    for (const y of axis) {
+      for (const x of axis) {
+        const hit = intersect(eye, right, up, back, x.slope * aspect, y.slope, morph)
+        if (!hit) continue
+        const effectiveMpp = mpp / Math.max(minIncidence, hit.cosIncidence)
+        const priority = x.distSq + y.distSq
+        if (x.offscreen || y.offscreen) {
+          if (retainForWarming) offscreen.push({ lon: hit.lon, lat: hit.lat, effectiveMpp, priority: priority + 4 })
+          continue
+        }
+        this.requestViewPoint(
+          demand,
+          hit.lon,
+          hit.lat,
+          effectiveMpp,
+          priority,
+          0,
+          prewarm ? 80 : 0,
+          false,
+          true,
+          prewarm,
+        )
+        // Once any primary tile is missing, this frame cannot use secondary rays.
+        if (retainForWarming) {
+          retainForWarming = demand.onscreenMissing === 0
+          if (retainForWarming) onscreen.push({ lon: hit.lon, lat: hit.lat, effectiveMpp, priority })
+        }
+      }
+    }
+  }
+
+  private requestViewPoint(
+    demand: Ecv3ViewDemand<B>,
+    lon: number,
+    lat: number,
+    mpp: number,
+    distSq: number,
+    halo: number,
+    priorityBias: number,
+    includeParent: boolean,
+    onscreen: boolean,
+    prewarm = false,
+  ) {
+    if (mpp > demand.selectionThreshold) return
+    const { camera, entryThreshold, l0TexelM } = demand
+    const rawLevel = camera.planetary
+      ? Math.floor(Math.log2((l0TexelM * 1.55) / Math.max(1, mpp)))
+      : mpp > entryThreshold
+        ? 0
+        : Math.ceil(Math.log2(l0TexelM / Math.max(mpp, 1)) + 0.55)
+    const targetLevel = Math.max(0, Math.min(prewarm ? 0 : this.levelCount - 1, rawLevel))
+    if ((camera.planetary || priorityBias === 0) && targetLevel > demand.maxLevel) demand.maxLevel = targetLevel
+
+    const u = tileU(lon)
+    const v = tileV(lat)
+    const primary = onscreen && priorityBias === 0
+    this.requestViewLevel(demand, u, v, 0, targetLevel === 0 ? halo : 0, distSq, priorityBias, -10, primary)
+    if (targetLevel >= 1) this.requestViewLevel(demand, u, v, targetLevel, halo, distSq, priorityBias, 0, primary)
+    if (includeParent && targetLevel >= 2)
+      this.requestViewLevel(demand, u, v, targetLevel - 1, 0, distSq, priorityBias, 6, false)
+  }
+
+  private requestViewLevel(
+    demand: Ecv3ViewDemand<B>,
+    u: number,
+    v: number,
+    level: number,
+    radius: number,
+    distSq: number,
+    priorityBias: number,
+    levelBias: number,
+    primary: boolean,
+  ) {
+    const cols = this.baseCols << level
+    const rows = this.baseRows << level
+    const cx = Math.floor(u * cols) % cols
+    const cy = Math.max(0, Math.min(rows - 1, Math.floor(v * rows)))
+    const planetary = demand.camera.planetary
+    const penaltyScale = planetary ? 0.25 : 0.35
+    const normalBias = planetary ? 0.08 : 0.4
+    const basePriority = planetary ? levelBias + (distSq + priorityBias) : priorityBias + levelBias + distSq
+    if (radius === 0) {
+      this.requestViewTilePair(demand, level, cx, cy, basePriority, normalBias, primary)
+      return
+    }
+    for (let dy = -radius; dy <= radius; dy++) {
+      const ty = cy + dy
+      if (ty < 0 || ty >= rows) continue
+      for (let dx = -radius; dx <= radius; dx++) {
+        const tx = (cx + dx + cols) % cols
+        const priority = basePriority + (dx * dx + dy * dy) * penaltyScale
+        this.requestViewTilePair(demand, level, tx, ty, priority, normalBias, primary)
+      }
+    }
+  }
+
+  private requestViewTilePair(
+    demand: Ecv3ViewDemand<B>,
+    level: number,
+    tx: number,
+    ty: number,
+    priority: number,
+    normalBias: number,
+    primary: boolean,
+  ) {
+    const { body, albedo, normal } = demand
+    if (this.enqueueDesiredTile(body, albedo, normal, 0, level, tx, ty, priority, primary)) demand.onscreenMissing++
+    if (this.enqueueDesiredTile(body, albedo, normal, 1, level, tx, ty, priority + normalBias, primary))
+      demand.onscreenMissing++
+  }
+
+  private warmSecondaryView(
+    demand: Ecv3ViewDemand<B>,
+    motion: Ecv3ViewMotion,
+    onscreen: Ecv3ViewRay[],
+    offscreen: Ecv3ViewRay[],
+  ) {
+    const planetary = demand.camera.planetary
+    for (const ray of onscreen) {
+      this.requestViewPoint(
+        demand,
+        ray.lon,
+        ray.lat,
+        ray.effectiveMpp,
+        ray.priority,
+        0,
+        planetary ? 2 : 20,
+        true,
+        false,
+      )
+    }
+    for (const ray of offscreen) {
+      this.requestViewPoint(
+        demand,
+        ray.lon,
+        ray.lat,
+        ray.effectiveMpp,
+        ray.priority,
+        0,
+        planetary ? 4 : 40,
+        false,
+        false,
+      )
+    }
+    if (planetary) this.warmPlanetaryView(demand, motion)
+    else this.warmEarthView(demand, motion)
+  }
+
+  private warmEarthView(demand: Ecv3ViewDemand<B>, motion: Ecv3ViewMotion) {
+    const { camera, mpp, body } = demand
+    const { eye, right, up, back, morph } = camera
+    const { panSpeed, dx, dy, dz, moved, zoomRatio } = motion
+    if (morph >= 0.5 && panSpeed > 0.0004) {
+      const lookAhead = Math.min(18, 0.35 / Math.max(panSpeed, 0.001))
+      const predicted: TileVec3 = [eye[0] + dx * lookAhead, eye[1] + dy * lookAhead, eye[2] + dz * lookAhead]
+      const hit = intersectUnitSphere(predicted, right, up, back, 0, 0)
+      if (hit) this.requestViewPoint(demand, hit.lon, hit.lat, mpp, 0.25, 1, 90, false, false)
+    }
+    const zoomingIn = zoomRatio > 1.02
+    if (!zoomingIn && moved) return
+    const center = intersectView(camera, 0, 0)
+    if (!center) return
+    this.requestViewPoint(demand, center.lon, center.lat, mpp * 0.48, 0, 0, zoomingIn ? 75 : 115, false, false)
+    if (this.coneSettled && demand.maxLevel < this.levelCount - 1) {
+      this.prefetchZoomCone(body, center.lon, center.lat, demand.maxLevel + 1)
+    }
+  }
+
+  private warmPlanetaryView(demand: Ecv3ViewDemand<B>, motion: Ecv3ViewMotion) {
+    const { camera, mpp, body } = demand
+    const { right, up } = camera
+    const { dx, dy, dz, prevMpp } = motion
+    if (Number.isFinite(prevMpp) && mpp < prevMpp * 0.985 && demand.maxLevel < this.levelCount - 1) {
+      this.requestCenterRing(demand, demand.maxLevel + 1, 0.35, 5)
+    }
+    const velR = dx * right[0] + dy * right[1] + dz * right[2]
+    const velU = dx * up[0] + dy * up[1] + dz * up[2]
+    const speed = Math.hypot(velR, velU)
+    if (speed > 1e-4) {
+      const dirX = velR / speed
+      const dirY = velU / speed
+      for (let i = -1; i <= 1; i++) {
+        const hit = intersectView(camera, dirX * 1.45 - dirY * (i * 0.55), dirY * 1.45 + dirX * (i * 0.55))
+        if (!hit) continue
+        const effectiveMpp = mpp / Math.max(0.55, hit.cosIncidence)
+        this.requestViewPoint(demand, hit.lon, hit.lat, effectiveMpp, 8 + i * i, 0, 0, false, false)
+      }
+    }
+
+    if (demand.maxLevel >= this.levelCount - 1) return
+    const state = this.bodies[body]
+    if (hasMissingTiles(demand.albedo, state.residentAlbedo) || hasMissingTiles(demand.normal, state.residentNormal))
+      return
+    const nextLevel = demand.maxLevel + 1
+    this.requestCenterRing(demand, nextLevel, 0.28, 12)
+    this.prefetchSettledCenter(body, camera, nextLevel)
+  }
+
+  private requestCenterRing(demand: Ecv3ViewDemand<B>, level: number, step: number, bias: number) {
+    const cols = this.baseCols << level
+    const rows = this.baseRows << level
+    for (let gy = -1; gy <= 1; gy++) {
+      for (let gx = -1; gx <= 1; gx++) {
+        const hit = intersectView(demand.camera, gx * step, gy * step)
+        if (!hit) continue
+        const tx = Math.floor(tileU(hit.lon) * cols) % cols
+        const ty = Math.max(0, Math.min(rows - 1, Math.floor(tileV(hit.lat) * rows)))
+        this.requestViewTilePair(demand, level, tx, ty, bias + (gx * gx + gy * gy), 0.08, false)
+      }
+    }
+  }
+
   /**
    * Prefetch the entire center zoom cone (`startLevel .. maxLevel`) into the 32 MiB RAM chunk cache
    * once the user stops panning/rotating. Uses zero GPU pool slots and low-priority background streams.
    */
   protected prefetchZoomCone(body: B, lon: number, lat: number, startLevel: number) {
     const state = this.bodies[body]
-    const u = (((lon / (2 * Math.PI) + 0.5) % 1) + 1) % 1
-    const v = Math.max(0, Math.min(0.999999, 0.5 - lat / Math.PI))
+    const u = tileU(lon)
+    const v = tileV(lat)
     const maxLevel = this.levelCount - 1
     const centerKey = `${body}:${Math.floor(u * (this.baseCols << maxLevel))}:${Math.floor(v * (this.baseRows << maxLevel))}:${startLevel}`
     const packSet = new Set<number>()
-    let anyPackPending = false
+    const prefetchLoaded = this.lastConeCenterKey !== centerKey
 
     for (let level = Math.max(0, startLevel); level <= maxLevel; level++) {
-      const cols = this.baseCols << level
-      const rows = this.baseRows << level
-      const isDeepest = level === maxLevel
-      const x0 = isDeepest ? Math.floor(u * cols) - 1 : Math.floor(u * cols - 0.5)
-      const y0 = isDeepest ? Math.floor(v * rows) - 1 : Math.floor(v * rows - 0.5)
-      const span = isDeepest ? 3 : 2
-      for (let dy = 0; dy < span; dy++) {
-        const ty = y0 + dy
-        if (ty < 0 || ty >= rows) continue
-        for (let dx = 0; dx < span; dx++) {
-          const tx = (x0 + dx + cols) % cols
-          const pid = this.packIdForTile(level, tx, ty)
-          if (!this.hasPack(body, pid)) continue
-          if (!state.packs[pid]) {
-            if (!packSet.has(pid)) {
-              packSet.add(pid)
-              this.ensurePackLoaded(body, pid)
-            }
-            anyPackPending = true
-            continue
+      this.prefetchConeLevel(body, state, u, v, level, startLevel, prefetchLoaded, packSet)
+    }
+    if (packSet.size === 0) this.lastConeCenterKey = centerKey
+  }
+
+  private prefetchConeLevel(
+    body: B,
+    state: Ecv3BodyState,
+    u: number,
+    v: number,
+    level: number,
+    startLevel: number,
+    prefetchLoaded: boolean,
+    pendingPacks: Set<number>,
+  ) {
+    const cols = this.baseCols << level
+    const rows = this.baseRows << level
+    const isDeepest = level === this.levelCount - 1
+    const x0 = isDeepest ? Math.floor(u * cols) - 1 : Math.floor(u * cols - 0.5)
+    const y0 = isDeepest ? Math.floor(v * rows) - 1 : Math.floor(v * rows - 0.5)
+    const span = isDeepest ? 3 : 2
+    const levelPriority = ECV3_PREFETCH_PRIORITY + (level - startLevel) * 10
+    for (let dy = 0; dy < span; dy++) {
+      const ty = y0 + dy
+      if (ty < 0 || ty >= rows) continue
+      for (let dx = 0; dx < span; dx++) {
+        const tx = (x0 + dx + cols) % cols
+        const packId = this.packIdForTile(level, tx, ty)
+        if (!this.hasPack(body, packId)) continue
+        const pack = state.packs[packId]
+        if (!pack) {
+          if (!pendingPacks.has(packId)) {
+            pendingPacks.add(packId)
+            this.ensurePackLoaded(body, packId)
           }
-          if (this.lastConeCenterKey === centerKey) continue
-          const pack = state.packs[pid]!
-          const packKey = `${body}:${pid}`
-          const prio = ECV3_PREFETCH_PRIORITY + (level - startLevel) * 10 + (dx === 1 && dy === 1 ? 0 : 2)
-          for (const kind of [0, 1] as const) {
-            let lv = level
-            let cx = tx
-            let cy = ty
-            let key = ecv3TileKey(kind, lv, cx, cy)
-            while (lv > 0 && !state.index.has(key)) {
-              lv--
-              cx >>>= 1
-              cy >>>= 1
-              key = ecv3TileKey(kind, lv, cx, cy)
-            }
-            const entry = state.index.get(key)
-            if (!entry) continue
-            this.chunkCache.prefetchSlice(pack.handle, packKey, entry.offset, entry.length, prio + kind)
-          }
+          continue
+        }
+        if (prefetchLoaded) {
+          const priority = levelPriority + (dx === 1 && dy === 1 ? 0 : 2)
+          this.prefetchConeTile(state, pack, `${body}:${packId}`, level, tx, ty, priority)
         }
       }
     }
-    if (!anyPackPending) this.lastConeCenterKey = centerKey
+  }
+
+  private prefetchConeTile(
+    state: Ecv3BodyState,
+    pack: Ecv3Pack,
+    packKey: string,
+    level: number,
+    tx: number,
+    ty: number,
+    priority: number,
+  ) {
+    for (const kind of [0, 1] as const) {
+      let lv = level
+      let cx = tx
+      let cy = ty
+      let key = ecv3TileKey(kind, lv, cx, cy)
+      while (lv > 0 && !state.index.has(key)) {
+        lv--
+        cx >>>= 1
+        cy >>>= 1
+        key = ecv3TileKey(kind, lv, cx, cy)
+      }
+      const entry = state.index.get(key)
+      if (entry) this.chunkCache.prefetchSlice(pack.handle, packKey, entry.offset, entry.length, priority + kind)
+    }
   }
 
   protected scheduleConePrefetch(cameraMoved: boolean) {
@@ -500,20 +956,15 @@ export abstract class Ecv3TileCacheBase<B extends string> {
       this.lastConeCenterKey = ''
       this.chunkCache.cancelLowPriority(ECV3_PREFETCH_PRIORITY)
       if (this.conePrefetchTimer !== null) clearTimeout(this.conePrefetchTimer)
-      this.conePrefetchTimer = setTimeout(() => {
-        this.conePrefetchTimer = null
-        if (this.destroyed || this.pausedForFlight) return
-        this.coneSettled = true
-        this.notifyTileReady()
-      }, CONE_PREFETCH_IDLE_MS)
-    } else if (!this.coneSettled && this.conePrefetchTimer === null) {
-      this.conePrefetchTimer = setTimeout(() => {
-        this.conePrefetchTimer = null
-        if (this.destroyed || this.pausedForFlight) return
-        this.coneSettled = true
-        this.notifyTileReady()
-      }, CONE_PREFETCH_IDLE_MS)
+    } else if (this.coneSettled || this.conePrefetchTimer !== null) {
+      return
     }
+    this.conePrefetchTimer = setTimeout(() => {
+      this.conePrefetchTimer = null
+      if (this.destroyed || this.pausedForFlight) return
+      this.coneSettled = true
+      this.notifyTileReady()
+    }, CONE_PREFETCH_IDLE_MS)
   }
 
   protected updateZoomSettle(now: number, isFastZooming: boolean): boolean {
@@ -592,39 +1043,55 @@ export abstract class Ecv3TileCacheBase<B extends string> {
     // viewports never evict and reload visible tiles in an endless stationary loop.
     const nextDemand = new Set<string>()
     const nextQueue: Ecv3TileJob<B>[] = []
-    const maxLevel = this.levelCount - 1
-    for (const [kind, desired] of [[0, desiredAlbedo] as const, [1, desiredNormal] as const]) {
-      const resMap = kind === 0 ? state.residentAlbedo : state.residentNormal
-      const slots = kind === 0 ? this.albedoSlots : this.normalSlots
-      const ranked = Array.from(desired.values()).sort((a, b) => a.priority - b.priority)
-      const admitted = ranked.length > this.slotCapacity ? ranked.slice(0, this.slotCapacity) : ranked
-      for (const job of admitted) {
-        nextDemand.add(`${job.body}:${job.key}`)
-        const slotIndex = resMap.get(job.key)
-        if (slotIndex !== undefined) {
-          const slot = slots[slotIndex]
-          if (slot) slot.lastUsed = frame
-          continue
-        }
-        if (state.inFlight.has(job.key)) continue
-        // During rapid scroll-zooming (or within the 90 ms settle window), skip network misses
-        // for transient intermediate levels unless already in RAM cache.
-        if (zoomSuppressing && job.level > 0 && job.level < maxLevel) {
-          const entry = state.index.get(job.key)
-          if (!entry || !this.chunkCache.hasSlice(`${body}:${entry.packId}`, entry.offset, entry.length)) continue
-        }
-        nextQueue.push(job)
-      }
-    }
-    this.activeDemand = nextDemand
-    this.pruneStaleReadyUploads()
+    this.admitViewTiles(body, desiredAlbedo, state, 0, zoomSuppressing, frame, nextDemand, nextQueue)
+    this.admitViewTiles(body, desiredNormal, state, 1, zoomSuppressing, frame, nextDemand, nextQueue)
+    if (nextQueue.length > 0) nextQueue.sort((a, b) => a.priority - b.priority)
+    this.replaceViewQueue(nextDemand, nextQueue)
+  }
 
-    if (nextQueue.length === 0) {
+  private admitViewTiles(
+    body: B,
+    desired: Map<number, Ecv3TileJob<B>>,
+    state: Ecv3BodyState,
+    kind: 0 | 1,
+    zoomSuppressing: boolean,
+    frame: number,
+    nextDemand: Set<string>,
+    nextQueue: Ecv3TileJob<B>[],
+  ) {
+    const resMap = kind === 0 ? state.residentAlbedo : state.residentNormal
+    const slots = kind === 0 ? this.albedoSlots : this.normalSlots
+    const ranked = Array.from(desired.values()).sort((a, b) => a.priority - b.priority)
+    const admitted = Math.min(ranked.length, this.slotCapacity)
+    const maxLevel = this.levelCount - 1
+    for (let i = 0; i < admitted; i++) {
+      const job = ranked[i]
+      nextDemand.add(`${job.body}:${job.key}`)
+      const slotIndex = resMap.get(job.key)
+      if (slotIndex !== undefined) {
+        const slot = slots[slotIndex]
+        if (slot) slot.lastUsed = frame
+        continue
+      }
+      if (state.inFlight.has(job.key)) continue
+      // During rapid scroll-zooming (or within the 90 ms settle window), skip network misses
+      // for transient intermediate levels unless already in RAM cache.
+      if (zoomSuppressing && job.level > 0 && job.level < maxLevel) {
+        const entry = state.index.get(job.key)
+        if (!entry || !this.chunkCache.hasSlice(`${body}:${entry.packId}`, entry.offset, entry.length)) continue
+      }
+      nextQueue.push(job)
+    }
+  }
+
+  private replaceViewQueue(demand: Set<string>, queue: Ecv3TileJob<B>[]) {
+    this.activeDemand = demand
+    this.pruneStaleReadyUploads()
+    if (queue.length === 0) {
       this.pendingQueue.length = 0
       return
     }
-    nextQueue.sort((a, b) => a.priority - b.priority)
-    this.pendingQueue = nextQueue
+    this.pendingQueue = queue
     this.pumpQueue()
   }
 

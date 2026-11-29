@@ -29,6 +29,31 @@ type Family = { sum: number; max: number }
 type QueryPlan = { coverage: Set<string>; terms: QueryTerm[]; families: Map<string, Family>; totalWeight: number }
 const plans = new WeakMap<EarthQuery, QueryPlan>()
 
+function criterionNumber(value: number | null, label: string) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || Math.abs(value) > 1e12) {
+    throw new Error(`${label}: enter a finite number within ±1e12`)
+  }
+  return value
+}
+
+function querySoftTerm(criterion: EarthQueryCriterion): SoftTerm {
+  const { label, group, weight } = criterion
+  if (typeof weight !== 'number' || !(weight > 0) || weight > 1e6) {
+    throw new Error(`${label}: weight must be positive and at most 1e6`)
+  }
+  const categorical = criterion.categorical === true
+  if (!categorical && criterion.tolerance < 1e-6) {
+    throw new Error(`${label}: tolerance must be at least 0.000001`)
+  }
+  return {
+    target: criterionNumber(criterion.target, label),
+    tolerance: categorical ? 1 : criterionNumber(criterion.tolerance, label),
+    weight,
+    categorical,
+    group,
+  }
+}
+
 /** Snapshot a set of sampled or manually entered criteria for queryShaderSource. */
 export function buildEarthQuery(criteria: readonly EarthQueryCriterion[]): EarthQuery {
   const coverage = new Set<string>()
@@ -43,34 +68,15 @@ export function buildEarthQuery(criteria: readonly EarthQueryCriterion[]): Earth
         throw new Error(`Unsupported Earth Score coverage field: ${qualityKey}`)
       coverage.add(qualityKey)
     }
-    const number = (value: number | null) => {
-      if (typeof value !== 'number' || !Number.isFinite(value) || Math.abs(value) > 1e12) {
-        throw new Error(`${label}: enter a finite number within ±1e12`)
-      }
-      return value
-    }
-    const min = criterion.min == null ? null : number(criterion.min)
-    const max = criterion.max == null ? null : number(criterion.max)
+    const min = criterion.min == null ? null : criterionNumber(criterion.min, label)
+    const max = criterion.max == null ? null : criterionNumber(criterion.max, label)
     if (min != null && max != null && min > max) throw new Error(`${label}: minimum exceeds maximum`)
     const term: QueryTerm = { field: key, min, max }
     terms.push(term)
     if (!enabled) continue
 
-    const { group, weight } = criterion
-    if (typeof weight !== 'number' || !(weight > 0) || weight > 1e6) {
-      throw new Error(`${label}: weight must be positive and at most 1e6`)
-    }
-    const categorical = criterion.categorical === true
-    if (!categorical && criterion.tolerance < 1e-6) {
-      throw new Error(`${label}: tolerance must be at least 0.000001`)
-    }
-    term.soft = {
-      target: number(criterion.target),
-      tolerance: categorical ? 1 : number(criterion.tolerance),
-      weight,
-      categorical,
-      group,
-    }
+    term.soft = querySoftTerm(criterion)
+    const { group, weight } = term.soft
     const family = families.get(group) ?? { sum: 0, max: 0 }
     family.sum += weight
     family.max = Math.max(family.max, weight)

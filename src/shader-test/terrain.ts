@@ -1,3 +1,5 @@
+import { BinaryReader } from './binaryReader.ts'
+
 export type Terrain = {
   pixels: Uint8ClampedArray
   width: number
@@ -55,14 +57,14 @@ export function packRg8Levels(
 // ECT1: magic, uint32 little-endian width/height, then packed RGBA data bytes.
 // Decode numeric data without canvas readback, color conversion or privacy noise.
 export function decodeTerrain(buffer: ArrayBuffer): Terrain {
-  const view = new DataView(buffer)
-  if (buffer.byteLength < 12 || view.getUint32(0) !== 0x45435431) throw new Error('Invalid terrain data header.')
-  const width = view.getUint32(4, true),
-    height = view.getUint32(8, true)
+  const reader = new BinaryReader(buffer)
+  if (!reader.has(12) || reader.u32(false) !== 0x45435431) throw new Error('Invalid terrain data header.')
+  const width = reader.u32()
+  const height = reader.u32()
   if (!width || !height || width > 16384 || height > 16384 || buffer.byteLength !== 12 + width * height * 4) {
     throw new Error('Invalid terrain data dimensions or length.')
   }
-  return { pixels: new Uint8ClampedArray(buffer, 12), width, height, stride: 4 }
+  return { pixels: new Uint8ClampedArray(buffer, reader.offset), width, height, stride: 4 }
 }
 
 // ECT2: big-endian magic 0x45435432, LE uint32 width/height/flags, then Zstd-compressed
@@ -78,36 +80,7 @@ export function decodeTerrainEct2Payload(width: number, height: number, flags: n
   const stride: 2 | 4 = hasCoast ? 4 : 2
   const pixels = new Uint8ClampedArray(count * stride)
   if (flags & 1) {
-    const prevRow = new Uint16Array(width)
-    const prevCoast = hasCoast ? new Uint8Array(width) : null
-    const coastOffset = count * 2
-    for (let y = 0; y < height; y++) {
-      const rowOff = y * width
-      let left = 32768
-      let leftCoast = 128
-      for (let x = 0; x < width; x++) {
-        const i = rowOff + x
-        const zz = (payload[i] << 8) | payload[count + i]
-        const signed = (zz >>> 1) ^ -(zz & 1)
-        const pred = y === 0 ? (x === 0 ? 32768 : left) : x === 0 ? prevRow[0] : (left + prevRow[x]) >> 1
-        const code = (pred + signed) & 0xffff
-        left = code
-        prevRow[x] = code
-        const o = i * stride
-        pixels[o] = code >> 8
-        pixels[o + 1] = code & 255
-        if (prevCoast) {
-          const czz = payload[coastOffset + i]
-          const cs = (czz >>> 1) ^ -(czz & 1)
-          const cpred = y === 0 ? (x === 0 ? 128 : leftCoast) : x === 0 ? prevCoast[0] : (leftCoast + prevCoast[x]) >> 1
-          const ccode = (cpred + cs) & 0xff
-          leftCoast = ccode
-          prevCoast[x] = ccode
-          pixels[o + 2] = ccode
-          pixels[o + 3] = 255
-        }
-      }
-    }
+    decodePredictedTerrain(width, height, stride, payload, pixels)
   } else if (hasCoast) {
     for (let i = 0; i < count; i++) {
       pixels[i * 4] = payload[i * 3]
@@ -121,18 +94,58 @@ export function decodeTerrainEct2Payload(width: number, height: number, flags: n
   return { pixels, width, height, stride, polarSmoothed: Boolean(flags & 2) }
 }
 
+function decodePredictedTerrain(
+  width: number,
+  height: number,
+  stride: 2 | 4,
+  payload: Uint8Array,
+  pixels: Uint8ClampedArray,
+) {
+  const count = width * height
+  const prevRow = new Uint16Array(width)
+  const prevCoast = stride === 4 ? new Uint8Array(width) : null
+  const coastOffset = count * 2
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * width
+    let left = 32768
+    let leftCoast = 128
+    for (let x = 0; x < width; x++) {
+      const i = rowOff + x
+      const zz = (payload[i] << 8) | payload[count + i]
+      const signed = (zz >>> 1) ^ -(zz & 1)
+      const pred = y === 0 ? (x === 0 ? 32768 : left) : x === 0 ? prevRow[0] : (left + prevRow[x]) >> 1
+      const code = (pred + signed) & 0xffff
+      left = code
+      prevRow[x] = code
+      const o = i * stride
+      pixels[o] = code >> 8
+      pixels[o + 1] = code & 255
+      if (prevCoast) {
+        const czz = payload[coastOffset + i]
+        const cs = (czz >>> 1) ^ -(czz & 1)
+        const cpred = y === 0 ? (x === 0 ? 128 : leftCoast) : x === 0 ? prevCoast[0] : (leftCoast + prevCoast[x]) >> 1
+        const ccode = (cpred + cs) & 0xff
+        leftCoast = ccode
+        prevCoast[x] = ccode
+        pixels[o + 2] = ccode
+        pixels[o + 3] = 255
+      }
+    }
+  }
+}
+
 export async function decodeTerrainEct2(
   buffer: ArrayBuffer,
   decodeEct2Wasm: TerrainEct2WasmDecoder,
   signal?: AbortSignal,
 ): Promise<Terrain> {
-  const view = new DataView(buffer)
-  if (buffer.byteLength < 16 || view.getUint32(0) !== 0x45435432) throw new Error('Invalid ECT2 terrain header.')
-  const width = view.getUint32(4, true),
-    height = view.getUint32(8, true),
-    flags = view.getUint32(12, true)
+  const reader = new BinaryReader(buffer)
+  if (!reader.has(16) || reader.u32(false) !== 0x45435432) throw new Error('Invalid ECT2 terrain header.')
+  const width = reader.u32()
+  const height = reader.u32()
+  const flags = reader.u32()
   if (!width || !height || width > 16384 || height > 16384) throw new Error('Invalid ECT2 terrain dimensions.')
-  const pixels = await decodeEct2Wasm(buffer.slice(16), width, height, flags, signal)
+  const pixels = await decodeEct2Wasm(buffer.slice(reader.offset), width, height, flags, signal)
   const stride: 2 | 4 = flags & 4 ? 4 : 2
   return { pixels, width, height, stride, polarSmoothed: Boolean(flags & 2) }
 }
@@ -251,23 +264,43 @@ function downsampleTerrainLevel(
       }
     }
   } else {
-    for (let y = 0; y < h; y++)
-      for (let x = 0; x < w; x++) {
-        let sum = 0,
-          coastSum = 0,
-          count = 0
-        for (let sy = Math.floor((y * height) / h); sy < Math.floor(((y + 1) * height) / h); sy++) {
-          for (let sx = Math.floor((x * width) / w); sx < Math.floor(((x + 1) * width) / w); sx++) {
-            sum += values[sy * width + sx]
-            if (hasCoast) coastSum += coast[sy * width + sx]
-            count++
-          }
-        }
-        next[y * w + x] = sum / count
-        if (hasCoast) nextCoast[y * w + x] = coastSum / count
-      }
+    downsamplePartialBlocks(values, coast, width, height, next, nextCoast, w, h, hasCoast)
   }
   return { values: next, coast: nextCoast, width: w, height: h }
+}
+
+function downsamplePartialBlocks(
+  values: Float32Array,
+  coast: Float32Array,
+  width: number,
+  height: number,
+  next: Float32Array,
+  nextCoast: Float32Array,
+  columns: number,
+  rows: number,
+  hasCoast: boolean,
+) {
+  for (let y = 0; y < rows; y++) {
+    const y0 = Math.floor((y * height) / rows)
+    const y1 = Math.floor(((y + 1) * height) / rows)
+    const offset = y * columns
+    for (let x = 0; x < columns; x++) {
+      const x0 = Math.floor((x * width) / columns)
+      const x1 = Math.floor(((x + 1) * width) / columns)
+      const count = (y1 - y0) * (x1 - x0)
+      let sum = 0
+      let coastSum = 0
+      for (let sy = y0; sy < y1; sy++) {
+        const row = sy * width
+        for (let sx = x0; sx < x1; sx++) {
+          sum += values[row + sx]
+          coastSum = hasCoast ? coastSum + coast[row + sx] : coastSum
+        }
+      }
+      next[offset + x] = sum / count
+      if (hasCoast) nextCoast[offset + x] = coastSum / count
+    }
+  }
 }
 
 function initTerrainBaseLevel(terrain: Terrain, isotropicPoles: boolean) {

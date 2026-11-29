@@ -331,21 +331,25 @@ function preparePickGeometry(
   const blocks: PickBlock[] = []
   for (let y = 0; y < mesh.rows; y += 8)
     for (let x = 0; x < mesh.columns; x += 8) {
-      const endX = Math.min(x + 8, mesh.columns),
-        endY = Math.min(y + 8, mesh.rows)
-      const min: Vec3 = [Infinity, Infinity, Infinity],
-        max: Vec3 = [-Infinity, -Infinity, -Infinity]
-      for (let row = y; row <= endY; row++)
-        for (let col = x; col <= endX; col++) {
-          const vertex = vertices[row * (mesh.columns + 1) + col]
-          for (let axis = 0; axis < 3; axis++) {
-            min[axis] = Math.min(min[axis], vertex[axis])
-            max[axis] = Math.max(max[axis], vertex[axis])
-          }
-        }
-      blocks.push({ x, y, endX, endY, min, max })
+      blocks.push(pickBlockBounds(vertices, mesh.columns, mesh.rows, x, y))
     }
   return { vertices, blocks }
+}
+
+function pickBlockBounds(vertices: Vec3[], columns: number, rows: number, x: number, y: number): PickBlock {
+  const endX = Math.min(x + 8, columns),
+    endY = Math.min(y + 8, rows)
+  const min: Vec3 = [Infinity, Infinity, Infinity],
+    max: Vec3 = [-Infinity, -Infinity, -Infinity]
+  for (let row = y; row <= endY; row++)
+    for (let col = x; col <= endX; col++) {
+      const vertex = vertices[row * (columns + 1) + col]
+      for (let axis = 0; axis < 3; axis++) {
+        min[axis] = Math.min(min[axis], vertex[axis])
+        max[axis] = Math.max(max[axis], vertex[axis])
+      }
+    }
+  return { x, y, endX, endY, min, max }
 }
 
 function intersectsBlock(block: PickBlock, eye: Vec3, direction: Vec3, nearest: number) {
@@ -410,49 +414,50 @@ export function pickSurface(
   let result: Selection | null = null
   for (const block of blocks) {
     if (!intersectsBlock(block, eye, direction, nearest)) continue
-    for (let row = block.y; row < block.endY; row++)
-      for (let col = block.x; col < block.endX; col++)
-        for (let triangle = 0; triangle < 2; triangle++) {
-          const i = (row * mesh.columns + col) * 6 + triangle * 3
-          const ia = mesh.indices[i],
-            ib = mesh.indices[i + 1],
-            ic = mesh.indices[i + 2]
-          const a = vertices[ia],
-            edge1 = sub(vertices[ib], a),
-            edge2 = sub(vertices[ic], a)
-          const h = cross(direction, edge2),
-            det = dot(edge1, h)
-          if (Math.abs(det) < 1e-10) continue
-          // Include shared edges despite roundoff, especially the longitude seam.
-          // Otherwise a center ray can miss the near side and select the far side.
-          const s = sub(eye, a),
-            rawU = dot(s, h) / det
-          if (rawU < -1e-9 || rawU > 1 + 1e-9) continue
-          const q = cross(s, edge1),
-            rawV = dot(direction, q) / det
-          if (rawV < -1e-9 || rawU + rawV > 1 + 1e-9) continue
-          const u = Math.max(0, Math.min(1, rawU)),
-            v = Math.max(0, Math.min(1 - u, rawV))
-          const distance = dot(edge2, q) / det
-          if (distance <= 0 || distance >= nearest) continue
-          nearest = distance
-          const interpolate = (offset: number) =>
-            mesh.uv[ia * 2 + offset] * (1 - u - v) + mesh.uv[ib * 2 + offset] * u + mesh.uv[ic * 2 + offset] * v
-          const normal = (index: number): Vec3 => {
-            const lon = (mesh.uv[index * 2] - 0.5) * Math.PI * 2,
-              lat = (mesh.uv[index * 2 + 1] - 0.5) * Math.PI
-            const cos = Math.abs(lat) === Math.PI / 2 ? 0 : Math.cos(lat)
-            return [cos * Math.sin(lon), Math.sin(lat), cos * Math.cos(lon)]
-          }
-          const na = normal(ia),
-            nb = normal(ib),
-            nc = normal(ic)
-          const geodetic = na.map((value, index) => value * (1 - u - v) + nb[index] * u + nc[index] * v) as Vec3
-          result = {
-            ...geographicCoordinates([interpolate(0), interpolate(1)], geodetic, morph),
-            position: eye.map((value, index) => value + direction[index] * distance) as Vec3,
-          }
+    for (let row = block.y; row < block.endY; row++) {
+      const offset = row * mesh.columns
+      const end = (offset + block.endX) * 6
+      for (let i = (offset + block.x) * 6; i < end; i += 3) {
+        const ia = mesh.indices[i],
+          ib = mesh.indices[i + 1],
+          ic = mesh.indices[i + 2]
+        const a = vertices[ia],
+          edge1 = sub(vertices[ib], a),
+          edge2 = sub(vertices[ic], a)
+        const h = cross(direction, edge2),
+          det = dot(edge1, h)
+        if (Math.abs(det) < 1e-10) continue
+        // Include shared edges despite roundoff, especially the longitude seam.
+        // Otherwise a center ray can miss the near side and select the far side.
+        const s = sub(eye, a),
+          rawU = dot(s, h) / det
+        if (rawU < -1e-9 || rawU > 1 + 1e-9) continue
+        const q = cross(s, edge1),
+          rawV = dot(direction, q) / det
+        if (rawV < -1e-9 || rawU + rawV > 1 + 1e-9) continue
+        const u = Math.max(0, Math.min(1, rawU)),
+          v = Math.max(0, Math.min(1 - u, rawV))
+        const distance = dot(edge2, q) / det
+        if (distance <= 0 || distance >= nearest) continue
+        nearest = distance
+        const interpolate = (offset: number) =>
+          mesh.uv[ia * 2 + offset] * (1 - u - v) + mesh.uv[ib * 2 + offset] * u + mesh.uv[ic * 2 + offset] * v
+        const normal = (index: number): Vec3 => {
+          const lon = (mesh.uv[index * 2] - 0.5) * Math.PI * 2,
+            lat = (mesh.uv[index * 2 + 1] - 0.5) * Math.PI
+          const cos = Math.abs(lat) === Math.PI / 2 ? 0 : Math.cos(lat)
+          return [cos * Math.sin(lon), Math.sin(lat), cos * Math.cos(lon)]
         }
+        const na = normal(ia),
+          nb = normal(ib),
+          nc = normal(ic)
+        const geodetic = na.map((value, index) => value * (1 - u - v) + nb[index] * u + nc[index] * v) as Vec3
+        result = {
+          ...geographicCoordinates([interpolate(0), interpolate(1)], geodetic, morph),
+          position: eye.map((value, index) => value + direction[index] * distance) as Vec3,
+        }
+      }
+    }
   }
   return result
 }

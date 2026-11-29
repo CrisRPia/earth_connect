@@ -75,13 +75,38 @@ def all_pack_keys() -> list[str]:
     return keys
 
 
+def _read_tile_records(
+    data: bytes,
+    idx_start: int,
+    tile_cnt: int,
+) -> tuple[list[tuple[int, int, int, int, int, int, int, bytes]], dict[int, int], int]:
+    records: list[tuple[int, int, int, int, int, int, int, bytes]] = []
+    deep_by_kind: dict[int, int] = {}
+    max_lvl = 0
+
+    for i in range(tile_cnt):
+        key, off, ln, meta, aux = struct.unpack_from("<IIIII", data, idx_start + i * 20)
+        kind = (key >> 24) & 0xFF
+        lvl = (key >> 20) & 0xF
+        ty = (key >> 10) & 0x3FF
+        tx = key & 0x3FF
+        obu = data[off : off + ln]
+        if len(obu) != ln:
+            raise ValueError(f"Truncated tile key={key:#x}: got {len(obu)} expected {ln}")
+        if lvl > deep_by_kind.get(kind, -1):
+            deep_by_kind[kind] = lvl
+        if lvl > max_lvl:
+            max_lvl = lvl
+        records.append((key, kind, lvl, tx, ty, meta, aux, obu))
+
+    return records, deep_by_kind, max_lvl
+
+
 def repack_ecv3_hilbert(data: bytes) -> bytes | None:
     if len(data) < 32:
         raise ValueError(f"Truncated ECV3 file ({len(data)} bytes)")
     hdr_fields = struct.unpack_from("<4sIHHHHHHHHII", data, 0)
-    magic, ver, body_id, pack_id, ts, gut, bc, br, lc, tpl_cnt, tile_cnt, reserved = (
-        hdr_fields
-    )
+    magic, ver, body_id, pack_id, ts, gut, bc, br, lc, tpl_cnt, tile_cnt, reserved = hdr_fields
     if magic != ECV3_MAGIC or ver != ECV3_VERSION:
         raise ValueError(f"Bad ECV3 header: {magic!r} v{ver}")
     if reserved == ECV3_LAYOUT_HILBERT:
@@ -98,28 +123,8 @@ def repack_ecv3_hilbert(data: bytes) -> bytes | None:
     if idx_end > len(data):
         raise ValueError(f"Index extends past EOF ({idx_end} > {len(data)})")
 
-    records: list[tuple[int, int, int, int, int, int, int, bytes]] = []
-    deep_by_kind: dict[int, int] = {}
-    max_lvl = 0
+    records, deep_by_kind, max_lvl = _read_tile_records(data, idx_start, tile_cnt)
     orig_hash = hashlib.sha256()
-
-    for i in range(tile_cnt):
-        key, off, ln, meta, aux = struct.unpack_from("<IIIII", data, idx_start + i * 20)
-        kind = (key >> 24) & 0xFF
-        lvl = (key >> 20) & 0xF
-        ty = (key >> 10) & 0x3FF
-        tx = key & 0x3FF
-        obu = data[off : off + ln]
-        if len(obu) != ln:
-            raise ValueError(
-                f"Truncated tile key={key:#x}: got {len(obu)} expected {ln}"
-            )
-        if lvl > deep_by_kind.get(kind, -1):
-            deep_by_kind[kind] = lvl
-        if lvl > max_lvl:
-            max_lvl = lvl
-        records.append((key, kind, lvl, tx, ty, meta, aux, obu))
-
     for rec in sorted(records, key=lambda r: r[0]):
         orig_hash.update(struct.pack("<IIII", rec[0], len(rec[7]), rec[5], rec[6]))
         orig_hash.update(rec[7])
@@ -214,9 +219,7 @@ def http_req(
 def process_key(key: str, base_url: str, token: str) -> tuple[str, str, int]:
     url = f"{base_url.rstrip('/')}/{key}"
     # Fast 32-byte header check so already-repacked files skip downloading MBs.
-    status, head32 = http_req(
-        url, token, method="GET", extra_headers={"Range": "bytes=0-31"}
-    )
+    status, head32 = http_req(url, token, method="GET", extra_headers={"Range": "bytes=0-31"})
     if status == 404:
         return key, "missing", 0
     if len(head32) == 32:
@@ -265,10 +268,7 @@ def main() -> int:
     )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
-        futs = {
-            ex.submit(process_key, k, args.upload_url, args.upload_token): k
-            for k in keys
-        }
+        futs = {ex.submit(process_key, k, args.upload_url, args.upload_token): k for k in keys}
         for fut in concurrent.futures.as_completed(futs):
             k = futs[fut]
             try:

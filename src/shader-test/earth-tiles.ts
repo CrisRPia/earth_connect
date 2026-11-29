@@ -6,10 +6,10 @@ import {
   Ecv3TileCacheBase,
   uploadEcv3TileLayer,
   type Ecv3BodyState,
-  type Ecv3TileJob,
+  type Ecv3TileLoupe,
 } from './ecv3-tile-cache.ts'
-import { cameraBasis, equalEarthInverse, FOV, type Camera, type Vec3 } from './geometry.ts'
-import { intersectUnitSphere, VIRTUAL_TILE_INNER, VIRTUAL_TILE_SIZE } from './virtual-tiles.ts'
+import { cameraBasis, equalEarthInverse, type Camera } from './geometry.ts'
+import { intersectUnitSphere, VIRTUAL_TILE_SIZE, type TileVec3 } from './virtual-tiles.ts'
 
 const EARTH_RADIUS_M = 6_371_008.8
 const EARTH_TILE_PACKS = 512 // 16 latitude bands x 32 longitude blocks (11.25° x 11.25° squares)
@@ -169,193 +169,16 @@ export class EarthTileCache extends Ecv3TileCacheBase<'earth'> {
    * intersect the current camera (and optional loupe), lazily load visible 11.25°×11.25° packs,
    * and stream tiles with orbital prewarming + settled full-depth zoom-cone prefetching.
    */
-  updateView(
-    camera: Camera,
-    morph: number,
-    metresPerPixel: number,
-    loupe?: { lon: number; lat: number; zoom: number } | null,
-  ) {
+  updateView(camera: Camera, morph: number, metresPerPixel: number, loupe?: Ecv3TileLoupe | null) {
     if (!this.packsAttached || this.destroyed) return
-    this.pausedForFlight = false
-    const state = this.bodies.earth
-    const l0TexelM = (2 * Math.PI * EARTH_RADIUS_M) / (EARTH_TILE_BASE_COLS * VIRTUAL_TILE_INNER) // ~2461 m/px
-    const entryThreshold = l0TexelM * 2.75 // ~6770 m/px (matches shader tileMip 1.45 fade-in)
-    const prewarmThreshold = l0TexelM * 3.8 // ~9350 m/px (warms L0 packs before fade-in)
-
     const { right, up, back, eye } = cameraBasis(camera)
-    let panSpeed = 0
-    let velX = 0
-    let velY = 0
-    let velZ = 0
-    if (state.lastEye) {
-      velX = eye[0] - state.lastEye[0]
-      velY = eye[1] - state.lastEye[1]
-      velZ = eye[2] - state.lastEye[2]
-      panSpeed = Math.hypot(velX, velY, velZ)
-    }
-    const zoomRatio = Number.isFinite(state.lastMpp) && metresPerPixel > 0 ? state.lastMpp / metresPerPixel : 1
-    const cameraMoved = state.lastEye === null || panSpeed > 1e-4 || Math.abs(zoomRatio - 1) > 0.015
-    this.scheduleConePrefetch(cameraMoved)
-    state.lastEye = [eye[0], eye[1], eye[2]]
-    state.lastMpp = metresPerPixel
-
-    const loupeMpp = loupe ? metresPerPixel / Math.max(1, loupe.zoom) : Infinity
-    if (Math.min(metresPerPixel, loupeMpp) > prewarmThreshold) {
-      this.pendingQueue.length = 0
-      this.activeDemand.clear()
-      this.pruneStaleReadyUploads()
-      if (this.coneSettled) {
-        const centerHit = intersectEarth(eye, right, up, back, 0, 0, morph)
-        if (centerHit) this.prefetchZoomCone('earth', centerHit.lon, centerHit.lat, 0)
-      }
-      return
-    }
-
-    const tanHalf = Math.tan(FOV / 2)
-    const frame = ++this.frameCounter
-    const desiredAlbedo = new Map<number, Ecv3TileJob<'earth'>>()
-    const desiredNormal = new Map<number, Ecv3TileJob<'earth'>>()
-    let maxRequestedLevel = 0
-    let onscreenTargetMissing = 0
-
-    const isZoomingIn = zoomRatio > 1.02
-    const isFastZooming = zoomRatio > 1.08 || zoomRatio < 0.92
-    const zoomSuppressing = this.updateZoomSettle(performance.now(), isFastZooming)
-
-    const requestPoint = (
-      lon: number,
-      lat: number,
-      mpp: number,
-      distSq: number,
-      halo: number,
-      prioBias = 0,
-      maxLevelCap = LEVEL_COUNT - 1,
-      includeParent = false,
-      onscreen = false,
-    ) => {
-      if (mpp > prewarmThreshold) return
-      const u = (((lon / (2 * Math.PI) + 0.5) % 1) + 1) % 1
-      const v = Math.max(0, Math.min(0.999999, 0.5 - lat / Math.PI))
-      const rawLevel = mpp > entryThreshold ? 0 : Math.ceil(Math.log2(l0TexelM / Math.max(mpp, 1)) + 0.55)
-      const targetLevel = Math.max(0, Math.min(maxLevelCap, rawLevel))
-      if (prioBias === 0 && targetLevel > maxRequestedLevel) maxRequestedLevel = targetLevel
-
-      const levelSpecs: [number, number][] = [[0, -10]]
-      if (targetLevel >= 1) levelSpecs.push([targetLevel, 0])
-      if (includeParent && targetLevel >= 2) levelSpecs.push([targetLevel - 1, 6])
-
-      for (const [level, levelBias] of levelSpecs) {
-        const cols = EARTH_TILE_BASE_COLS << level
-        const rows = EARTH_TILE_BASE_ROWS << level
-        const cx = Math.floor(u * cols) % cols
-        const cy = Math.max(0, Math.min(rows - 1, Math.floor(v * rows)))
-        const radius = level === targetLevel ? halo : 0
-        const isPrimary = onscreen && prioBias === 0 && (level === 0 || level === targetLevel)
-        for (let dy = -radius; dy <= radius; dy++) {
-          const ty = cy + dy
-          if (ty < 0 || ty >= rows) continue
-          for (let dx = -radius; dx <= radius; dx++) {
-            const tx = (cx + dx + cols) % cols
-            const basePrio = prioBias + levelBias + distSq + (dx * dx + dy * dy) * 0.35
-            if (this.enqueueDesiredTile('earth', desiredAlbedo, desiredNormal, 0, level, tx, ty, basePrio, isPrimary)) {
-              onscreenTargetMissing++
-            }
-            if (
-              this.enqueueDesiredTile(
-                'earth',
-                desiredAlbedo,
-                desiredNormal,
-                1,
-                level,
-                tx,
-                ty,
-                basePrio + 0.4,
-                isPrimary,
-              )
-            ) {
-              onscreenTargetMissing++
-            }
-          }
-        }
-      }
-    }
-
-    if (metresPerPixel <= prewarmThreshold) {
-      const prewarmOnly = metresPerPixel > entryThreshold
-      const gridN = prewarmOnly ? 5 : 15
-      const extent = prewarmOnly ? 0.65 : 1.24
-      const offscreenRays: { lon: number; lat: number; effectiveMpp: number; prio: number }[] = []
-      const onscreenRays: { lon: number; lat: number; effectiveMpp: number; prio: number }[] = []
-      for (let gy = 0; gy < gridN; gy++) {
-        const ndcY = ((gy / (gridN - 1)) * 2 - 1) * extent
-        for (let gx = 0; gx < gridN; gx++) {
-          const ndcX = ((gx / (gridN - 1)) * 2 - 1) * extent
-          const hit = intersectEarth(eye, right, up, back, ndcX * tanHalf * camera.aspect, ndcY * tanHalf, morph)
-          if (!hit) continue
-          const effectiveMpp = metresPerPixel / Math.max(0.45, hit.cosIncidence)
-          const isOffscreen = Math.abs(ndcX) > 1.02 || Math.abs(ndcY) > 1.02
-          if (isOffscreen) {
-            offscreenRays.push({ lon: hit.lon, lat: hit.lat, effectiveMpp, prio: ndcX * ndcX + ndcY * ndcY + 4.0 })
-          } else {
-            onscreenRays.push({ lon: hit.lon, lat: hit.lat, effectiveMpp, prio: ndcX * ndcX + ndcY * ndcY })
-            requestPoint(
-              hit.lon,
-              hit.lat,
-              effectiveMpp,
-              ndcX * ndcX + ndcY * ndcY,
-              0,
-              prewarmOnly ? 80 : 0,
-              prewarmOnly ? 0 : LEVEL_COUNT - 1,
-              false,
-              true,
-            )
-          }
-        }
-      }
-
-      if (!prewarmOnly && !zoomSuppressing && onscreenTargetMissing === 0) {
-        for (const r of onscreenRays) {
-          requestPoint(r.lon, r.lat, r.effectiveMpp, r.prio, 0, 20, LEVEL_COUNT - 1, true, false)
-        }
-        for (const r of offscreenRays) {
-          requestPoint(r.lon, r.lat, r.effectiveMpp, r.prio, 0, 40, LEVEL_COUNT - 1, false, false)
-        }
-        if (morph >= 0.5 && panSpeed > 0.0004) {
-          const lookAhead = Math.min(18, 0.35 / Math.max(panSpeed, 0.001))
-          const predEye: Vec3 = [eye[0] + velX * lookAhead, eye[1] + velY * lookAhead, eye[2] + velZ * lookAhead]
-          const hit = intersectUnitSphere(predEye, right, up, back, 0, 0)
-          if (hit) requestPoint(hit.lon, hit.lat, metresPerPixel, 0.25, 1, 90, LEVEL_COUNT - 1, false, false)
-        }
-        if (isZoomingIn || !cameraMoved) {
-          const centerHit = intersectEarth(eye, right, up, back, 0, 0, morph)
-          if (centerHit) {
-            requestPoint(
-              centerHit.lon,
-              centerHit.lat,
-              metresPerPixel * 0.48,
-              0,
-              0,
-              isZoomingIn ? 75 : 115,
-              LEVEL_COUNT - 1,
-              false,
-              false,
-            )
-            if (this.coneSettled && maxRequestedLevel < LEVEL_COUNT - 1) {
-              this.prefetchZoomCone('earth', centerHit.lon, centerHit.lat, maxRequestedLevel + 1)
-            }
-          }
-        }
-      } else if (prewarmOnly && this.coneSettled && onscreenTargetMissing === 0) {
-        const centerHit = intersectEarth(eye, right, up, back, 0, 0, morph)
-        if (centerHit) this.prefetchZoomCone('earth', centerHit.lon, centerHit.lat, 1)
-      }
-    }
-
-    if (loupe && loupeMpp <= entryThreshold) {
-      requestPoint(loupe.lon, loupe.lat, loupeMpp, -2, 1, 0, LEVEL_COUNT - 1, false, true)
-    }
-
-    this.commitViewDemand('earth', desiredAlbedo, desiredNormal, maxRequestedLevel, zoomSuppressing, frame)
+    this.updateTileView(
+      'earth',
+      { eye, right, up, back, aspect: camera.aspect, intersect: intersectEarth, morph, planetary: false },
+      EARTH_RADIUS_M,
+      metresPerPixel,
+      loupe,
+    )
   }
 
   destroy() {
@@ -372,10 +195,10 @@ export class EarthTileCache extends Ecv3TileCacheBase<'earth'> {
 }
 
 function intersectEarth(
-  eye: Vec3,
-  right: Vec3,
-  up: Vec3,
-  back: Vec3,
+  eye: TileVec3,
+  right: TileVec3,
+  up: TileVec3,
+  back: TileVec3,
   sx: number,
   sy: number,
   morph: number,

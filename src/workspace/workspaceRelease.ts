@@ -1,4 +1,7 @@
+import type { DBSchema, IDBPDatabase } from 'idb'
+import * as v from 'valibot'
 import { raceAbort } from '../shader-test/gpu.ts'
+import { openWorkspaceDatabase } from './openWorkspaceDatabase.ts'
 import { workspaceAssets, type WorkspaceAssets } from './workspaceAssets.ts'
 
 const manifestUrl = 'https://earth-connect-assets.pages.dev/manifest.json'
@@ -32,135 +35,135 @@ type Asset = { key: string; bytes: number; sha256: string; contentType: string }
 type Release = { etag: string | null; files: Record<string, Asset>; bytes: number }
 export type DownloadProgress = { downloaded: number; total: number; fallback: boolean }
 
-function parseRelease(value: unknown, etag: string | null): Release {
-  if (!value || typeof value !== 'object') throw new Error('Invalid Earth data release.')
-  const { format, runtimeFileCount, runtimeBytes, scoreManifest, assets } = value as {
-    format?: unknown
-    runtimeFileCount?: unknown
-    runtimeBytes?: unknown
-    scoreManifest?: Partial<Asset>
-    assets?: Record<string, unknown>
-  }
+const objectSchema = v.custom<Record<string, unknown>>(value => Boolean(value) && typeof value === 'object')
+const releaseSchema = v.object({
+  format: v.literal('earth-connect-assets-v1'),
+  assets: objectSchema,
+  scoreManifest: v.optional(v.unknown()),
+  runtimeFileCount: v.optional(v.unknown()),
+  runtimeBytes: v.optional(v.unknown()),
+})
+const assetBytes = v.pipe(v.number(), v.safeInteger(), v.minValue(1))
+const assetHash = v.pipe(v.string(), v.regex(hashPattern))
+const scoreAssetSchema = v.object({ key: v.string(), sha256: assetHash, bytes: assetBytes })
+const assetMetadataSchema = v.object({
+  key: v.optional(v.unknown()),
+  sha256: assetHash,
+  bytes: assetBytes,
+  contentType: v.string(),
+})
+
+function parseReleaseAsset(path: string, value: unknown, ignored: boolean): Asset {
   if (
-    format !== 'earth-connect-assets-v1' ||
-    !assets ||
-    typeof assets !== 'object' ||
-    !renderPaths.every(path => Object.hasOwn(assets, path)) ||
-    !Object.hasOwn(assets, scorePath)
+    !ignored &&
+    !renderPaths.includes(path) &&
+    !optionalRenderPaths.has(path) &&
+    path !== scorePath &&
+    !/^compute-data\/world\/chunk-\d+\.zst$/.test(path)
+  ) {
+    throw new Error(`Unexpected Earth data file ${path}.`)
+  }
+  if (!v.is(assetMetadataSchema, value)) throw new Error(`Invalid Earth data metadata for ${path}.`)
+  const { sha256, bytes, contentType } = value
+  const dot = path.lastIndexOf('.')
+  const prefix = path.startsWith(world) ? '' : 'assets/'
+  const key = `${prefix}${path.slice(0, dot)}-${sha256}${path.slice(dot)}`
+  if (value.key !== key) throw new Error(`Invalid Earth data URL for ${path}.`)
+  return { key, bytes, sha256, contentType }
+}
+
+function parseRelease(value: unknown, etag: string | null): Release {
+  if (!v.is(objectSchema, value)) throw new Error('Invalid Earth data release.')
+  if (
+    !v.is(releaseSchema, value) ||
+    !renderPaths.every(path => Object.hasOwn(value.assets, path)) ||
+    !Object.hasOwn(value.assets, scorePath)
   ) {
     throw new Error('The Earth data release is missing required files.')
   }
+  const { assets, scoreManifest, runtimeFileCount, runtimeBytes } = value
   const files: Record<string, Asset> = Object.create(null)
+  const entries = Object.entries(assets)
   let bytes = 0
-  let manifestFiles = 0
   let manifestBytes = 0
-  for (const [path, value] of Object.entries(assets)) {
-    const item = value as Partial<Asset> | undefined
+  for (const [path, item] of entries) {
     const ignored = ignoredPaths.has(path)
-    if (
-      !ignored &&
-      !renderPaths.includes(path) &&
-      !optionalRenderPaths.has(path) &&
-      path !== scorePath &&
-      !/^compute-data\/world\/chunk-\d+\.zst$/.test(path)
-    ) {
-      throw new Error(`Unexpected Earth data file ${path}.`)
-    }
-    if (
-      !item ||
-      typeof item.sha256 !== 'string' ||
-      !hashPattern.test(item.sha256) ||
-      typeof item.bytes !== 'number' ||
-      !Number.isSafeInteger(item.bytes) ||
-      item.bytes <= 0 ||
-      typeof item.contentType !== 'string'
-    ) {
-      throw new Error(`Invalid Earth data metadata for ${path}.`)
-    }
-    const dot = path.lastIndexOf('.')
-    const prefix = path.startsWith(world) ? '' : 'assets/'
-    if (item.key !== `${prefix}${path.slice(0, dot)}-${item.sha256}${path.slice(dot)}`) {
-      throw new Error(`Invalid Earth data URL for ${path}.`)
-    }
-    manifestFiles++
-    manifestBytes += item.bytes
+    const asset = parseReleaseAsset(path, item, ignored)
+    manifestBytes += asset.bytes
     if (!ignored) {
-      files[path] = { key: item.key, bytes: item.bytes, sha256: item.sha256, contentType: item.contentType }
-      bytes += item.bytes
+      files[path] = asset
+      bytes += asset.bytes
     }
   }
+  const score = files[scorePath]
   if (
-    scoreManifest?.key !== files[scorePath].key ||
-    scoreManifest.sha256 !== files[scorePath].sha256 ||
-    scoreManifest.bytes !== files[scorePath].bytes
+    !v.is(scoreAssetSchema, scoreManifest) ||
+    scoreManifest.key !== score.key ||
+    scoreManifest.sha256 !== score.sha256 ||
+    scoreManifest.bytes !== score.bytes
   ) {
     throw new Error('The Earth scoring manifest does not match the release.')
   }
-  if (manifestFiles !== runtimeFileCount || manifestBytes !== runtimeBytes || !Number.isSafeInteger(manifestBytes)) {
+  if (entries.length !== runtimeFileCount || manifestBytes !== runtimeBytes || !Number.isSafeInteger(manifestBytes)) {
     throw new Error('The Earth data release has inconsistent file totals.')
   }
   return { etag, files, bytes }
 }
 
+interface ReleaseDatabase extends DBSchema {
+  files: { key: string; value: Blob }
+  releases: { key: string; value: Release }
+}
+
+type ReleaseCache = IDBPDatabase<ReleaseDatabase>
+type CacheStore = 'files' | 'releases'
+
 function openCache() {
-  return new Promise<IDBDatabase | undefined>(resolve => {
-    try {
-      let blocked = false
-      const request = indexedDB.open('earth-connect-release-data', 1)
-      request.onupgradeneeded = () => {
-        request.result.createObjectStore('files')
-        request.result.createObjectStore('releases')
-      }
-      request.onsuccess = () => {
-        const database = request.result
-        database.onversionchange = () => database.close()
-        if (blocked) database.close()
-        else resolve(database)
-      }
-      request.onerror = () => resolve(undefined)
-      request.onblocked = () => {
-        blocked = true
-        resolve(undefined)
-      }
-    } catch {
-      resolve(undefined)
-    }
+  return openWorkspaceDatabase<ReleaseDatabase>('earth-connect-release-data', db => {
+    db.createObjectStore('files')
+    db.createObjectStore('releases')
   })
 }
 
-function accessCache<T>(db: IDBDatabase | undefined, store: 'files' | 'releases', key: string, value?: T) {
-  return new Promise<T | undefined>(resolve => {
-    try {
-      if (!db) return resolve(undefined)
-      const transaction = db.transaction(store, value === undefined ? 'readonly' : 'readwrite')
-      const objects = transaction.objectStore(store)
-      const request = value === undefined ? objects.get(key) : objects.put(value, key)
-      transaction.oncomplete = () => resolve(value ?? request.result)
-      transaction.onerror = transaction.onabort = () => resolve(undefined)
-    } catch {
-      resolve(undefined)
-    }
-  })
+async function readCache<Store extends CacheStore>(db: ReleaseCache | undefined, store: Store, key: string) {
+  try {
+    if (!db) return undefined
+    const tx = db.transaction(store)
+    const [value] = await Promise.all([tx.store.get(key), tx.done])
+    return value
+  } catch {
+    return undefined
+  }
 }
 
-function pruneCache(db: IDBDatabase, release: Release) {
+async function writeCache<Store extends CacheStore>(
+  db: ReleaseCache | undefined,
+  store: Store,
+  key: string,
+  value: ReleaseDatabase[Store]['value'],
+) {
+  try {
+    if (!db) return false
+    await db.put(store, value, key)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function pruneCache(db: ReleaseCache, release: Release) {
   const keep = new Set(Object.values(release.files).map(asset => asset.sha256))
-  return new Promise<void>(resolve => {
-    try {
-      const transaction = db.transaction('files', 'readwrite')
-      const files = transaction.objectStore('files')
-      const keys = files.openKeyCursor()
-      keys.onsuccess = () => {
-        const cursor = keys.result
-        if (!cursor) return
-        if (!keep.has(String(cursor.key))) files.delete(cursor.key)
-        cursor.continue()
+  try {
+    const tx = db.transaction('files', 'readwrite')
+    async function prune() {
+      for (let cursor = await tx.store.openKeyCursor(); cursor; cursor = await cursor.continue()) {
+        if (!keep.has(String(cursor.key))) await tx.store.delete(cursor.key)
       }
-      transaction.oncomplete = transaction.onerror = transaction.onabort = () => resolve()
-    } catch {
-      resolve()
     }
-  })
+    await Promise.all([prune(), tx.done])
+  } catch {
+    // Cache maintenance is best-effort.
+  }
 }
 
 async function downloadBytes(asset: Asset, signal: AbortSignal, count: (bytes: number) => void) {
@@ -301,26 +304,22 @@ type ReleaseOptions = {
   onAssets?: (assets: WorkspaceAssets) => void
 }
 
-function readCachedBlobs(db: IDBDatabase | undefined, entries: readonly (readonly [string, Asset])[]) {
-  return new Promise<Map<string, Blob>>(resolve => {
-    const found = new Map<string, Blob>()
-    if (!db || !entries.length) return resolve(found)
-    try {
-      const transaction = db.transaction('files', 'readonly')
-      const store = transaction.objectStore('files')
-      for (const [path, asset] of entries) {
-        const request = store.get(asset.sha256)
-        request.onsuccess = () => {
-          const blob = request.result
-          if (blob instanceof Blob && blob.size === asset.bytes) found.set(path, blob)
-        }
-      }
-      transaction.oncomplete = () => resolve(found)
-      transaction.onerror = transaction.onabort = () => resolve(found)
-    } catch {
-      resolve(found)
-    }
-  })
+type ReleaseEntry = readonly [string, Asset]
+
+async function readCachedBlobs(db: ReleaseCache | undefined, entries: readonly ReleaseEntry[]) {
+  const found = new Map<string, Blob>()
+  if (!db || !entries.length) return found
+  try {
+    const tx = db.transaction('files')
+    const reads = entries.map(async ([path, asset]) => {
+      const blob = await tx.store.get(asset.sha256)
+      if (blob instanceof Blob && blob.size === asset.bytes) found.set(path, blob)
+    })
+    await Promise.all([...reads, tx.done])
+  } catch {
+    // Keep any blobs that were read before the transaction failed.
+  }
+  return found
 }
 
 const downloadConcurrency = 8
@@ -342,6 +341,10 @@ function orderedPaths(files: Record<string, Asset>) {
   ].filter(path => Object.hasOwn(files, path))
   const chunks = Object.keys(files).filter(path => !priority.includes(path) && !ignoredPaths.has(path))
   return [...priority, ...chunks]
+}
+
+function releaseEntries(release: Release): ReleaseEntry[] {
+  return orderedPaths(release.files).map(path => [path, release.files[path]])
 }
 
 function stripIgnoredFiles(release: Release): { release: Release; changed: boolean } {
@@ -372,16 +375,20 @@ function sameRelease(a: Release | undefined, b: Release | undefined): boolean {
   })
 }
 
+function fetchReleaseManifest(signal: AbortSignal, saved?: Release) {
+  return fetch(manifestUrl, {
+    signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
+    cache: 'no-store',
+    credentials: 'omit',
+    headers: saved?.etag ? { 'If-None-Match': saved.etag } : undefined,
+  })
+}
+
 async function revalidateInBackground(saved: Release) {
   const controller = new AbortController()
   const { signal } = controller
   try {
-    const response = await fetch(manifestUrl, {
-      signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
-      cache: 'no-store',
-      credentials: 'omit',
-      headers: saved.etag ? { 'If-None-Match': saved.etag } : undefined,
-    })
+    const response = await fetchReleaseManifest(signal, saved)
     if (response.status === 304 || !response.ok) return
     const next = parseRelease(await response.json(), response.headers.get('ETag'))
     if (sameRelease(next, saved)) return
@@ -394,10 +401,10 @@ async function revalidateInBackground(saved: Release) {
       if (!cache) return
       try {
         // Re-check under the release lock so a slower tab never overwrites a newer release.
-        const active = await accessCache<Release>(cache, 'releases', manifestUrl)
+        const active = await readCache(cache, 'releases', manifestUrl)
         if (!sameRelease(active, saved)) return
 
-        const entries = orderedPaths(next.files).map(path => [path, next.files[path]] as const)
+        const entries = releaseEntries(next)
         const existing = await readCachedBlobs(cache, entries)
         let scoreBlob = existing.get(scorePath)
         const missing = entries.filter(([path]) => !existing.has(path))
@@ -409,7 +416,7 @@ async function revalidateInBackground(saved: Release) {
             const bytes = await downloadBytes(asset, signal, () => {})
             const blob = await verifyAsset(asset, bytes, signal)
             if (path === scorePath) scoreBlob = blob
-            if (!(await accessCache(cache, 'files', asset.sha256, blob))) persisted = false
+            if (!(await writeCache(cache, 'files', asset.sha256, blob))) persisted = false
           }
         })
         try {
@@ -421,7 +428,7 @@ async function revalidateInBackground(saved: Release) {
         }
         if (!scoreBlob) throw new Error('The Earth scoring release is missing its score manifest.')
         await validateScoreManifest(scoreBlob, worldFiles)
-        if (persisted && (await accessCache(cache, 'releases', manifestUrl, next)) && exclusive) {
+        if (persisted && (await writeCache(cache, 'releases', manifestUrl, next)) && exclusive) {
           await pruneCache(cache, next)
         }
       } finally {
@@ -438,6 +445,155 @@ async function revalidateInBackground(saved: Release) {
   }
 }
 
+async function trySavedRelease(
+  cache: ReleaseCache | undefined,
+  saved: Release,
+  signal: AbortSignal,
+  progress: (state: DownloadProgress) => void,
+  onAssets: ReleaseOptions['onAssets'],
+) {
+  // A complete saved release opens from disk without waiting for revalidation.
+  const entries = releaseEntries(saved)
+  const existing = await readCachedBlobs(cache, entries)
+  signal.throwIfAborted()
+  if (existing.size !== entries.length) return undefined
+  const source = releaseSource(saved, signal)
+  onAssets?.(source.assets)
+  progress({ downloaded: 0, total: 0, fallback: false })
+  try {
+    await Promise.all(entries.map(([path]) => source.publish(path, existing.get(path)!)))
+    signal.throwIfAborted()
+    void revalidateInBackground(saved)
+    return { assets: source.assets, saved: true, downloadedBytes: 0 }
+  } catch {
+    signal.throwIfAborted()
+    return undefined
+  }
+}
+
+async function fetchCurrentRelease(signal: AbortSignal, saved?: Release) {
+  try {
+    const response = await fetchReleaseManifest(signal, saved)
+    if (response.status === 304 && saved) return { release: saved, fallback: false }
+    if (!response.ok) throw new Error(`The Earth data manifest returned HTTP ${response.status}.`)
+    return { release: parseRelease(await response.json(), response.headers.get('ETag')), fallback: false }
+  } catch (error) {
+    signal.throwIfAborted()
+    if (!saved) throw error
+    return { release: saved, fallback: true }
+  }
+}
+
+type PrepareAssetsOptions = {
+  cache: ReleaseCache | undefined
+  saved: Release | undefined
+  signal: AbortSignal
+  progress: (state: DownloadProgress) => void
+  onAssets: ReleaseOptions['onAssets']
+  exclusive: boolean
+  cachedOnly: boolean
+  reloading: boolean
+}
+
+async function prepareReleaseAssets(
+  current: Release,
+  { cache, saved, signal, progress, onAssets, exclusive, cachedOnly, reloading }: PrepareAssetsOptions,
+) {
+  const controller = new AbortController()
+  const transfer = AbortSignal.any([signal, controller.signal])
+  const source = releaseSource(current, transfer)
+  const verifications = new Set<Promise<void>>()
+  const writes = new Set<Promise<void>>()
+  let persisted = true
+  onAssets?.(source.assets)
+  async function persist(path: string, asset: Asset, blob: Blob) {
+    // Bound completed files waiting on IndexedDB without blocking
+    // consumers that already received a verified copy.
+    while (writes.size >= writeBacklog) await Promise.race(writes)
+    transfer.throwIfAborted()
+    const write = writeCache(cache, 'files', asset.sha256, blob)
+      .then(async stored => {
+        if (!stored) {
+          persisted = false
+          return
+        }
+        // Replace the RAM-backed Blob with the disk-backed IndexedDB Blob so
+        // Chromium's browser process can release downloaded bytes immediately.
+        const diskBlob = await readCache(cache, 'files', asset.sha256)
+        if (diskBlob instanceof Blob && diskBlob.size === asset.bytes) {
+          source.replaceBlob(path, diskBlob)
+        }
+      })
+      .finally(() => writes.delete(write))
+    writes.add(write)
+  }
+  try {
+    const entries = releaseEntries(current)
+    const existing = reloading ? new Map<string, Blob>() : await readCachedBlobs(cache, entries)
+    transfer.throwIfAborted()
+    const missing: ReleaseEntry[] = []
+    const publications: Promise<void>[] = []
+    for (const entry of entries) {
+      const blob = existing.get(entry[0])
+      if (blob) publications.push(source.publish(entry[0], blob))
+      else missing.push(entry)
+    }
+    await Promise.all(publications)
+    transfer.throwIfAborted()
+    if (cachedOnly && missing.length)
+      throw new Error('The saved Earth data is incomplete. Connect to the internet and retry.')
+    const total = missing.reduce((sum, [, asset]) => sum + asset.bytes, 0)
+    let downloaded = 0
+    progress({ downloaded, total, fallback: cachedOnly })
+    let next = 0
+    async function worker() {
+      while (next < missing.length) {
+        transfer.throwIfAborted()
+        const [path, asset] = missing[next++]
+        const bytes = await downloadBytes(asset, transfer, count => {
+          downloaded += count
+          progress({ downloaded, total, fallback: cachedOnly })
+        })
+        // Refill the network slot while verification proceeds. Once the
+        // small verification backlog is full, pause until it drains.
+        while (verifications.size >= verificationBacklog) await Promise.race(verifications)
+        transfer.throwIfAborted()
+        const verification = verifyAsset(asset, bytes, transfer)
+          .then(async blob => {
+            await source.publish(path, blob)
+            await persist(path, asset, blob)
+          })
+          .catch(error => controller.abort(error))
+          .finally(() => verifications.delete(verification))
+        verifications.add(verification)
+      }
+    }
+    const jobs = Array.from({ length: Math.min(downloadConcurrency, missing.length) }, worker)
+    try {
+      await Promise.all(jobs)
+    } catch (error) {
+      controller.abort(error)
+      await Promise.allSettled(jobs)
+      throw error
+    }
+    await Promise.all(verifications)
+    await Promise.all(writes)
+    transfer.throwIfAborted()
+    if (persisted && current !== saved) {
+      persisted = await writeCache(cache, 'releases', manifestUrl, current)
+      // A staged or failed update must leave the previous release intact.
+      if (persisted && cache && exclusive) await pruneCache(cache, current)
+    }
+    transfer.throwIfAborted()
+    return { assets: source.assets, saved: persisted, downloadedBytes: total }
+  } catch (error) {
+    controller.abort(error)
+    await Promise.allSettled(verifications)
+    await Promise.allSettled(writes)
+    throw error
+  }
+}
+
 async function prepareRelease(
   signal: AbortSignal,
   progress: (state: DownloadProgress) => void,
@@ -447,163 +603,27 @@ async function prepareRelease(
   const cache = await openCache()
   try {
     signal.throwIfAborted()
-    // Keep the saved release on disk so ordinary navigation can still use it
-    // if a forced download fails before the replacement is committed.
-    const rawSaved = refresh ? undefined : await accessCache<Release>(cache, 'releases', manifestUrl)
+    // Leave the previous release on disk until a forced download is committed.
+    const rawSaved = refresh ? undefined : await readCache(cache, 'releases', manifestUrl)
     const cleanedSaved = rawSaved ? stripIgnoredFiles(rawSaved) : undefined
     const saved = cleanedSaved?.release
     if (saved) {
-      if (cleanedSaved?.changed && cache && exclusive) {
-        if (await accessCache(cache, 'releases', manifestUrl, saved)) {
-          await pruneCache(cache, saved)
-        }
+      if (cleanedSaved.changed && cache && exclusive && (await writeCache(cache, 'releases', manifestUrl, saved))) {
+        await pruneCache(cache, saved)
       }
-      // Stale-while-revalidate: if every file of the saved release is already in
-      // IndexedDB, open from disk immediately without blocking on a network RTT.
-      const entries = orderedPaths(saved.files).map(path => [path, saved.files[path]] as const)
-      const existing = await readCachedBlobs(cache, entries)
-      signal.throwIfAborted()
-      if (existing.size === entries.length) {
-        const source = releaseSource(saved, signal)
-        onAssets?.(source.assets)
-        progress({ downloaded: 0, total: 0, fallback: false })
-        try {
-          await Promise.all(entries.map(([path]) => source.publish(path, existing.get(path)!)))
-          signal.throwIfAborted()
-          void revalidateInBackground(saved)
-          return { assets: source.assets, saved: true, downloadedBytes: 0 }
-        } catch {
-          signal.throwIfAborted()
-        }
-      }
+      const ready = await trySavedRelease(cache, saved, signal, progress, onAssets)
+      if (ready) return ready
     }
 
-    let release: Release
-    let fallback = false
+    const { release, fallback } = await fetchCurrentRelease(signal, saved)
+    const options = { cache, saved, signal, progress, onAssets, exclusive }
     try {
-      const response = await fetch(manifestUrl, {
-        signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
-        cache: 'no-store',
-        credentials: 'omit',
-        headers: saved?.etag ? { 'If-None-Match': saved.etag } : undefined,
-      })
-      if (response.status === 304 && saved) {
-        release = saved
-      } else {
-        if (!response.ok) throw new Error(`The Earth data manifest returned HTTP ${response.status}.`)
-        release = parseRelease(await response.json(), response.headers.get('ETag'))
-      }
-    } catch (error) {
-      signal.throwIfAborted()
-      if (!saved) throw error
-      release = saved
-      fallback = true
-    }
-
-    async function prepare(current: Release, cachedOnly: boolean, reloading: boolean) {
-      const controller = new AbortController()
-      const transfer = AbortSignal.any([signal, controller.signal])
-      const source = releaseSource(current, transfer)
-      const verifications = new Set<Promise<void>>()
-      const writes = new Set<Promise<void>>()
-      let persisted = true
-      onAssets?.(source.assets)
-      async function persist(path: string, asset: Asset, blob: Blob) {
-        // Bound completed files waiting on IndexedDB without blocking
-        // consumers that already received a verified copy.
-        while (writes.size >= writeBacklog) await Promise.race(writes)
-        transfer.throwIfAborted()
-        const write = accessCache(cache, 'files', asset.sha256, blob)
-          .then(async savedBlob => {
-            if (!savedBlob) {
-              persisted = false
-              return
-            }
-            // Replace the RAM-backed Blob with the disk-backed IndexedDB Blob so
-            // Chromium's browser process can release downloaded bytes immediately.
-            const diskBlob = await accessCache<Blob>(cache, 'files', asset.sha256)
-            if (diskBlob instanceof Blob && diskBlob.size === asset.bytes) {
-              source.replaceBlob(path, diskBlob)
-            }
-          })
-          .finally(() => writes.delete(write))
-        writes.add(write)
-      }
-      try {
-        const ordered = orderedPaths(current.files)
-        const entries = ordered.map(path => [path, current.files[path]] as const)
-        const existing = reloading ? new Map<string, Blob>() : await readCachedBlobs(cache, entries)
-        transfer.throwIfAborted()
-        const missing: (readonly [string, Asset])[] = []
-        const publications: Promise<void>[] = []
-        for (const entry of entries) {
-          const blob = existing.get(entry[0])
-          if (blob) publications.push(source.publish(entry[0], blob))
-          else missing.push(entry)
-        }
-        await Promise.all(publications)
-        transfer.throwIfAborted()
-        if (cachedOnly && missing.length)
-          throw new Error('The saved Earth data is incomplete. Connect to the internet and retry.')
-        const total = missing.reduce((sum, [, asset]) => sum + asset.bytes, 0)
-        let downloaded = 0
-        progress({ downloaded, total, fallback: cachedOnly })
-        let next = 0
-        async function worker() {
-          while (next < missing.length) {
-            transfer.throwIfAborted()
-            const [path, asset] = missing[next++]
-            const bytes = await downloadBytes(asset, transfer, count => {
-              downloaded += count
-              progress({ downloaded, total, fallback: cachedOnly })
-            })
-            // Refill the network slot while verification proceeds. Once the
-            // small verification backlog is full, pause until it drains.
-            while (verifications.size >= verificationBacklog) await Promise.race(verifications)
-            transfer.throwIfAborted()
-            const verification = verifyAsset(asset, bytes, transfer)
-              .then(async blob => {
-                await source.publish(path, blob)
-                await persist(path, asset, blob)
-              })
-              .catch(error => controller.abort(error))
-              .finally(() => verifications.delete(verification))
-            verifications.add(verification)
-          }
-        }
-        const jobs = Array.from({ length: Math.min(downloadConcurrency, missing.length) }, worker)
-        try {
-          await Promise.all(jobs)
-        } catch (error) {
-          controller.abort(error)
-          await Promise.allSettled(jobs)
-          throw error
-        }
-        await Promise.all(verifications)
-        await Promise.all(writes)
-        transfer.throwIfAborted()
-        if (persisted && current !== saved) {
-          persisted = !!(await accessCache(cache, 'releases', manifestUrl, current))
-          // A staged or failed update must leave the previous release intact.
-          if (persisted && cache && exclusive) await pruneCache(cache, current)
-        }
-        transfer.throwIfAborted()
-        return { assets: source.assets, saved: persisted, downloadedBytes: total }
-      } catch (error) {
-        controller.abort(error)
-        await Promise.allSettled(verifications)
-        await Promise.allSettled(writes)
-        throw error
-      }
-    }
-
-    try {
-      return await prepare(release, fallback, !!refresh)
+      return await prepareReleaseAssets(release, { ...options, cachedOnly: fallback, reloading: !!refresh })
     } catch (error) {
       signal.throwIfAborted()
       if (!saved || saved === release) throw error
       try {
-        return await prepare(saved, true, false)
+        return await prepareReleaseAssets(saved, { ...options, cachedOnly: true, reloading: false })
       } catch {
         signal.throwIfAborted()
         throw error

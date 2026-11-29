@@ -1,3 +1,4 @@
+import { BinaryReader } from './binaryReader.ts'
 import { getPipelineCompileQueue, type DeferredComputePipeline } from './pipeline-queue.ts'
 import {
   readPackRange,
@@ -128,78 +129,38 @@ export async function readEcv3PackRange(
   return readPackRange(handle, start, length, signal)
 }
 
-/**
- * Load an ECV3 pack header, shared AVIF templates, and 20-byte tile index table
- * in 1 HTTP request (2 if the index exceeds 64 KiB).
- */
-export async function loadEcv3PackIndex(
-  handle: PackHandle,
-  expectedPackId: number,
-  signal: AbortSignal,
-): Promise<{ pack: Ecv3Pack; entries: Map<number, Ecv3TileEntry>; chunk0?: Uint8Array<ArrayBuffer> } | null> {
-  const probeBuf = await readEcv3PackRange(handle, 0, INITIAL_HEADER_PROBE_BYTES, signal)
-  if (signal.aborted || probeBuf.byteLength < 32) return null
-  const head = new DataView(probeBuf)
-  if (head.getUint32(0, true) !== ECV3_MAGIC || head.getUint32(4, true) !== ECV3_VERSION) return null
-
-  const bodyId = head.getUint16(8, true)
-  const packId = head.getUint16(10, true)
-  const tileSize = head.getUint16(12, true)
-  const gutter = head.getUint16(14, true)
-  const baseCols = head.getUint16(16, true)
-  const baseRows = head.getUint16(18, true)
-  const levelCount = head.getUint16(20, true)
-  const tplCount = head.getUint16(22, true)
-  const tileCount = head.getUint32(24, true)
-  if (packId !== expectedPackId || tileCount === 0 || tileCount > 65536 || tplCount > 16) return null
-
-  const probeBytes = new Uint8Array(probeBuf)
-  let pos = 32
+function readEcv3Templates(reader: BinaryReader, count: number) {
   const templates = new Map<number, Ecv3Template>()
-  for (let i = 0; i < tplCount; i++) {
-    if (pos + 8 > probeBytes.byteLength) return null
-    const id = head.getUint16(pos, true)
-    const len = head.getUint16(pos + 2, true)
-    const ilocOff = head.getUint16(pos + 4, true)
-    const mdatOff = head.getUint16(pos + 6, true)
-    pos += 8
-    if (pos + len > probeBytes.byteLength) return null
-    const bytes = new Uint8Array(len)
-    bytes.set(probeBytes.subarray(pos, pos + len))
-    pos += len
-    const pad = -(pos - 32) & 3
-    pos += pad
+  for (let i = 0; i < count; i++) {
+    if (!reader.has(8)) return null
+    const id = reader.u16()
+    const length = reader.u16()
+    const ilocOff = reader.u16()
+    const mdatOff = reader.u16()
+    if (!reader.has(length)) return null
+    const bytes = reader.copyBytes(length)
+    reader.align(4)
     templates.set(id, { id, bytes, ilocOff, mdatOff })
   }
+  return templates
+}
 
-  const indexStart = pos
-  const indexBytes = tileCount * 20
-  const indexEnd = indexStart + indexBytes
+function combineEcv3Index(probe: BinaryReader, tail: ArrayBuffer, indexBytes: number) {
+  const combined = new Uint8Array(indexBytes)
+  const firstPart = Math.max(0, probe.remaining)
+  if (firstPart > 0) combined.set(probe.subarray(firstPart))
+  combined.set(new Uint8Array(tail), firstPart)
+  return new BinaryReader(combined)
+}
 
-  let tableView: DataView
-  let tableOffset = indexStart
-  if (indexEnd <= probeBuf.byteLength) {
-    tableView = head
-  } else {
-    const tailLen = indexEnd - probeBuf.byteLength
-    const tailBuf = await readEcv3PackRange(handle, probeBuf.byteLength, tailLen, signal)
-    if (signal.aborted || tailBuf.byteLength < tailLen) return null
-    const combined = new Uint8Array(indexBytes)
-    const firstPart = probeBuf.byteLength - indexStart
-    if (firstPart > 0) combined.set(probeBytes.subarray(indexStart, probeBuf.byteLength), 0)
-    combined.set(new Uint8Array(tailBuf), Math.max(0, firstPart))
-    tableView = new DataView(combined.buffer)
-    tableOffset = 0
-  }
-
+function readEcv3IndexEntries(reader: BinaryReader, packId: number, tileCount: number) {
   const entries = new Map<number, Ecv3TileEntry>()
   for (let i = 0; i < tileCount; i++) {
-    const o = tableOffset + i * 20
-    const key = tableView.getUint32(o, true)
-    const offset = tableView.getUint32(o + 4, true)
-    const length = tableView.getUint32(o + 8, true)
-    const meta = tableView.getUint32(o + 12, true)
-    const aux = tableView.getUint32(o + 16, true)
+    const key = reader.u32()
+    const offset = reader.u32()
+    const length = reader.u32()
+    const meta = reader.u32()
+    const aux = reader.u32()
     if (length === 0) continue
     entries.set(key, {
       packId,
@@ -212,11 +173,50 @@ export async function loadEcv3PackIndex(
       aux,
     })
   }
+  return entries
+}
+
+/**
+ * Load an ECV3 pack header, shared AVIF templates, and 20-byte tile index table
+ * in 1 HTTP request (2 if the index exceeds 64 KiB).
+ */
+export async function loadEcv3PackIndex(
+  handle: PackHandle,
+  expectedPackId: number,
+  signal: AbortSignal,
+): Promise<{ pack: Ecv3Pack; entries: Map<number, Ecv3TileEntry>; chunk0?: Uint8Array<ArrayBuffer> } | null> {
+  const probeBuf = await readEcv3PackRange(handle, 0, INITIAL_HEADER_PROBE_BYTES, signal)
+  if (signal.aborted || probeBuf.byteLength < 32) return null
+  const probe = new BinaryReader(probeBuf)
+  if (probe.u32() !== ECV3_MAGIC || probe.u32() !== ECV3_VERSION) return null
+
+  const bodyId = probe.u16()
+  const packId = probe.u16()
+  const tileSize = probe.u16()
+  const gutter = probe.u16()
+  const baseCols = probe.u16()
+  const baseRows = probe.u16()
+  const levelCount = probe.u16()
+  const tplCount = probe.u16()
+  const tileCount = probe.u32()
+  if (packId !== expectedPackId || tileCount === 0 || tileCount > 65536 || tplCount > 16) return null
+
+  probe.skip(4)
+  const templates = readEcv3Templates(probe, tplCount)
+  if (!templates) return null
+  const indexBytes = tileCount * 20
+  let table = probe
+  if (!probe.has(indexBytes)) {
+    const tailLength = indexBytes - probe.remaining
+    const tail = await readEcv3PackRange(handle, probeBuf.byteLength, tailLength, signal)
+    if (signal.aborted || tail.byteLength < tailLength) return null
+    table = combineEcv3Index(probe, tail, indexBytes)
+  }
 
   return {
     pack: { handle, bodyId, packId, tileSize, gutter, baseCols, baseRows, levelCount, templates },
-    entries,
-    chunk0: probeBytes.byteLength <= ECV3_CHUNK_BYTES ? probeBytes : undefined,
+    entries: readEcv3IndexEntries(table, packId, tileCount),
+    chunk0: probeBuf.byteLength <= ECV3_CHUNK_BYTES ? (probe.bytes as Uint8Array<ArrayBuffer>) : undefined,
   }
 }
 
@@ -576,6 +576,27 @@ export class Ecv3ChunkCache {
   }
 }
 
+function height10Plane(
+  buffer: ArrayBuffer,
+  { stride, offset }: PlaneLayout,
+  tileSize: number,
+  format: string,
+): DecodedHeight10 {
+  const maxVal = format === 'P010' ? 65472 : 1023
+  const rowBytes = tileSize * 2
+  if (stride >= rowBytes && stride % 256 === 0) {
+    // Zero-copy view over the decoded buffer when stride is already 256B-aligned.
+    return { yPlane: new Uint8Array(buffer, offset, stride * tileSize), bytesPerRow: stride, maxVal }
+  }
+  const alignedStride = Math.ceil(rowBytes / 256) * 256
+  const owned = new Uint8Array(alignedStride * tileSize)
+  const src = new Uint8Array(buffer)
+  for (let y = 0; y < tileSize; y++) {
+    owned.set(src.subarray(offset + y * stride, offset + y * stride + rowBytes), y * alignedStride)
+  }
+  return { yPlane: owned, bytesPerRow: alignedStride, maxVal }
+}
+
 class SingleAv1Height10Decoder {
   private decoder: VideoDecoder | null = null
   private supported: boolean | null = null
@@ -660,29 +681,12 @@ class SingleAv1Height10Decoder {
         if (this.activeJob === job) this.activeJob = null
         if (!frame || this.destroyed || signal.aborted) return
         const decodedFrame: VideoFrame = frame
-        const fmt: string = decodedFrame.format ?? ''
-        const is10Bit = fmt.includes('P10') || fmt.includes('10')
-        if (!is10Bit) return
-        const maxVal = fmt === 'P010' ? 65472 : 1023
-        const allocSize = decodedFrame.allocationSize()
-        const buf = new ArrayBuffer(allocSize)
+        const format: string = decodedFrame.format ?? ''
+        if (!format.includes('10')) return
+        const buf = new ArrayBuffer(decodedFrame.allocationSize())
         const layout = await decodedFrame.copyTo(buf)
         if (this.destroyed || signal.aborted || !layout.length) return
-        const stride = layout[0].stride
-        const off = layout[0].offset
-        const rowBytes = this.tileSize * 2
-        if (stride >= rowBytes && stride % 256 === 0) {
-          // Zero-copy view over our freshly allocated ArrayBuffer when stride is already 256B-aligned.
-          result = { yPlane: new Uint8Array(buf, off, stride * this.tileSize), bytesPerRow: stride, maxVal }
-        } else {
-          const alignedStride = Math.ceil(rowBytes / 256) * 256
-          const owned = new Uint8Array(alignedStride * this.tileSize)
-          const src = new Uint8Array(buf)
-          for (let y = 0; y < this.tileSize; y++) {
-            owned.set(src.subarray(off + y * stride, off + y * stride + rowBytes), y * alignedStride)
-          }
-          result = { yPlane: owned, bytesPerRow: alignedStride, maxVal }
-        }
+        result = height10Plane(buf, layout[0], this.tileSize, format)
       } catch {
         // Degrade gracefully to 8-bit AVIF fallback on WebCodecs flush/decode error.
       } finally {

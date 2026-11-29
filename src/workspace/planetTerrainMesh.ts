@@ -68,11 +68,12 @@ export function buildPlanetPickingMesh(body: TerrainBody, terrain: Terrain): Pla
     const longitude = (uv[vertex * 2] - 0.5) * 2 * Math.PI
     const latitude = (uv[vertex * 2 + 1] - 0.5) * Math.PI
     const magnitude = radius + (readElevation(longitude, latitude) * relief) / 1000
-    const [x, y, z] = sphericalNormal(longitude, latitude)
     const o = vertex * 3
-    positions[o] = magnitude * x
-    positions[o + 1] = magnitude * y
-    positions[o + 2] = magnitude * z
+    const pole = Math.abs(latitude) === Math.PI / 2
+    const cosLatitude = pole ? 0 : Math.cos(latitude)
+    positions[o] = magnitude * (pole ? 0 : cosLatitude * Math.sin(longitude))
+    positions[o + 1] = magnitude * (pole ? Math.sign(latitude) : Math.sin(latitude))
+    positions[o + 2] = magnitude * (pole ? 0 : cosLatitude * Math.cos(longitude))
   }
 
   const positionAt = (longitude: number, latitude: number): Vec3 => {
@@ -94,24 +95,7 @@ export function buildPlanetPickingMesh(body: TerrainBody, terrain: Terrain): Pla
     }
     return [interpolate(0), interpolate(1), interpolate(2)]
   }
-  const blocks: { x: number; y: number; endX: number; endY: number; min: Vec3; max: Vec3 }[] = []
-  for (let y = 0; y < rows; y += 8)
-    for (let x = 0; x < columns; x += 8) {
-      const endX = Math.min(x + 8, columns),
-        endY = Math.min(y + 8, rows)
-      const min: Vec3 = [Infinity, Infinity, Infinity],
-        max: Vec3 = [-Infinity, -Infinity, -Infinity]
-      for (let row = y; row <= endY; row++)
-        for (let col = x; col <= endX; col++) {
-          const i = (row * (columns + 1) + col) * 3
-          for (let axis = 0; axis < 3; axis++) {
-            const value = positions[i + axis]
-            if (value < min[axis]) min[axis] = value
-            if (value > max[axis]) max[axis] = value
-          }
-        }
-      blocks.push({ x, y, endX, endY, min, max })
-    }
+  const blocks = buildPickingBlocks(positions, columns, rows)
 
   return {
     radius,
@@ -122,6 +106,33 @@ export function buildPlanetPickingMesh(body: TerrainBody, terrain: Terrain): Pla
     blocks,
     positionAt,
   }
+}
+
+function buildPickingBlocks(positions: Float32Array, columns: number, rows: number) {
+  const blocks: PlanetPickingMesh['blocks'] = []
+  for (let y = 0; y < rows; y += 8) {
+    for (let x = 0; x < columns; x += 8) {
+      blocks.push(pickingBlock(positions, columns, rows, x, y))
+    }
+  }
+  return blocks
+}
+
+function pickingBlock(positions: Float32Array, columns: number, rows: number, x: number, y: number) {
+  const endX = Math.min(x + 8, columns),
+    endY = Math.min(y + 8, rows)
+  const min: Vec3 = [Infinity, Infinity, Infinity],
+    max: Vec3 = [-Infinity, -Infinity, -Infinity]
+  for (let row = y; row <= endY; row++)
+    for (let col = x; col <= endX; col++) {
+      const i = (row * (columns + 1) + col) * 3
+      for (let axis = 0; axis < 3; axis++) {
+        const value = positions[i + axis]
+        if (value < min[axis]) min[axis] = value
+        if (value > max[axis]) max[axis] = value
+      }
+    }
+  return { x, y, endX, endY, min, max }
 }
 
 export type PlanetTerrain = PlanetPickingMesh & {

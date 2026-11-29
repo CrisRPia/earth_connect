@@ -28,44 +28,11 @@ export function createPatchMesh(segments = PATCH_SEGMENTS): PatchMesh {
   const vertexCount = innerCount + skirtCount
   const vertices = new Float32Array(vertexCount * 3)
 
-  // Inner grid vertices: (s, t, 0)
-  for (let iy = 0; iy <= n; iy++) {
-    const t = iy / n
-    for (let ix = 0; ix <= n; ix++) {
-      const idx = (iy * side + ix) * 3
-      vertices[idx] = ix / n
-      vertices[idx + 1] = t
-      vertices[idx + 2] = 0
-    }
-  }
-
-  // Border skirt vertices: (s, t, 1)
   const botStart = innerCount
   const topStart = botStart + side
   const leftStart = topStart + side
   const rightStart = leftStart + side
-  for (let i = 0; i <= n; i++) {
-    const f = i / n
-    let o = (botStart + i) * 3
-    vertices[o] = f
-    vertices[o + 1] = 0
-    vertices[o + 2] = 1
-
-    o = (topStart + i) * 3
-    vertices[o] = f
-    vertices[o + 1] = 1
-    vertices[o + 2] = 1
-
-    o = (leftStart + i) * 3
-    vertices[o] = 0
-    vertices[o + 1] = f
-    vertices[o + 2] = 1
-
-    o = (rightStart + i) * 3
-    vertices[o] = 1
-    vertices[o + 1] = f
-    vertices[o + 2] = 1
-  }
+  writePatchVertices(vertices, n, side, botStart, topStart, leftStart, rightStart)
 
   const innerTris = n * n * 2
   const skirtTris = n * 4 * 2
@@ -151,6 +118,51 @@ export function createPatchMesh(segments = PATCH_SEGMENTS): PatchMesh {
   return { vertices, indices, vertexCount, indexCount: indices.length }
 }
 
+function writePatchVertices(
+  vertices: Float32Array,
+  n: number,
+  side: number,
+  botStart: number,
+  topStart: number,
+  leftStart: number,
+  rightStart: number,
+) {
+  // Inner grid vertices: (s, t, 0)
+  for (let iy = 0; iy <= n; iy++) {
+    const t = iy / n
+    for (let ix = 0; ix <= n; ix++) {
+      const idx = (iy * side + ix) * 3
+      vertices[idx] = ix / n
+      vertices[idx + 1] = t
+      vertices[idx + 2] = 0
+    }
+  }
+
+  // Border skirt vertices: (s, t, 1)
+  for (let i = 0; i <= n; i++) {
+    const f = i / n
+    let o = (botStart + i) * 3
+    vertices[o] = f
+    vertices[o + 1] = 0
+    vertices[o + 2] = 1
+
+    o = (topStart + i) * 3
+    vertices[o] = f
+    vertices[o + 1] = 1
+    vertices[o + 2] = 1
+
+    o = (leftStart + i) * 3
+    vertices[o] = 0
+    vertices[o + 1] = f
+    vertices[o + 2] = 1
+
+    o = (rightStart + i) * 3
+    vertices[o] = 1
+    vertices[o + 1] = f
+    vertices[o + 2] = 1
+  }
+}
+
 type Plane = [number, number, number, number]
 
 type CameraView = {
@@ -234,6 +246,10 @@ function pixelsPerUnitForSphere(view: CameraView, cx: number, cy: number, cz: nu
  * combining peak-to-bilinear error and peak-to-valley amplitude so narrow mountain
  * chains always refine while flat plains/oceans stay at 0.
  */
+function exceedsPatchError(cellPx: number, screenErrorPx: number, targetErrorPx: number) {
+  return (cellPx > 6.5 && screenErrorPx > targetErrorPx) || cellPx > 32
+}
+
 function probeCellRoughness(sample: (fx: number, fy: number) => number) {
   const h00 = sample(0, 0)
   const h10 = sample(1, 0)
@@ -273,6 +289,102 @@ type EarthRoughnessLevel = {
   roughness: Float32Array
   /** Max positive elevation in metres (0 over pure ocean). */
   maxElev: Float32Array
+}
+
+type EarthPatchPoint = (u: number, v: number, hUnit: number) => Vec3
+
+function createEarthPatchEvaluator(morph: number, isFlat: boolean, isGlobe: boolean): EarthPatchPoint {
+  return (u, v, hUnit) => {
+    const lon = (u - 0.5) * 2 * Math.PI
+    const lat = (v - 0.5) * Math.PI
+    if (isFlat) {
+      const [px, py] = equalEarthProject(lon, lat)
+      return [px, py, hUnit]
+    }
+    const sinLat = Math.sin(lat)
+    const cosLat = Math.abs(lat) >= Math.PI / 2 - 1e-7 ? 0 : Math.cos(lat)
+    const n = 1 / Math.sqrt(1 - EARTH_E2 * sinLat * sinLat)
+    const nx = cosLat * Math.sin(lon)
+    const ny = sinLat
+    const nz = cosLat * Math.cos(lon)
+    const sx = (n + hUnit) * nx
+    const sy = (n * (1 - EARTH_E2) + hUnit) * ny
+    const sz = (n + hUnit) * nz
+    if (isGlobe) return [sx, sy, sz]
+    const [px, py] = equalEarthProject(lon, lat)
+    const im = 1 - morph
+    return [px * im + sx * morph, py * im + sy * morph, hUnit * im + sz * morph]
+  }
+}
+
+function earthPatchRadius(
+  evalPoint: EarthPatchPoint,
+  u0: number,
+  v0: number,
+  du: number,
+  dv: number,
+  uMid: number,
+  vMid: number,
+  maxHUnit: number,
+  depth: number,
+  cx: number,
+  cy: number,
+  cz: number,
+) {
+  // Bounding sphere from center + 4 corners (plus 4 edge midpoints at coarse depth 0-1).
+  const p00 = evalPoint(u0, v0, 0)
+  const p10 = evalPoint(u0 + du, v0, 0)
+  const p01 = evalPoint(u0, v0 + dv, 0)
+  const p11 = evalPoint(u0 + du, v0 + dv, 0)
+  let r2 = Math.max(
+    (p00[0] - cx) ** 2 + (p00[1] - cy) ** 2 + (p00[2] - cz) ** 2,
+    (p10[0] - cx) ** 2 + (p10[1] - cy) ** 2 + (p10[2] - cz) ** 2,
+    (p01[0] - cx) ** 2 + (p01[1] - cy) ** 2 + (p01[2] - cz) ** 2,
+    (p11[0] - cx) ** 2 + (p11[1] - cy) ** 2 + (p11[2] - cz) ** 2,
+  )
+  if (depth <= 1) {
+    const pm0 = evalPoint(uMid, v0, maxHUnit)
+    const pm1 = evalPoint(uMid, v0 + dv, maxHUnit)
+    const p0m = evalPoint(u0, vMid, maxHUnit)
+    const p1m = evalPoint(u0 + du, vMid, maxHUnit)
+    r2 = Math.max(
+      r2,
+      (pm0[0] - cx) ** 2 + (pm0[1] - cy) ** 2 + (pm0[2] - cz) ** 2,
+      (pm1[0] - cx) ** 2 + (pm1[1] - cy) ** 2 + (pm1[2] - cz) ** 2,
+      (p0m[0] - cx) ** 2 + (p0m[1] - cy) ** 2 + (p0m[2] - cz) ** 2,
+      (p1m[0] - cx) ** 2 + (p1m[1] - cy) ** 2 + (p1m[2] - cz) ** 2,
+    )
+  }
+  return Math.sqrt(r2) + maxHUnit + 0.004
+}
+
+function earthPatchLongitudeArc(du: number, v0: number, dv: number) {
+  const lat0 = (v0 - 0.5) * Math.PI
+  const lat1 = (v0 + dv - 0.5) * Math.PI
+  const latClosestEq = lat0 <= 0 && lat1 >= 0 ? 0 : Math.min(Math.abs(lat0), Math.abs(lat1))
+  const cosLatMax = Math.cos(latClosestEq)
+  return du * 2 * Math.PI * cosLatMax
+}
+
+function outsideEarthHorizon(
+  cx: number,
+  cy: number,
+  cz: number,
+  eyeDirX: number,
+  eyeDirY: number,
+  eyeDirZ: number,
+  arcU: number,
+  arcV: number,
+  maxHUnit: number,
+  baseHorizonAngle: number,
+) {
+  const cLen = Math.hypot(cx, cy, cz)
+  if (!(cLen > 1e-6)) return false
+  const halfCone = Math.min(Math.PI * 0.5, Math.hypot(arcU, arcV) * 0.55)
+  const elevHorizon = Math.acos(Math.min(1, (1 - EARTH_FLATTENING) / (1 + maxHUnit + 0.002)))
+  const maxVisAngle = Math.min(Math.PI, baseHorizonAngle + elevHorizon + halfCone + 0.05)
+  const cosDot = (cx * eyeDirX + cy * eyeDirY + cz * eyeDirZ) / cLen
+  return cosDot < Math.cos(maxVisAngle)
 }
 
 export class EarthQuadtree {
@@ -451,27 +563,7 @@ export class EarthQuadtree {
       count++
     }
 
-    const evalPoint = (u: number, v: number, hUnit: number): Vec3 => {
-      const lon = (u - 0.5) * 2 * Math.PI
-      const lat = (v - 0.5) * Math.PI
-      if (isFlat) {
-        const [px, py] = equalEarthProject(lon, lat)
-        return [px, py, hUnit]
-      }
-      const sinLat = Math.sin(lat)
-      const cosLat = Math.abs(lat) >= Math.PI / 2 - 1e-7 ? 0 : Math.cos(lat)
-      const n = 1 / Math.sqrt(1 - EARTH_E2 * sinLat * sinLat)
-      const nx = cosLat * Math.sin(lon)
-      const ny = sinLat
-      const nz = cosLat * Math.cos(lon)
-      const sx = (n + hUnit) * nx
-      const sy = (n * (1 - EARTH_E2) + hUnit) * ny
-      const sz = (n + hUnit) * nz
-      if (isGlobe) return [sx, sy, sz]
-      const [px, py] = equalEarthProject(lon, lat)
-      const im = 1 - morph
-      return [px * im + sx * morph, py * im + sy * morph, hUnit * im + sz * morph]
-    }
+    const evalPoint = createEarthPatchEvaluator(morph, isFlat, isGlobe)
 
     const visit = (u0: number, v0: number, du: number, dv: number, depth: number) => {
       const { rough, maxH } = this.lookupMetrics(u0, v0, du, dv)
@@ -479,35 +571,11 @@ export class EarthQuadtree {
       const uMid = u0 + du * 0.5
       const vMid = v0 + dv * 0.5
 
-      // Bounding sphere from center + 4 corners (plus 4 edge midpoints at coarse depth 0-1).
       const center = evalPoint(uMid, vMid, maxHUnit * 0.5)
       const cx = center[0],
         cy = center[1],
         cz = center[2]
-      const p00 = evalPoint(u0, v0, 0)
-      const p10 = evalPoint(u0 + du, v0, 0)
-      const p01 = evalPoint(u0, v0 + dv, 0)
-      const p11 = evalPoint(u0 + du, v0 + dv, 0)
-      let r2 = Math.max(
-        (p00[0] - cx) ** 2 + (p00[1] - cy) ** 2 + (p00[2] - cz) ** 2,
-        (p10[0] - cx) ** 2 + (p10[1] - cy) ** 2 + (p10[2] - cz) ** 2,
-        (p01[0] - cx) ** 2 + (p01[1] - cy) ** 2 + (p01[2] - cz) ** 2,
-        (p11[0] - cx) ** 2 + (p11[1] - cy) ** 2 + (p11[2] - cz) ** 2,
-      )
-      if (depth <= 1) {
-        const pm0 = evalPoint(uMid, v0, maxHUnit)
-        const pm1 = evalPoint(uMid, v0 + dv, maxHUnit)
-        const p0m = evalPoint(u0, vMid, maxHUnit)
-        const p1m = evalPoint(u0 + du, vMid, maxHUnit)
-        r2 = Math.max(
-          r2,
-          (pm0[0] - cx) ** 2 + (pm0[1] - cy) ** 2 + (pm0[2] - cz) ** 2,
-          (pm1[0] - cx) ** 2 + (pm1[1] - cy) ** 2 + (pm1[2] - cz) ** 2,
-          (p0m[0] - cx) ** 2 + (p0m[1] - cy) ** 2 + (p0m[2] - cz) ** 2,
-          (p1m[0] - cx) ** 2 + (p1m[1] - cy) ** 2 + (p1m[2] - cz) ** 2,
-        )
-      }
-      const radius = Math.sqrt(r2) + maxHUnit + 0.004
+      const radius = earthPatchRadius(evalPoint, u0, v0, du, dv, uMid, vMid, maxHUnit, depth, cx, cy, cz)
 
       // 1. Frustum cull
       if (sphereOutsideFrustum(view, cx, cy, cz, radius)) {
@@ -516,26 +584,16 @@ export class EarthQuadtree {
       }
 
       // 2. Horizon cone cull (globe mode only)
-      const lat0 = (v0 - 0.5) * Math.PI
-      const lat1 = (v0 + dv - 0.5) * Math.PI
-      const latClosestEq = lat0 <= 0 && lat1 >= 0 ? 0 : Math.min(Math.abs(lat0), Math.abs(lat1))
-      const cosLatMax = Math.cos(latClosestEq)
-      const arcU = du * 2 * Math.PI * cosLatMax
+      const arcU = earthPatchLongitudeArc(du, v0, dv)
       const arcV = dv * Math.PI
       const maxArc = Math.max(arcU, arcV)
 
-      if (useHorizon) {
-        const cLen = Math.hypot(cx, cy, cz)
-        if (cLen > 1e-6) {
-          const halfCone = Math.min(Math.PI * 0.5, Math.hypot(arcU, arcV) * 0.55)
-          const elevHorizon = Math.acos(Math.min(1, rMin / (1 + maxHUnit + 0.002)))
-          const maxVisAngle = Math.min(Math.PI, baseHorizonAngle + elevHorizon + halfCone + 0.05)
-          const cosDot = (cx * eyeDirX + cy * eyeDirY + cz * eyeDirZ) / cLen
-          if (cosDot < Math.cos(maxVisAngle)) {
-            reserved--
-            return
-          }
-        }
+      if (
+        useHorizon &&
+        outsideEarthHorizon(cx, cy, cz, eyeDirX, eyeDirY, eyeDirZ, arcU, arcV, maxHUnit, baseHorizonAngle)
+      ) {
+        reserved--
+        return
       }
 
       // 3. Projected screen-space geometric error (curvature + full terrain roughness + Equal Earth boundary).
@@ -560,7 +618,7 @@ export class EarthQuadtree {
       const shouldSplit =
         depth < EARTH_MAX_DEPTH &&
         reserved + extraSlots <= MAX_PATCH_INSTANCES &&
-        ((cellPx > 6.5 && screenErrorPx > targetErrorPx) || cellPx > 32)
+        exceedsPatchError(cellPx, screenErrorPx, targetErrorPx)
 
       if (!shouldSplit) {
         emit(u0, v0, du, dv, rough, curvatureErr)
@@ -628,6 +686,21 @@ type CubeRoughnessLevel = {
   maxElevKm: Float32Array
   /** Min elevation (km, at relief = 1). */
   minElevKm: Float32Array
+}
+
+function cubePatchHalfCone(face: number, fx0: number, fy0: number, size: number, dMid: Vec3) {
+  // Compute tight bounding sphere radius from the 4 corners + radial thickness
+  const c00 = cubeFaceDir(face, fx0, fy0)
+  const c10 = cubeFaceDir(face, fx0 + size, fy0)
+  const c01 = cubeFaceDir(face, fx0, fy0 + size)
+  const c11 = cubeFaceDir(face, fx0 + size, fy0 + size)
+  const minDot = Math.min(
+    dMid[0] * c00[0] + dMid[1] * c00[1] + dMid[2] * c00[2],
+    dMid[0] * c10[0] + dMid[1] * c10[1] + dMid[2] * c10[2],
+    dMid[0] * c01[0] + dMid[1] * c01[1] + dMid[2] * c01[2],
+    dMid[0] * c11[0] + dMid[1] * c11[1] + dMid[2] * c11[2],
+  )
+  return Math.acos(Math.max(-1, Math.min(1, minDot)))
 }
 
 export class PlanetCubeQuadtree {
@@ -792,18 +865,7 @@ export class PlanetCubeQuadtree {
       const cy = dMid[1] * rMid
       const cz = dMid[2] * rMid
 
-      // Compute tight bounding sphere radius from the 4 corners + radial thickness
-      const c00 = cubeFaceDir(face, fx0, fy0)
-      const c10 = cubeFaceDir(face, fx0 + size, fy0)
-      const c01 = cubeFaceDir(face, fx0, fy0 + size)
-      const c11 = cubeFaceDir(face, fx0 + size, fy0 + size)
-      const minDot = Math.min(
-        dMid[0] * c00[0] + dMid[1] * c00[1] + dMid[2] * c00[2],
-        dMid[0] * c10[0] + dMid[1] * c10[1] + dMid[2] * c10[2],
-        dMid[0] * c01[0] + dMid[1] * c01[1] + dMid[2] * c01[2],
-        dMid[0] * c11[0] + dMid[1] * c11[1] + dMid[2] * c11[2],
-      )
-      const halfCone = Math.acos(Math.max(-1, Math.min(1, minDot)))
+      const halfCone = cubePatchHalfCone(face, fx0, fy0, size, dMid)
       const chordRadius = 2 * rTop * Math.sin(halfCone * 0.5)
       const radialPad = Math.max(Math.abs(maxElevKm - minElevKm) * 0.5, this.radiusKm * (1 - Math.cos(halfCone)))
       const radius = chordRadius + radialPad + 2.0
@@ -836,7 +898,7 @@ export class PlanetCubeQuadtree {
       const shouldSplit =
         depth < CUBE_MAX_DEPTH &&
         reserved + 3 <= MAX_PATCH_INSTANCES &&
-        ((cellPx > 6.5 && screenErrorPx > targetErrorPx) || cellPx > 32)
+        exceedsPatchError(cellPx, screenErrorPx, targetErrorPx)
 
       if (!shouldSplit) {
         emit(face, fx0, fy0, size, roughKm, curvatureErrKm)

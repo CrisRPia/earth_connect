@@ -198,6 +198,148 @@ async function readBuffer<T>(buffer: GPUBuffer, read: (data: ArrayBuffer) => T, 
   }
 }
 
+const lod0RowBytes = rowBytes(SIZE)
+const lod0LayerBytes = lod0RowBytes * SIZE
+
+type ScoreBatchPlacement = { index: number; batch: Batch; packLayer: number }
+
+function prepareScoreBatches(device: GPUDevice, batches: Batch[], lod0Capacity: number) {
+  const stride = device.limits.minUniformBufferOffsetAlignment / 4
+  const offsets = new Uint32Array(stride * batches.length)
+  // Group base-level batches into super-batches that share non-overlapping
+  // slices of `pack`, so multiple chunks run concurrently in one pass.
+  const superBatches: ScoreBatchPlacement[][] = []
+  let group: ScoreBatchPlacement[] = []
+  let usedLayers = 0
+  for (const [index, batch] of batches.entries()) {
+    if (usedLayers > 0 && usedLayers + batch.layers > lod0Capacity) {
+      superBatches.push(group)
+      group = []
+      usedLayers = 0
+    }
+    offsets.set([batch.firstSite, batch.chunkTile, usedLayers], index * stride)
+    group.push({ index, batch, packLayer: usedLayers })
+    usedLayers += batch.layers
+  }
+  if (group.length) superBatches.push(group)
+  const params = uploadBuffer(device, 'Score tile batch offsets', offsets, GPUBufferUsage.UNIFORM)
+  return { stride, superBatches, params }
+}
+
+function encodeBaseScores(
+  device: GPUDevice,
+  encoder: GPUCommandEncoder,
+  base: GPUComputePipeline,
+  banks: readonly GPUTexture[],
+  { pack, histogram, peaks }: Scratch,
+  { stride, superBatches, params }: ReturnType<typeof prepareScoreBatches>,
+) {
+  const baseLayout = base.getBindGroupLayout(0)
+  const lod0X = Math.ceil(SIZE / (groupWidth * 2)),
+    lod0Y = Math.ceil(SIZE / groupHeight)
+  for (const items of superBatches) {
+    const pass = encoder.beginComputePass()
+    pass.setPipeline(base)
+    for (const { index, batch } of items) {
+      pass.setBindGroup(
+        0,
+        device.createBindGroup({
+          layout: baseLayout,
+          entries: [
+            { binding: 0, resource: { buffer: batch.chunk.scores } },
+            { binding: 1, resource: { buffer: pack } },
+            { binding: 2, resource: { buffer: histogram } },
+            { binding: 3, resource: { buffer: peaks } },
+            { binding: 4, resource: { buffer: params, offset: index * stride * 4, size: 16 } },
+          ],
+        }),
+      )
+      pass.dispatchWorkgroups(lod0X, lod0Y, batch.layers)
+    }
+    pass.end()
+    for (const { batch, packLayer } of items) {
+      encoder.copyBufferToTexture(
+        { buffer: pack, offset: packLayer * lod0LayerBytes, bytesPerRow: lod0RowBytes, rowsPerImage: SIZE },
+        { texture: banks[batch.bank], mipLevel: 0, origin: [0, 0, batch.layer] },
+        [SIZE, SIZE, batch.layers],
+      )
+    }
+  }
+}
+
+function encodeScoreMips(
+  device: GPUDevice,
+  encoder: GPUCommandEncoder,
+  mip: GPUComputePipeline,
+  banks: readonly GPUTexture[],
+  pack: GPUBuffer,
+  packBytes: number,
+  bankSize: number,
+  sites: number,
+) {
+  const mipLayout = mip.getBindGroupLayout(0)
+  // Build higher mip levels bank-wide instead of per chunk batch.
+  for (let lod = 1; lod < scoreMipCount; lod++) {
+    const width = SIZE >> lod
+    const mipRowBytes = rowBytes(width)
+    const mipLayerBytes = mipRowBytes * width
+    const maxLayers = Math.max(1, Math.floor(packBytes / mipLayerBytes))
+    const x = Math.ceil(width / (groupWidth * 2)),
+      y = Math.ceil(width / groupHeight)
+    for (let bank = 0; bank < banks.length; bank++) {
+      const bankLayers = Math.min(bankSize, sites - bank * bankSize)
+      if (bankLayers <= 0) continue
+      const texture = banks[bank]
+      for (let first = 0; first < bankLayers; first += maxLayers) {
+        const layers = Math.min(bankLayers - first, maxLayers)
+        const previous = texture.createView({
+          dimension: '2d-array',
+          baseMipLevel: lod - 1,
+          mipLevelCount: 1,
+          baseArrayLayer: first,
+          arrayLayerCount: layers,
+        })
+        const pass = encoder.beginComputePass()
+        pass.setPipeline(mip)
+        pass.setBindGroup(
+          0,
+          device.createBindGroup({
+            layout: mipLayout,
+            entries: [
+              { binding: 1, resource: { buffer: pack } },
+              { binding: 5, resource: previous },
+            ],
+          }),
+        )
+        pass.dispatchWorkgroups(x, y, layers)
+        pass.end()
+        encoder.copyBufferToTexture(
+          { buffer: pack, bytesPerRow: mipRowBytes, rowsPerImage: width },
+          { texture, mipLevel: lod, origin: [0, 0, first] },
+          [width, width, layers],
+        )
+      }
+    }
+  }
+}
+
+function readScoreStatistics(data: ArrayBuffer, textures: ScoreTextures, bytes: number): ComputedMap {
+  const counts = new Uint32Array(data, 0, bins).slice()
+  const peaks = new Uint32Array(data, histogramBytes)
+  let bestCode = 0,
+    bestAddress: number | null = null
+  for (const [half, peak] of peaks.entries()) {
+    if (!peak) continue
+    const code = (peak >>> 16) - 1
+    // Iterating in address order preserves the first maximum on ties.
+    if (bestAddress === null || code > bestCode) {
+      bestCode = code
+      bestAddress = (half >>> 1) * tileCells + (half % 2) * 65536 + 65535 - (peak & 65535)
+    }
+  }
+  return { textures, histogram: counts, bestAddress, bytes }
+}
+
 export async function prepareComputedScores(
   device: GPUDevice,
   earth: Pick<EarthScore, 'chunks' | 'layout'>,
@@ -223,8 +365,6 @@ export async function prepareComputedScores(
     try {
       const sites = earth.layout.sites.length
       const peakBytes = sites * 2 * 4
-      const lod0RowBytes = rowBytes(SIZE)
-      const lod0LayerBytes = lod0RowBytes * SIZE
       const lod1Width = SIZE >> 1
       const lod1LayerBytes = rowBytes(lod1Width) * lod1Width
       const packBytes = Math.min(
@@ -236,111 +376,20 @@ export async function prepareComputedScores(
       const map = (textures = reusable ? target : createScoreTextures(device, bankSize, bankCount, sites))
       ownedTextures = !reusable
       scratch = acquireScratch(device, packBytes, peakBytes)
-      const { pack, histogram, peaks, summary } = scratch
+      const { histogram, peaks, summary } = scratch
       const readback = device.createBuffer({
         label: 'Score statistics readback',
         size: histogramBytes + peakBytes,
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
       })
       ephemeral.push(readback)
-      const stride = device.limits.minUniformBufferOffsetAlignment / 4
-      const offsets = new Uint32Array(stride * batches.length)
-      // Group base-level batches into super-batches that share non-overlapping
-      // slices of `pack`, so multiple chunks run concurrently in one pass.
-      const superBatches: { index: number; batch: Batch; packLayer: number }[][] = []
-      let group: { index: number; batch: Batch; packLayer: number }[] = []
-      let usedLayers = 0
-      for (const [index, batch] of batches.entries()) {
-        if (usedLayers > 0 && usedLayers + batch.layers > lod0Capacity) {
-          superBatches.push(group)
-          group = []
-          usedLayers = 0
-        }
-        offsets.set([batch.firstSite, batch.chunkTile, usedLayers], index * stride)
-        group.push({ index, batch, packLayer: usedLayers })
-        usedLayers += batch.layers
-      }
-      if (group.length) superBatches.push(group)
-      const params = uploadBuffer(device, 'Score tile batch offsets', offsets, GPUBufferUsage.UNIFORM)
-      ephemeral.push(params)
+      const preparedBatches = prepareScoreBatches(device, batches, lod0Capacity)
+      ephemeral.push(preparedBatches.params)
       const encoder = device.createCommandEncoder({ label: 'Publish Earth Score map' })
       encoder.clearBuffer(histogram, 0, histogramBytes * histogramShards)
       encoder.clearBuffer(peaks, 0, peakBytes)
-      const baseLayout = base.getBindGroupLayout(0)
-      const mipLayout = mip.getBindGroupLayout(0)
-      const lod0X = Math.ceil(SIZE / (groupWidth * 2)),
-        lod0Y = Math.ceil(SIZE / groupHeight)
-      for (const items of superBatches) {
-        const pass = encoder.beginComputePass()
-        pass.setPipeline(base)
-        for (const { index, batch } of items) {
-          pass.setBindGroup(
-            0,
-            device.createBindGroup({
-              layout: baseLayout,
-              entries: [
-                { binding: 0, resource: { buffer: batch.chunk.scores } },
-                { binding: 1, resource: { buffer: pack } },
-                { binding: 2, resource: { buffer: histogram } },
-                { binding: 3, resource: { buffer: peaks } },
-                { binding: 4, resource: { buffer: params, offset: index * stride * 4, size: 16 } },
-              ],
-            }),
-          )
-          pass.dispatchWorkgroups(lod0X, lod0Y, batch.layers)
-        }
-        pass.end()
-        for (const { batch, packLayer } of items) {
-          encoder.copyBufferToTexture(
-            { buffer: pack, offset: packLayer * lod0LayerBytes, bytesPerRow: lod0RowBytes, rowsPerImage: SIZE },
-            { texture: map.banks[batch.bank], mipLevel: 0, origin: [0, 0, batch.layer] },
-            [SIZE, SIZE, batch.layers],
-          )
-        }
-      }
-      // Build higher mip levels bank-wide instead of per chunk batch.
-      for (let lod = 1; lod < scoreMipCount; lod++) {
-        const width = SIZE >> lod
-        const mipRowBytes = rowBytes(width)
-        const mipLayerBytes = mipRowBytes * width
-        const maxLayers = Math.max(1, Math.floor(packBytes / mipLayerBytes))
-        const x = Math.ceil(width / (groupWidth * 2)),
-          y = Math.ceil(width / groupHeight)
-        for (let bank = 0; bank < map.banks.length; bank++) {
-          const bankLayers = Math.min(bankSize, sites - bank * bankSize)
-          if (bankLayers <= 0) continue
-          const texture = map.banks[bank]
-          for (let first = 0; first < bankLayers; first += maxLayers) {
-            const layers = Math.min(bankLayers - first, maxLayers)
-            const previous = texture.createView({
-              dimension: '2d-array',
-              baseMipLevel: lod - 1,
-              mipLevelCount: 1,
-              baseArrayLayer: first,
-              arrayLayerCount: layers,
-            })
-            const pass = encoder.beginComputePass()
-            pass.setPipeline(mip)
-            pass.setBindGroup(
-              0,
-              device.createBindGroup({
-                layout: mipLayout,
-                entries: [
-                  { binding: 1, resource: { buffer: pack } },
-                  { binding: 5, resource: previous },
-                ],
-              }),
-            )
-            pass.dispatchWorkgroups(x, y, layers)
-            pass.end()
-            encoder.copyBufferToTexture(
-              { buffer: pack, bytesPerRow: mipRowBytes, rowsPerImage: width },
-              { texture, mipLevel: lod, origin: [0, 0, first] },
-              [width, width, layers],
-            )
-          }
-        }
-      }
+      encodeBaseScores(device, encoder, base, map.banks, scratch, preparedBatches)
+      encodeScoreMips(device, encoder, mip, map.banks, scratch.pack, packBytes, bankSize, sites)
       const summarizePass = encoder.beginComputePass()
       summarizePass.setPipeline(summarize)
       summarizePass.setBindGroup(
@@ -364,26 +413,7 @@ export async function prepareComputedScores(
       gpuErrors = Promise.all(errorFilters.map(() => device.popErrorScope()))
       void gpuErrors.catch(() => {})
     }
-    const readback = readBuffer(
-      staging,
-      data => {
-        const counts = new Uint32Array(data, 0, bins).slice()
-        const peaks = new Uint32Array(data, histogramBytes)
-        let bestCode = 0,
-          bestAddress: number | null = null
-        for (const [half, peak] of peaks.entries()) {
-          if (!peak) continue
-          const code = (peak >>> 16) - 1
-          // Iterating in address order preserves the first maximum on ties.
-          if (bestAddress === null || code > bestCode) {
-            bestCode = code
-            bestAddress = (half >>> 1) * tileCells + (half % 2) * 65536 + 65535 - (peak & 65535)
-          }
-        }
-        return { textures: textures!, histogram: counts, bestAddress, bytes }
-      },
-      signal,
-    )
+    const readback = readBuffer(staging, data => readScoreStatistics(data, textures!, bytes), signal)
     const [errors, result] = await Promise.all([gpuErrors, readback])
     const gpuError = errors.find(Boolean)
     if (gpuError) throw new Error(`Building the GPU score map: ${gpuError.message}`)

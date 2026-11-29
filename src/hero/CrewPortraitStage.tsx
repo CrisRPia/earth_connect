@@ -174,26 +174,235 @@ function loadImageElement(src: string, priority: 'high' | 'auto' = 'auto'): Prom
 
 const CROSSFADE_SEC = 0.34
 
-export function CrewPortraitStage({
-  members,
-  activeIndex,
-  visible,
-}: {
-  members: readonly TeamMember[]
-  activeIndex: number
+type CrewPortraitState = {
+  currIdx: number
+  prevIdx: number
+  mix: number
   visible: boolean
-}) {
+  members: readonly TeamMember[]
+  needsDraw: boolean
+  syncVisibility: (() => void) | null
+}
+
+function createPortraitProgram(gl: WebGL2RenderingContext) {
+  let prog: WebGLProgram | null = null
+  let vao: WebGLVertexArrayObject | null
+  try {
+    const vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC)
+    const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC)
+    prog = gl.createProgram()!
+    gl.attachShader(prog, vs)
+    gl.attachShader(prog, fs)
+    gl.linkProgram(prog)
+    gl.deleteShader(vs)
+    gl.deleteShader(fs)
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(prog) || 'WebGL2 program link failed')
+    }
+    vao = gl.createVertexArray()
+  } catch {
+    if (prog) gl.deleteProgram(prog)
+    return null
+  }
+  const loc = {
+    currTex: gl.getUniformLocation(prog, 'uCurrTex'),
+    currMask: gl.getUniformLocation(prog, 'uCurrMask'),
+    prevTex: gl.getUniformLocation(prog, 'uPrevTex'),
+    prevMask: gl.getUniformLocation(prog, 'uPrevMask'),
+    time: gl.getUniformLocation(prog, 'uTime'),
+    mix: gl.getUniformLocation(prog, 'uMix'),
+    motion: gl.getUniformLocation(prog, 'uMotion'),
+    currPull: gl.getUniformLocation(prog, 'uCurrPull'),
+    currPivot: gl.getUniformLocation(prog, 'uCurrPivot'),
+    prevPull: gl.getUniformLocation(prog, 'uPrevPull'),
+    prevPivot: gl.getUniformLocation(prog, 'uPrevPivot'),
+  }
+
+  gl.useProgram(prog)
+  gl.uniform1i(loc.currTex, 0)
+  gl.uniform1i(loc.currMask, 1)
+  gl.uniform1i(loc.prevTex, 2)
+  gl.uniform1i(loc.prevMask, 3)
+
+  return { prog, vao, loc }
+}
+
+function createPortraitAnimation(
+  gl: WebGL2RenderingContext,
+  canvas: HTMLCanvasElement,
+  state: CrewPortraitState,
+  { prog, vao, loc }: NonNullable<ReturnType<typeof createPortraitProgram>>,
+  slots: LoadedSlot[],
+) {
+  let disposed = false
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
+  const syncCanvasSize = () => {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    const rect = canvas.getBoundingClientRect()
+    const w = Math.max(2, Math.round(rect.width * dpr))
+    const h = Math.max(2, Math.round(rect.height * dpr))
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w
+      canvas.height = h
+      state.needsDraw = true
+    }
+  }
+  const ro = new ResizeObserver(() => {
+    syncCanvasSize()
+    syncVisibility()
+  })
+  ro.observe(canvas)
+  syncCanvasSize()
+
+  let rafId = 0
+  let lastNow = performance.now() * 0.001
+  let elapsed = 0
+
+  const drawCurrent = (reduced: boolean) => {
+    const currSlot = slots[state.currIdx]
+    const prevSlot = slots[state.prevIdx] ?? currSlot
+    const currMember = state.members[state.currIdx]
+    const prevMember = state.members[state.prevIdx] ?? currMember
+    if (!currSlot || !currMember || !prevSlot || !prevMember) return
+
+    gl.viewport(0, 0, canvas.width, canvas.height)
+    gl.useProgram(prog)
+    gl.bindVertexArray(vao)
+
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, currSlot.colorTex)
+    gl.activeTexture(gl.TEXTURE1)
+    gl.bindTexture(gl.TEXTURE_2D, currSlot.maskTex)
+    gl.activeTexture(gl.TEXTURE2)
+    gl.bindTexture(gl.TEXTURE_2D, prevSlot.colorTex)
+    gl.activeTexture(gl.TEXTURE3)
+    gl.bindTexture(gl.TEXTURE_2D, prevSlot.maskTex)
+
+    gl.uniform1f(loc.time, elapsed)
+    gl.uniform1f(loc.mix, state.mix)
+    gl.uniform1f(loc.motion, reduced ? 0 : 1)
+
+    gl.uniform2f(loc.currPull, currMember.warp.pullDir[0], currMember.warp.pullDir[1])
+    gl.uniform2f(loc.currPivot, currMember.warp.pivot[0], currMember.warp.pivot[1])
+
+    gl.uniform2f(loc.prevPull, prevMember.warp.pullDir[0], prevMember.warp.pullDir[1])
+    gl.uniform2f(loc.prevPivot, prevMember.warp.pivot[0], prevMember.warp.pivot[1])
+
+    gl.drawArrays(gl.TRIANGLES, 0, 3)
+    state.needsDraw = false
+  }
+
+  const renderFrame = (nowMs: number) => {
+    rafId = 0
+    if (disposed) return
+    if (!state.visible) return
+
+    const now = nowMs * 0.001
+    const dt = Math.min(0.05, Math.max(0, now - lastNow))
+    lastNow = now
+
+    const reduced = reducedMotion.matches
+    if (!reduced) elapsed += dt
+
+    if (state.mix < 1) {
+      state.mix = reduced ? 1 : Math.min(1, state.mix + dt / CROSSFADE_SEC)
+      state.needsDraw = true
+    }
+
+    if (!reduced || state.needsDraw) drawCurrent(reduced)
+    if (!reduced || state.mix < 1) rafId = requestAnimationFrame(renderFrame)
+  }
+
+  const syncVisibility = () => {
+    if (disposed) return
+    if (!state.visible) {
+      if (rafId) {
+        cancelAnimationFrame(rafId)
+        rafId = 0
+      }
+      return
+    }
+    lastNow = performance.now() * 0.001
+    if (state.needsDraw) drawCurrent(reducedMotion.matches)
+    if (!rafId && (!reducedMotion.matches || state.mix < 1)) {
+      rafId = requestAnimationFrame(renderFrame)
+    }
+  }
+  state.syncVisibility = syncVisibility
+
+  return {
+    syncVisibility,
+    isDisposed: () => disposed,
+    stop() {
+      disposed = true
+      state.syncVisibility = null
+      cancelAnimationFrame(rafId)
+      ro.disconnect()
+    },
+  }
+}
+
+function preloadPortraitTextures(
+  gl: WebGL2RenderingContext,
+  members: readonly TeamMember[],
+  slots: LoadedSlot[],
+  state: CrewPortraitState,
+  syncVisibility: () => void,
+  isDisposed: () => boolean,
+) {
+  const uploadSlot = (idx: number, priority: 'high' | 'auto') => {
+    const member = members[idx]
+    const slot = slots[idx]
+    if (!member || !slot) return
+    void Promise.all([loadImageElement(member.portrait, priority), loadImageElement(member.mask, priority)])
+      .then(([colorImg, maskImg]) => {
+        if (isDisposed()) return
+        gl.bindTexture(gl.TEXTURE_2D, slot.colorTex)
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, colorImg)
+        gl.generateMipmap(gl.TEXTURE_2D)
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
+
+        gl.bindTexture(gl.TEXTURE_2D, slot.maskTex)
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, maskImg)
+
+        slot.ready = true
+        if (state.currIdx === idx || state.prevIdx === idx) {
+          state.needsDraw = true
+          syncVisibility()
+        }
+      })
+      .catch(() => {
+        // Keep black placeholder on load abort/error
+      })
+  }
+
+  for (let i = 0; i < members.length; i++) {
+    slots.push({
+      colorTex: createPlaceholderTexture(gl),
+      maskTex: createPlaceholderTexture(gl),
+      ready: false,
+    })
+  }
+  // Load the initially selected crew member at high priority first, then the remaining 5.
+  const initialIdx = state.currIdx
+  uploadSlot(initialIdx, 'high')
+  for (let i = 0; i < members.length; i++) {
+    if (i !== initialIdx) uploadSlot(i, 'auto')
+  }
+}
+
+function useCrewPortrait(members: readonly TeamMember[], activeIndex: number, visible: boolean) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const [fallbackMode, setFallbackMode] = useState(false)
 
-  const stateRef = useRef({
+  const stateRef = useRef<CrewPortraitState>({
     currIdx: activeIndex,
     prevIdx: activeIndex,
     mix: 1,
     visible,
     members,
     needsDraw: true,
-    syncVisibility: null as (() => void) | null,
+    syncVisibility: null,
   })
 
   useEffect(() => {
@@ -235,204 +444,42 @@ export function CrewPortraitStage({
       return
     }
 
-    let disposed = false
-    let prog: WebGLProgram | null = null
-    let vao: WebGLVertexArrayObject | null = null
-    const slots: LoadedSlot[] = []
-
-    try {
-      const vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC)
-      const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC)
-      prog = gl.createProgram()!
-      gl.attachShader(prog, vs)
-      gl.attachShader(prog, fs)
-      gl.linkProgram(prog)
-      gl.deleteShader(vs)
-      gl.deleteShader(fs)
-      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-        throw new Error(gl.getProgramInfoLog(prog) || 'WebGL2 program link failed')
-      }
-      vao = gl.createVertexArray()
-    } catch {
-      if (prog) gl.deleteProgram(prog)
+    const program = createPortraitProgram(gl)
+    if (!program) {
       setFallbackMode(true)
       return
     }
 
-    const loc = {
-      currTex: gl.getUniformLocation(prog, 'uCurrTex'),
-      currMask: gl.getUniformLocation(prog, 'uCurrMask'),
-      prevTex: gl.getUniformLocation(prog, 'uPrevTex'),
-      prevMask: gl.getUniformLocation(prog, 'uPrevMask'),
-      time: gl.getUniformLocation(prog, 'uTime'),
-      mix: gl.getUniformLocation(prog, 'uMix'),
-      motion: gl.getUniformLocation(prog, 'uMotion'),
-      currPull: gl.getUniformLocation(prog, 'uCurrPull'),
-      currPivot: gl.getUniformLocation(prog, 'uCurrPivot'),
-      prevPull: gl.getUniformLocation(prog, 'uPrevPull'),
-      prevPivot: gl.getUniformLocation(prog, 'uPrevPivot'),
-    }
-
-    gl.useProgram(prog)
-    gl.uniform1i(loc.currTex, 0)
-    gl.uniform1i(loc.currMask, 1)
-    gl.uniform1i(loc.prevTex, 2)
-    gl.uniform1i(loc.prevMask, 3)
-
-    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
-    const syncCanvasSize = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2)
-      const rect = canvas.getBoundingClientRect()
-      const w = Math.max(2, Math.round(rect.width * dpr))
-      const h = Math.max(2, Math.round(rect.height * dpr))
-      if (canvas.width !== w || canvas.height !== h) {
-        canvas.width = w
-        canvas.height = h
-        stateRef.current.needsDraw = true
-      }
-    }
-    const ro = new ResizeObserver(() => {
-      syncCanvasSize()
-      syncVisibility()
-    })
-    ro.observe(canvas)
-    syncCanvasSize()
-
-    let rafId = 0
-    let lastNow = performance.now() * 0.001
-    let elapsed = 0
-
-    const drawCurrent = (reduced: boolean) => {
-      const st = stateRef.current
-      const currSlot = slots[st.currIdx]
-      const prevSlot = slots[st.prevIdx] ?? currSlot
-      const currMember = st.members[st.currIdx]
-      const prevMember = st.members[st.prevIdx] ?? currMember
-      if (!currSlot || !currMember || !prevSlot || !prevMember) return
-
-      gl.viewport(0, 0, canvas.width, canvas.height)
-      gl.useProgram(prog)
-      gl.bindVertexArray(vao)
-
-      gl.activeTexture(gl.TEXTURE0)
-      gl.bindTexture(gl.TEXTURE_2D, currSlot.colorTex)
-      gl.activeTexture(gl.TEXTURE1)
-      gl.bindTexture(gl.TEXTURE_2D, currSlot.maskTex)
-      gl.activeTexture(gl.TEXTURE2)
-      gl.bindTexture(gl.TEXTURE_2D, prevSlot.colorTex)
-      gl.activeTexture(gl.TEXTURE3)
-      gl.bindTexture(gl.TEXTURE_2D, prevSlot.maskTex)
-
-      gl.uniform1f(loc.time, elapsed)
-      gl.uniform1f(loc.mix, st.mix)
-      gl.uniform1f(loc.motion, reduced ? 0 : 1)
-
-      gl.uniform2f(loc.currPull, currMember.warp.pullDir[0], currMember.warp.pullDir[1])
-      gl.uniform2f(loc.currPivot, currMember.warp.pivot[0], currMember.warp.pivot[1])
-
-      gl.uniform2f(loc.prevPull, prevMember.warp.pullDir[0], prevMember.warp.pullDir[1])
-      gl.uniform2f(loc.prevPivot, prevMember.warp.pivot[0], prevMember.warp.pivot[1])
-
-      gl.drawArrays(gl.TRIANGLES, 0, 3)
-      st.needsDraw = false
-    }
-
-    const renderFrame = (nowMs: number) => {
-      rafId = 0
-      if (disposed) return
-      const st = stateRef.current
-      if (!st.visible) return
-
-      const now = nowMs * 0.001
-      const dt = Math.min(0.05, Math.max(0, now - lastNow))
-      lastNow = now
-
-      const reduced = reducedMotion.matches
-      if (!reduced) elapsed += dt
-
-      if (st.mix < 1) {
-        st.mix = reduced ? 1 : Math.min(1, st.mix + dt / CROSSFADE_SEC)
-        st.needsDraw = true
-      }
-
-      if (!reduced || st.needsDraw) drawCurrent(reduced)
-      if (!reduced || st.mix < 1) rafId = requestAnimationFrame(renderFrame)
-    }
-
-    const syncVisibility = () => {
-      if (disposed) return
-      const st = stateRef.current
-      if (!st.visible) {
-        if (rafId) {
-          cancelAnimationFrame(rafId)
-          rafId = 0
-        }
-        return
-      }
-      lastNow = performance.now() * 0.001
-      if (st.needsDraw) drawCurrent(reducedMotion.matches)
-      if (!rafId && (!reducedMotion.matches || st.mix < 1)) {
-        rafId = requestAnimationFrame(renderFrame)
-      }
-    }
+    const slots: LoadedSlot[] = []
     const state = stateRef.current
-    state.syncVisibility = syncVisibility
-
-    const uploadSlot = (idx: number, priority: 'high' | 'auto') => {
-      const member = members[idx]
-      const slot = slots[idx]
-      if (!member || !slot) return
-      void Promise.all([loadImageElement(member.portrait, priority), loadImageElement(member.mask, priority)])
-        .then(([colorImg, maskImg]) => {
-          if (disposed) return
-          gl.bindTexture(gl.TEXTURE_2D, slot.colorTex)
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, colorImg)
-          gl.generateMipmap(gl.TEXTURE_2D)
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
-
-          gl.bindTexture(gl.TEXTURE_2D, slot.maskTex)
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, maskImg)
-
-          slot.ready = true
-          if (state.currIdx === idx || state.prevIdx === idx) {
-            state.needsDraw = true
-            syncVisibility()
-          }
-        })
-        .catch(() => {
-          // Keep black placeholder on load abort/error
-        })
-    }
-
-    for (let i = 0; i < members.length; i++) {
-      slots.push({
-        colorTex: createPlaceholderTexture(gl),
-        maskTex: createPlaceholderTexture(gl),
-        ready: false,
-      })
-    }
-    // Load the initially selected crew member at high priority first, then the remaining 5.
-    const initialIdx = state.currIdx
-    uploadSlot(initialIdx, 'high')
-    for (let i = 0; i < members.length; i++) {
-      if (i !== initialIdx) uploadSlot(i, 'auto')
-    }
-
-    syncVisibility()
+    const animation = createPortraitAnimation(gl, canvas, state, program, slots)
+    preloadPortraitTextures(gl, members, slots, state, animation.syncVisibility, animation.isDisposed)
+    animation.syncVisibility()
 
     return () => {
-      disposed = true
-      state.syncVisibility = null
-      cancelAnimationFrame(rafId)
-      ro.disconnect()
+      animation.stop()
       for (const slot of slots) {
         gl.deleteTexture(slot.colorTex)
         gl.deleteTexture(slot.maskTex)
       }
-      if (vao) gl.deleteVertexArray(vao)
-      if (prog) gl.deleteProgram(prog)
+      if (program.vao) gl.deleteVertexArray(program.vao)
+      gl.deleteProgram(program.prog)
     }
   }, [members])
+
+  return { canvasRef, fallbackMode }
+}
+
+export function CrewPortraitStage({
+  members,
+  activeIndex,
+  visible,
+}: {
+  members: readonly TeamMember[]
+  activeIndex: number
+  visible: boolean
+}) {
+  const { canvasRef, fallbackMode } = useCrewPortrait(members, activeIndex, visible)
 
   const activeMember = members[activeIndex] ?? members[0]
 

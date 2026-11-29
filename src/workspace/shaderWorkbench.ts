@@ -197,64 +197,90 @@ export async function mountShaderWorkbench(host: HTMLElement, callbacks: Workben
   await groups.whenRestored
   signal?.throwIfAborted()
   currentMount?.()
-  host.classList.add('shader-workbench')
-  const attachment = renderEditorPart(host)
-  const parking = host.ownerDocument.createElement('div')
-  parking.hidden = true
-  host.append(parking)
-  const subscriptions = [attachment]
-  const groupSubscriptions = new Map<number, { dispose: () => void }>()
-  let disposed = false
-  let syncing = false
-  let updateScheduled = false
-  let selectedId: string | undefined
-  let visiblePreviews: string[] = []
-  const previewHosts = new Map<string, HTMLElement>()
-  const previewGroupIds = new Map<string, number>()
-  const sourceGroupIds = new Map<string, number>()
+  return new ShaderWorkbenchSession(host, callbacks, groups, editorService, codeEditorService).mount()
+}
 
-  function findPreview(group: IEditorGroup, fileId: string) {
-    return group.editors.find(input => input instanceof ShaderPreviewInput && input.fileId === fileId)
+function findPreview(group: IEditorGroup, fileId: string) {
+  return group.editors.find(input => input instanceof ShaderPreviewInput && input.fileId === fileId)
+}
+
+type OpenPreview = { group: IEditorGroup; input: ShaderPreviewInput }
+
+class ShaderWorkbenchSession {
+  private readonly parking: HTMLElement
+  private readonly subscriptions: { dispose: () => void }[]
+  private readonly groupSubscriptions = new Map<number, { dispose: () => void }>()
+  private disposed = false
+  private syncing = false
+  private updateScheduled = false
+  private selectedId: string | undefined
+  private visiblePreviews: string[] = []
+  private readonly previewHosts = new Map<string, HTMLElement>()
+  private readonly previewGroupIds = new Map<string, number>()
+  private readonly sourceGroupIds = new Map<string, number>()
+
+  constructor(
+    private readonly host: HTMLElement,
+    private readonly callbacks: WorkbenchCallbacks,
+    private readonly groups: IEditorGroupsService,
+    private readonly editorService: IEditorService,
+    private readonly codeEditorService: ICodeEditorService,
+  ) {
+    host.classList.add('shader-workbench')
+    const attachment = renderEditorPart(host)
+    this.parking = host.ownerDocument.createElement('div')
+    this.parking.hidden = true
+    host.append(this.parking)
+    this.subscriptions = [attachment]
   }
 
-  function updatePreviews() {
-    const open = new Map<string, { group: IEditorGroup; input: ShaderPreviewInput }>()
-    for (const group of groups.mainPart.getGroups(GroupsOrder.GRID_APPEARANCE)) {
+  private collectOpenPreviews() {
+    const open = new Map<string, OpenPreview>()
+    for (const group of this.groups.mainPart.getGroups(GroupsOrder.GRID_APPEARANCE)) {
       for (const input of group.editors) {
         if (!(input instanceof ShaderPreviewInput)) continue
         const existing = open.get(input.fileId)
         // Native whole-group copies can clone a singleton tab.
-        if (existing && group.id === previewGroupIds.get(input.fileId)) {
-          void existing.group.closeEditor(existing.input, { preserveFocus: true })
-          open.set(input.fileId, { group, input })
-        } else if (existing) {
+        if (existing && group.id !== this.previewGroupIds.get(input.fileId)) {
           void group.closeEditor(input, { preserveFocus: true })
-        } else {
-          open.set(input.fileId, { group, input })
+          continue
         }
+        if (existing) void existing.group.closeEditor(existing.input, { preserveFocus: true })
+        open.set(input.fileId, { group, input })
       }
     }
+    return open
+  }
+
+  private parkOrRemovePreviews(open: ReadonlyMap<string, OpenPreview>) {
     let changed = false
-    for (const [fileId, previewHost] of previewHosts) {
+    for (const [fileId, previewHost] of this.previewHosts) {
       const entry = open.get(fileId)
       const pane = entry?.group.activeEditorPane
-      if (!(pane instanceof ShaderPreviewPane) || pane.input !== entry?.input) movePreviewHost(previewHost, parking)
+      if (!(pane instanceof ShaderPreviewPane) || pane.input !== entry?.input)
+        movePreviewHost(previewHost, this.parking)
       if (entry) continue
-      callbacks.onPreviewHost(fileId, undefined)
+      this.callbacks.onPreviewHost(fileId, undefined)
       previewHost.remove()
-      previewHosts.delete(fileId)
+      this.previewHosts.delete(fileId)
       changed = true
     }
+    return changed
+  }
+
+  private updatePreviews() {
+    const open = this.collectOpenPreviews()
+    let changed = this.parkOrRemovePreviews(open)
     const visible: string[] = []
     for (const [fileId, { group, input }] of open) {
-      previewGroupIds.set(fileId, group.id)
-      let previewHost = previewHosts.get(fileId)
+      this.previewGroupIds.set(fileId, group.id)
+      let previewHost = this.previewHosts.get(fileId)
       if (!previewHost) {
-        previewHost = callbacks.takePrewarmedHost?.(fileId) ?? host.ownerDocument.createElement('div')
+        previewHost = this.callbacks.takePrewarmedHost?.(fileId) ?? this.host.ownerDocument.createElement('div')
         previewHost.className = 'sky-preview-host'
-        movePreviewHost(previewHost, parking)
-        previewHosts.set(fileId, previewHost)
-        callbacks.onPreviewHost(fileId, previewHost)
+        movePreviewHost(previewHost, this.parking)
+        this.previewHosts.set(fileId, previewHost)
+        this.callbacks.onPreviewHost(fileId, previewHost)
         changed = true
       }
       const pane = group.activeEditorPane
@@ -263,25 +289,30 @@ export async function mountShaderWorkbench(host: HTMLElement, callbacks: Workben
         visible.push(fileId)
       }
     }
-    if (changed) callbacks.onPreviewOpenChange([...previewHosts.keys()])
-    if (visible.length !== visiblePreviews.length || visible.some((id, index) => id !== visiblePreviews[index])) {
-      visiblePreviews = visible
-      callbacks.onVisiblePreviews(visible)
+    if (changed) this.callbacks.onPreviewOpenChange([...this.previewHosts.keys()])
+    if (
+      visible.length !== this.visiblePreviews.length ||
+      visible.some((id, index) => id !== this.visiblePreviews[index])
+    ) {
+      this.visiblePreviews = visible
+      this.callbacks.onVisiblePreviews(visible)
     }
   }
 
-  function editors() {
-    return codeEditorService.listCodeEditors().filter(codeEditor => host.contains(codeEditor.getContainerDomNode()))
+  private editors() {
+    return this.codeEditorService
+      .listCodeEditors()
+      .filter(codeEditor => this.host.contains(codeEditor.getContainerDomNode()))
   }
 
-  function activeEditor() {
-    const control = editorService.activeTextEditorControl
-    return isCodeEditor(control) && host.contains(control.getContainerDomNode()) ? control : undefined
+  private activeEditor() {
+    const control = this.editorService.activeTextEditorControl
+    return isCodeEditor(control) && this.host.contains(control.getContainerDomNode()) ? control : undefined
   }
 
-  function saveLayout() {
-    if (disposed || syncing || !layoutRestored) return
-    const part = groups.mainPart
+  private saveLayout = () => {
+    if (this.disposed || this.syncing || !layoutRestored) return
+    const part = this.groups.mainPart
     const ordered = part.getGroups(GroupsOrder.GRID_APPEARANCE)
     function layoutTab(input: IEditorGroup['activeEditor']): LayoutTab | undefined {
       return input instanceof ShaderPreviewInput ? { previewFileId: input.fileId } : getFileId(input?.resource)
@@ -304,27 +335,27 @@ export async function mountShaderWorkbench(host: HTMLElement, callbacks: Workben
     }
   }
 
-  function scheduleUpdate() {
-    if (updateScheduled) return
-    updateScheduled = true
+  private scheduleUpdate = () => {
+    if (this.updateScheduled) return
+    this.updateScheduled = true
     queueMicrotask(() => {
-      updateScheduled = false
-      if (disposed || syncing) return
-      updatePreviews()
-      const fileId = getFileId(groups.activeGroup.activeEditor?.resource)
-      if (fileId && fileId !== selectedId) {
-        selectedId = fileId
-        callbacks.onSelect(fileId)
+      this.updateScheduled = false
+      if (this.disposed || this.syncing) return
+      this.updatePreviews()
+      const fileId = getFileId(this.groups.activeGroup.activeEditor?.resource)
+      if (fileId && fileId !== this.selectedId) {
+        this.selectedId = fileId
+        this.callbacks.onSelect(fileId)
       }
-      callbacks.onEditor(activeEditor())
-      saveLayout()
+      this.callbacks.onEditor(this.activeEditor())
+      this.saveLayout()
     })
   }
 
-  function trackGroup(group: IEditorGroup) {
-    const model = group.onDidModelChange(scheduleUpdate)
-    const active = group.onDidActiveEditorChange(scheduleUpdate)
-    groupSubscriptions.set(group.id, {
+  private trackGroup(group: IEditorGroup) {
+    const model = group.onDidModelChange(this.scheduleUpdate)
+    const active = group.onDidActiveEditorChange(this.scheduleUpdate)
+    this.groupSubscriptions.set(group.id, {
       dispose() {
         model.dispose()
         active.dispose()
@@ -332,10 +363,10 @@ export async function mountShaderWorkbench(host: HTMLElement, callbacks: Workben
     })
   }
 
-  function open(fileId: string, group: IEditorGroup, inactive = false) {
+  private open(fileId: string, group: IEditorGroup, inactive = false) {
     const entry = filesById.get(fileId)
     if (!entry) return
-    return editorService.openEditor(
+    return this.editorService.openEditor(
       {
         resource: entry.resource,
         options: { pinned: true, inactive, preserveFocus: true, index: inactive ? group.count : undefined },
@@ -344,7 +375,7 @@ export async function mountShaderWorkbench(host: HTMLElement, callbacks: Workben
     )
   }
 
-  function openPreview(fileId: string, group: IEditorGroup, inactive = false) {
+  private openPreview(fileId: string, group: IEditorGroup, inactive = false) {
     const entry = filesById.get(fileId)
     if (!entry) return
     return group.openEditor(findPreview(group, fileId) ?? new ShaderPreviewInput(fileId, entry.name), {
@@ -355,260 +386,322 @@ export async function mountShaderWorkbench(host: HTMLElement, callbacks: Workben
     })
   }
 
-  function addPreviewGroup(source: IEditorGroup) {
-    return groups.mainPart.addGroup(source, host.clientWidth >= 760 ? GroupDirection.RIGHT : GroupDirection.UP)
+  private addPreviewGroup(source: IEditorGroup) {
+    return this.groups.mainPart.addGroup(
+      source,
+      this.host.clientWidth >= 760 ? GroupDirection.RIGHT : GroupDirection.UP,
+    )
   }
 
-  async function activateShader(fileId: string, fallback: IEditorGroup) {
+  private async activateShader(fileId: string, fallback: IEditorGroup) {
     const entry = filesById.get(fileId)
     if (!entry) return
-    const active = groups.activeGroup
-    const previous = sourceGroupIds.get(fileId)
+    const active = this.groups.activeGroup
+    const previous = this.sourceGroupIds.get(fileId)
     const group =
       (active.findEditors(entry.resource).length > 0 ? active : undefined) ??
-      groups.mainPart
+      this.groups.mainPart
         .getGroups(GroupsOrder.GRID_APPEARANCE)
         .find(candidate => candidate.findEditors(entry.resource).length > 0) ??
-      (previous === undefined ? undefined : groups.mainPart.getGroup(previous)) ??
+      (previous === undefined ? undefined : this.groups.mainPart.getGroup(previous)) ??
       fallback
-    await open(fileId, group)
-    groups.activateGroup(group)
+    await this.open(fileId, group)
+    this.groups.activateGroup(group)
   }
 
-  subscriptions.push(
-    groups.onDidChangeActiveGroup(scheduleUpdate),
-    editorService.onDidActiveEditorChange(scheduleUpdate),
-    editorService.onDidVisibleEditorsChange(scheduleUpdate),
-    codeEditorService.onCodeEditorAdd(scheduleUpdate),
-    groups.onDidAddGroup(group => {
-      trackGroup(group)
-      scheduleUpdate()
-    }),
-    groups.onDidMoveGroup(scheduleUpdate),
-    groups.onDidRemoveGroup(group => {
-      groupSubscriptions.get(group.id)?.dispose()
-      groupSubscriptions.delete(group.id)
-      scheduleUpdate()
-    }),
-    editorService.onDidCloseEditor(event => {
-      if (disposed || syncing || event.context === EditorCloseContext.MOVE) return
-      if (event.editor instanceof ShaderPreviewInput) {
-        const { fileId } = event.editor
-        queueMicrotask(() => {
-          if (!disposed && groups.mainPart.getGroups(GroupsOrder.GRID_APPEARANCE).every(group => group.isEmpty)) {
-            callbacks.onReopen(fileId)
-          }
-        })
-        return
-      }
-      const id = getFileId(event.editor.resource)
-      const entry = id && filesById.get(id)
-      if (!entry || groups.groups.some(group => group.findEditors(entry.resource).length > 0)) return
-      sourceGroupIds.set(entry.id, event.groupId)
-      if (!callbacks.onClose(entry.id)) {
-        queueMicrotask(() => {
-          if (!disposed) void open(entry.id, groups.getGroup(event.groupId) ?? groups.activeGroup)
-        })
-      }
-      scheduleUpdate()
-    }),
-  )
-  groups.groups.forEach(trackGroup)
-  window.addEventListener('pagehide', saveLayout)
+  private subscribe() {
+    this.subscriptions.push(
+      this.groups.onDidChangeActiveGroup(this.scheduleUpdate),
+      this.editorService.onDidActiveEditorChange(this.scheduleUpdate),
+      this.editorService.onDidVisibleEditorsChange(this.scheduleUpdate),
+      this.codeEditorService.onCodeEditorAdd(this.scheduleUpdate),
+      this.groups.onDidAddGroup(group => {
+        this.trackGroup(group)
+        this.scheduleUpdate()
+      }),
+      this.groups.onDidMoveGroup(this.scheduleUpdate),
+      this.groups.onDidRemoveGroup(group => {
+        this.groupSubscriptions.get(group.id)?.dispose()
+        this.groupSubscriptions.delete(group.id)
+        this.scheduleUpdate()
+      }),
+      this.editorService.onDidCloseEditor(event => {
+        if (this.disposed || this.syncing || event.context === EditorCloseContext.MOVE) return
+        if (event.editor instanceof ShaderPreviewInput) {
+          const { fileId } = event.editor
+          queueMicrotask(() => {
+            if (
+              !this.disposed &&
+              this.groups.mainPart.getGroups(GroupsOrder.GRID_APPEARANCE).every(group => group.isEmpty)
+            ) {
+              this.callbacks.onReopen(fileId)
+            }
+          })
+          return
+        }
+        const id = getFileId(event.editor.resource)
+        const entry = id && filesById.get(id)
+        if (!entry || this.groups.groups.some(group => group.findEditors(entry.resource).length > 0)) return
+        this.sourceGroupIds.set(entry.id, event.groupId)
+        if (!this.callbacks.onClose(entry.id)) {
+          queueMicrotask(() => {
+            if (!this.disposed) void this.open(entry.id, this.groups.getGroup(event.groupId) ?? this.groups.activeGroup)
+          })
+        }
+        this.scheduleUpdate()
+      }),
+    )
+    this.groups.groups.forEach(group => this.trackGroup(group))
+    window.addEventListener('pagehide', this.saveLayout)
+  }
 
-  async function sync(files: readonly ShaderFile[], openFileIds: readonly string[], activeFileId: string) {
-    const apply = async () => {
-      if (disposed) return
-      syncing = true
-      const selectionChanged = selectedId !== activeFileId
-      selectedId = activeFileId
-      try {
-        const present = new Map(files.map(file => [file.id, file]))
-        const openIds = new Set(openFileIds)
-        for (const group of groups.mainPart.getGroups(GroupsOrder.GRID_APPEARANCE)) {
-          for (const input of group.editors) {
-            if (!(input instanceof ShaderPreviewInput)) continue
-            const file = present.get(input.fileId)
-            if (file) input.setFileName(file.name)
-            else {
-              await group.closeEditor(input, { preserveFocus: true })
-              previewGroupIds.delete(input.fileId)
-            }
-          }
-        }
-        for (const entry of [...filesById.values()]) {
-          const file = present.get(entry.id)
-          const obsolete = !file || file.name !== entry.name
-          if (file && openIds.has(entry.id)) {
-            if (!obsolete) continue
-            const replacement = await addFile(file)
-            for (const group of groups.groups) {
-              const inputs = group.findEditors(entry.resource)
-              if (inputs.length > 0)
-                await editorService.replaceEditors(
-                  inputs.map(input => ({
-                    editor: input,
-                    replacement: { resource: replacement.resource },
-                    forceReplaceDirty: true,
-                  })),
-                  group,
-                )
-            }
-          } else {
-            const toClose = groups.groups.flatMap(group =>
-              group.findEditors(entry.resource).map(input => ({ groupId: group.id, editor: input })),
-            )
-            if (toClose.length > 0) await editorService.closeEditors(toClose)
-          }
-          if (!obsolete) continue
-          entry.reference.dispose()
-          entry.registration.dispose()
-          if (filesById.get(entry.id) === entry) filesById.delete(entry.id)
-          filesByResource.delete(entry.resource.toString())
-        }
-        for (const file of files) {
-          if (!filesById.has(file.id)) await addFile(file)
-        }
-        if (disposed) return
-        const firstLayout = !layoutRestored
-        let addPreview = false
-        let freshLayout = false
-        if (firstLayout) {
-          const saved = loadLayout(activeFileId)
-          freshLayout = !saved
-          addPreview = saved?.addPreview ?? true
-          if (saved) {
-            const { snapshot } = saved
-            groups.mainPart.applyLayout(snapshot.layout)
-            const ordered = groups.mainPart.getGroups(GroupsOrder.GRID_APPEARANCE)
-            const restoredPreviews = new Set<string>()
-            for (const [index, group] of ordered.entries()) {
-              const previous = snapshot.groups[index]
-              if (!previous) continue
-              for (const tab of previous.tabs) {
-                if (typeof tab === 'string') {
-                  if (openIds.has(tab)) await open(tab, group, true)
-                } else if (!restoredPreviews.has(tab.previewFileId)) {
-                  restoredPreviews.add(tab.previewFileId)
-                  await openPreview(tab.previewFileId, group, true)
-                }
-              }
-              const active = previous.active
-              if (typeof active === 'string') {
-                if (openIds.has(active)) await open(active, group)
-              } else if (active && findPreview(group, active.previewFileId)) {
-                await openPreview(active.previewFileId, group)
-              }
-            }
-            const group = ordered[snapshot.activeGroup]
-            if (group) groups.activateGroup(group)
-          }
-        }
-        const activeGroup = groups.activeGroup
-        const previewActive = activeGroup.activeEditor instanceof ShaderPreviewInput
-        const target = previewActive
-          ? (groups.mainPart
-              .getGroups(GroupsOrder.GRID_APPEARANCE)
-              .find(group => group.editors.some(input => getFileId(input.resource))) ?? activeGroup)
-          : activeGroup
-        let openedActiveFile = false
-        for (const id of openFileIds) {
-          const entry = filesById.get(id)
-          if (entry && !groups.groups.some(group => group.findEditors(entry.resource).length > 0)) {
-            const affinity = sourceGroupIds.get(id)
-            const destination = (affinity === undefined ? undefined : groups.mainPart.getGroup(affinity)) ?? target
-            await open(id, destination, true)
-            if (id === activeFileId) openedActiveFile = true
-          }
-        }
-        if (openIds.has(activeFileId) && (!previewActive || (!firstLayout && (selectionChanged || openedActiveFile)))) {
-          if (getFileId(activeGroup.activeEditor?.resource) !== activeFileId) await activateShader(activeFileId, target)
-        }
-        if (addPreview || groups.mainPart.getGroups(GroupsOrder.GRID_APPEARANCE).every(group => group.isEmpty)) {
-          const priorGroup = groups.activeGroup
-          const previewGroup = priorGroup.isEmpty ? priorGroup : addPreviewGroup(priorGroup)
-          const width = host.clientWidth
-          if (freshLayout && width >= 760 && previewGroup !== priorGroup) {
-            const shaderShare = Math.min(0.4, 680 / width)
-            groups.mainPart.applyLayout({
-              orientation: GroupOrientation.HORIZONTAL,
-              groups: [{ size: shaderShare }, { size: 1 - shaderShare }],
-            })
-          }
-          await openPreview(activeFileId, previewGroup)
-          groups.activateGroup(priorGroup)
-        }
-        layoutRestored = true
-      } finally {
-        syncing = false
-        if (!disposed) {
-          updatePreviews()
-          callbacks.onEditor(activeEditor())
-          saveLayout()
-        }
-      }
-    }
-    const pending = syncQueue.then(apply)
+  private async sync(files: readonly ShaderFile[], openFileIds: readonly string[], activeFileId: string) {
+    const pending = syncQueue.then(() => this.applyProject(files, openFileIds, activeFileId))
     syncQueue = pending.catch(() => {})
     return pending
   }
 
-  function dispose() {
-    if (disposed) return
-    saveLayout()
-    disposed = true
-    for (const [fileId, previewHost] of previewHosts) {
-      callbacks.onPreviewHost(fileId, undefined)
+  private async applyProject(files: readonly ShaderFile[], openFileIds: readonly string[], activeFileId: string) {
+    if (this.disposed) return
+    this.syncing = true
+    const selectionChanged = this.selectedId !== activeFileId
+    this.selectedId = activeFileId
+    try {
+      const present = new Map(files.map(file => [file.id, file]))
+      const openIds = new Set(openFileIds)
+      await this.syncPreviewTabs(present)
+      if (this.disposed) return
+      await this.syncFiles(files, present, openIds)
+      if (this.disposed) return
+
+      const firstLayout = !layoutRestored
+      const saved = firstLayout ? loadLayout(activeFileId) : undefined
+      if (saved) await this.restoreLayout(saved.snapshot, openIds)
+      if (this.disposed) return
+      await this.syncSourceTabs(openFileIds, openIds, activeFileId, firstLayout, selectionChanged)
+      if (this.disposed) return
+      if ((firstLayout && (saved?.addPreview ?? true)) || this.orderedGroups().every(group => group.isEmpty)) {
+        await this.openDefaultPreview(activeFileId, firstLayout && !saved)
+      }
+      layoutRestored = true
+    } finally {
+      this.syncing = false
+      if (!this.disposed) {
+        this.updatePreviews()
+        this.callbacks.onEditor(this.activeEditor())
+        this.saveLayout()
+      }
+    }
+  }
+
+  private orderedGroups() {
+    return this.groups.mainPart.getGroups(GroupsOrder.GRID_APPEARANCE)
+  }
+
+  private async syncPreviewTabs(present: ReadonlyMap<string, ShaderFile>) {
+    for (const group of this.orderedGroups()) {
+      for (const input of group.editors) {
+        if (!(input instanceof ShaderPreviewInput)) continue
+        const file = present.get(input.fileId)
+        if (file) input.setFileName(file.name)
+        else {
+          await group.closeEditor(input, { preserveFocus: true })
+          this.previewGroupIds.delete(input.fileId)
+        }
+      }
+    }
+  }
+
+  private async syncFiles(
+    files: readonly ShaderFile[],
+    present: ReadonlyMap<string, ShaderFile>,
+    openIds: ReadonlySet<string>,
+  ) {
+    for (const entry of [...filesById.values()]) {
+      const file = present.get(entry.id)
+      const obsolete = !file || file.name !== entry.name
+      if (file && openIds.has(entry.id)) {
+        if (!obsolete) continue
+        const replacement = await addFile(file)
+        await this.replaceFileEditors(entry, replacement)
+      } else {
+        const toClose = this.groups.groups.flatMap(group =>
+          group.findEditors(entry.resource).map(input => ({ groupId: group.id, editor: input })),
+        )
+        if (toClose.length > 0) await this.editorService.closeEditors(toClose)
+      }
+      if (!obsolete) continue
+      entry.reference.dispose()
+      entry.registration.dispose()
+      if (filesById.get(entry.id) === entry) filesById.delete(entry.id)
+      filesByResource.delete(entry.resource.toString())
+    }
+    for (const file of files) {
+      if (!filesById.has(file.id)) await addFile(file)
+    }
+  }
+
+  private async replaceFileEditors(entry: FileEntry, replacement: FileEntry) {
+    for (const group of this.groups.groups) {
+      const inputs = group.findEditors(entry.resource)
+      if (inputs.length === 0) continue
+      await this.editorService.replaceEditors(
+        inputs.map(input => ({
+          editor: input,
+          replacement: { resource: replacement.resource },
+          forceReplaceDirty: true,
+        })),
+        group,
+      )
+    }
+  }
+
+  private async restoreLayout(snapshot: EditorLayout, openIds: ReadonlySet<string>) {
+    this.groups.mainPart.applyLayout(snapshot.layout)
+    const ordered = this.orderedGroups()
+    const restoredPreviews = new Set<string>()
+    for (const [index, group] of ordered.entries()) {
+      const previous = snapshot.groups[index]
+      if (previous) await this.restoreGroup(group, previous, openIds, restoredPreviews)
+    }
+    const group = ordered[snapshot.activeGroup]
+    if (group) this.groups.activateGroup(group)
+  }
+
+  private async restoreGroup(
+    group: IEditorGroup,
+    previous: EditorLayout['groups'][number],
+    openIds: ReadonlySet<string>,
+    restoredPreviews: Set<string>,
+  ) {
+    for (const tab of previous.tabs) {
+      if (typeof tab === 'string') {
+        if (openIds.has(tab)) await this.open(tab, group, true)
+      } else if (!restoredPreviews.has(tab.previewFileId)) {
+        restoredPreviews.add(tab.previewFileId)
+        await this.openPreview(tab.previewFileId, group, true)
+      }
+    }
+    const active = previous.active
+    if (typeof active === 'string') {
+      if (openIds.has(active)) await this.open(active, group)
+    } else if (active && findPreview(group, active.previewFileId)) {
+      await this.openPreview(active.previewFileId, group)
+    }
+  }
+
+  private async syncSourceTabs(
+    openFileIds: readonly string[],
+    openIds: ReadonlySet<string>,
+    activeFileId: string,
+    firstLayout: boolean,
+    selectionChanged: boolean,
+  ) {
+    const activeGroup = this.groups.activeGroup
+    const previewActive = activeGroup.activeEditor instanceof ShaderPreviewInput
+    const target = previewActive
+      ? (this.orderedGroups().find(group => group.editors.some(input => getFileId(input.resource))) ?? activeGroup)
+      : activeGroup
+    let openedActiveFile = false
+    for (const id of openFileIds) {
+      const entry = filesById.get(id)
+      if (!entry || this.groups.groups.some(group => group.findEditors(entry.resource).length > 0)) continue
+      const affinity = this.sourceGroupIds.get(id)
+      const destination = (affinity === undefined ? undefined : this.groups.mainPart.getGroup(affinity)) ?? target
+      await this.open(id, destination, true)
+      if (id === activeFileId) openedActiveFile = true
+    }
+    const keepPreviewActive = previewActive && (firstLayout || (!selectionChanged && !openedActiveFile))
+    if (
+      openIds.has(activeFileId) &&
+      !keepPreviewActive &&
+      getFileId(activeGroup.activeEditor?.resource) !== activeFileId
+    ) {
+      await this.activateShader(activeFileId, target)
+    }
+  }
+
+  private async openDefaultPreview(activeFileId: string, freshLayout: boolean) {
+    const priorGroup = this.groups.activeGroup
+    const previewGroup = priorGroup.isEmpty ? priorGroup : this.addPreviewGroup(priorGroup)
+    const width = this.host.clientWidth
+    if (freshLayout && width >= 760 && previewGroup !== priorGroup) {
+      const shaderShare = Math.min(0.4, 680 / width)
+      this.groups.mainPart.applyLayout({
+        orientation: GroupOrientation.HORIZONTAL,
+        groups: [{ size: shaderShare }, { size: 1 - shaderShare }],
+      })
+    }
+    await this.openPreview(activeFileId, previewGroup)
+    this.groups.activateGroup(priorGroup)
+  }
+
+  private dispose = () => {
+    if (this.disposed) return
+    this.saveLayout()
+    this.disposed = true
+    for (const [fileId, previewHost] of this.previewHosts) {
+      this.callbacks.onPreviewHost(fileId, undefined)
       previewHost.remove()
     }
-    callbacks.onPreviewOpenChange([])
-    callbacks.onVisiblePreviews([])
-    parking.remove()
-    window.removeEventListener('pagehide', saveLayout)
-    subscriptions.forEach(subscription => subscription.dispose())
-    groupSubscriptions.forEach(subscription => subscription.dispose())
-    if (currentMount === dispose) currentMount = undefined
+    this.callbacks.onPreviewOpenChange([])
+    this.callbacks.onVisiblePreviews([])
+    this.parking.remove()
+    window.removeEventListener('pagehide', this.saveLayout)
+    this.subscriptions.forEach(subscription => subscription.dispose())
+    this.groupSubscriptions.forEach(subscription => subscription.dispose())
+    if (currentMount === this.dispose) currentMount = undefined
   }
-  currentMount = dispose
 
-  return {
-    sync,
-    editors,
-    dispose,
-    renderVisibleEditors() {
-      for (const editor of editors()) {
-        const container = editor.getContainerDomNode()
-        if (container.clientWidth && container.clientHeight) editor.render(true)
-      }
-    },
-    model: (fileId: string) => filesById.get(fileId)?.model,
-    focus: () => activeEditor()?.focus(),
-    async focusShader(fileId: string) {
-      await syncQueue
-      if (disposed) return
-      await activateShader(fileId, groups.activeGroup)
-      activeEditor()?.focus()
-    },
-    async showPreview(fileId: string) {
-      await syncQueue
-      const entry = filesById.get(fileId)
-      if (disposed || !entry) return
-      const main = groups.mainPart
-      const ordered = main.getGroups(GroupsOrder.GRID_APPEARANCE)
-      const source =
-        (main.activeGroup.findEditors(entry.resource).length > 0 ? main.activeGroup : undefined) ??
-        ordered.find(group => group.findEditors(entry.resource).length > 0) ??
-        main.activeGroup
-      const direction = host.clientWidth >= 760 ? GroupDirection.RIGHT : GroupDirection.UP
-      const adjacent = main.findGroup({ direction }, source)
-      const previous = previewGroupIds.get(fileId)
-      const group =
-        ordered.find(candidate => findPreview(candidate, fileId)) ??
-        (previous === undefined ? undefined : main.getGroup(previous)) ??
-        (source.isEmpty ? source : (adjacent ?? addPreviewGroup(source)))
-      await openPreview(fileId, group)
-      group.focus()
-    },
+  mount() {
+    this.subscribe()
+    currentMount = this.dispose
+    return {
+      sync: (files: readonly ShaderFile[], openFileIds: readonly string[], activeFileId: string) =>
+        this.sync(files, openFileIds, activeFileId),
+      editors: () => this.editors(),
+      dispose: this.dispose,
+      renderVisibleEditors: () => this.renderVisibleEditors(),
+      model: (fileId: string) => filesById.get(fileId)?.model,
+      focus: () => this.activeEditor()?.focus(),
+      focusShader: (fileId: string) => this.focusShader(fileId),
+      showPreview: (fileId: string) => this.showPreview(fileId),
+    }
+  }
+
+  private renderVisibleEditors() {
+    for (const editor of this.editors()) {
+      const container = editor.getContainerDomNode()
+      if (container.clientWidth && container.clientHeight) editor.render(true)
+    }
+  }
+
+  private async focusShader(fileId: string) {
+    await syncQueue
+    if (this.disposed) return
+    await this.activateShader(fileId, this.groups.activeGroup)
+    this.activeEditor()?.focus()
+  }
+
+  private async showPreview(fileId: string) {
+    await syncQueue
+    const entry = filesById.get(fileId)
+    if (this.disposed || !entry) return
+    const main = this.groups.mainPart
+    const ordered = main.getGroups(GroupsOrder.GRID_APPEARANCE)
+    const source =
+      (main.activeGroup.findEditors(entry.resource).length > 0 ? main.activeGroup : undefined) ??
+      ordered.find(group => group.findEditors(entry.resource).length > 0) ??
+      main.activeGroup
+    const direction = this.host.clientWidth >= 760 ? GroupDirection.RIGHT : GroupDirection.UP
+    const adjacent = main.findGroup({ direction }, source)
+    const previous = this.previewGroupIds.get(fileId)
+    const group =
+      ordered.find(candidate => findPreview(candidate, fileId)) ??
+      (previous === undefined ? undefined : main.getGroup(previous)) ??
+      (source.isEmpty ? source : (adjacent ?? this.addPreviewGroup(source)))
+    await this.openPreview(fileId, group)
+    group.focus()
   }
 }
 

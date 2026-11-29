@@ -89,144 +89,206 @@ function getTitlePipelines(device: GPUDevice, target: TitlePipelineTarget = {}):
   }
   let pending = byKey.get(key)
   if (!pending) {
-    pending = (async () => {
-      const module = await shaderModule(device, 'Hero constellation title shader', titleShader)
-
-      const velLayout = device.createBindGroupLayout({
-        label: 'Hero title velocity compute layout',
-        entries: [
-          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
-          { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
-          { binding: 2, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
-          {
-            binding: 3,
-            visibility: GPUShaderStage.COMPUTE,
-            storageTexture: { access: 'write-only', format: 'rgba16float' },
-          },
-        ],
-      })
-      const dustLayout = device.createBindGroupLayout({
-        label: 'Hero title dust compute layout',
-        entries: [
-          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
-          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-          { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-          { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
-          { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
-        ],
-      })
-      const vf = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT
-      const renderLayout = device.createBindGroupLayout({
-        label: 'Hero title render layout',
-        entries: [
-          { binding: 0, visibility: vf, buffer: { type: 'uniform' } },
-          { binding: 1, visibility: vf, buffer: { type: 'read-only-storage' } },
-          { binding: 2, visibility: vf, sampler: { type: 'filtering' } },
-          { binding: 3, visibility: vf, buffer: { type: 'read-only-storage' } },
-          { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
-          { binding: 5, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
-          { binding: 6, visibility: vf, texture: { sampleType: 'float' } },
-        ],
-      })
-
-      const additive: GPUBlendState = {
-        color: { srcFactor: 'one', dstFactor: 'one' },
-        alpha: { srcFactor: 'zero', dstFactor: 'one' },
-      }
-      const depthStencil: GPUDepthStencilState | undefined = hasDepth
-        ? {
-            format: 'depth32float',
-            depthWriteEnabled: false,
-            depthCompare: 'always',
-          }
-        : undefined
-      const renderPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [renderLayout] })
-      const makeRender = (label: string, layout: GPUPipelineLayout, vertexEntry: string, fragmentEntry: string) =>
-        device.createRenderPipelineAsync({
-          label,
-          layout,
-          multisample: { count: sampleCount },
-          vertex: { module, entryPoint: vertexEntry },
-          fragment: { module, entryPoint: fragmentEntry, targets: [{ format, blend: additive }] },
-          primitive: { topology: 'triangle-list', cullMode: 'none' },
-          depthStencil,
-        })
-
-      const ctaPromise: Promise<CtaPipelines | undefined> = includeCta
-        ? (async () => {
-            const ctaDustLayout = device.createBindGroupLayout({
-              label: 'Hero CTA dust compute layout',
-              entries: [
-                { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
-                { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-                { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-              ],
-            })
-            const ctaRenderLayout = device.createBindGroupLayout({
-              label: 'Hero CTA render layout',
-              entries: [
-                { binding: 0, visibility: vf, buffer: { type: 'uniform' } },
-                { binding: 1, visibility: vf, buffer: { type: 'read-only-storage' } },
-                { binding: 3, visibility: vf, buffer: { type: 'read-only-storage' } },
-                { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
-                { binding: 7, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
-              ],
-            })
-            const ctaRenderPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [ctaRenderLayout] })
-            const [ctaDustCompute, ctaDustRender, ctaEdgeRender, ctaStarRender] = await Promise.all([
-              device.createComputePipelineAsync({
-                label: 'Hero CTA stardust particle compute',
-                layout: device.createPipelineLayout({ bindGroupLayouts: [ctaDustLayout] }),
-                compute: { module, entryPoint: 'ctaDustCompute' },
-              }),
-              makeRender('Hero CTA stardust particle render', ctaRenderPipelineLayout, 'ctaDustVertex', 'dustFragment'),
-              makeRender(
-                'Hero CTA constellation edges render',
-                ctaRenderPipelineLayout,
-                'edgeVertex',
-                'ctaEdgeFragment',
-              ),
-              makeRender('Hero CTA HDR stars render', ctaRenderPipelineLayout, 'ctaStarVertex', 'starFragment'),
-            ])
-            return { ctaDustCompute, ctaDustLayout, ctaDustRender, ctaEdgeRender, ctaStarRender, ctaRenderLayout }
-          })()
-        : Promise.resolve(undefined)
-
-      const [velCompute, dustCompute, dustRender, edgeRender, starRender, cta] = await Promise.all([
-        device.createComputePipelineAsync({
-          label: 'Hero title fluid velocity compute',
-          layout: device.createPipelineLayout({ bindGroupLayouts: [velLayout] }),
-          compute: { module, entryPoint: 'velCompute' },
-        }),
-        device.createComputePipelineAsync({
-          label: 'Hero title stardust particle compute',
-          layout: device.createPipelineLayout({ bindGroupLayouts: [dustLayout] }),
-          compute: { module, entryPoint: 'dustCompute' },
-        }),
-        makeRender('Hero title stardust particle render', renderPipelineLayout, 'dustVertex', 'dustFragment'),
-        makeRender('Hero title constellation edges render', renderPipelineLayout, 'edgeVertex', 'edgeFragment'),
-        makeRender('Hero title HDR stars render', renderPipelineLayout, 'starVertex', 'starFragment'),
-        ctaPromise,
-      ])
-
-      return {
-        velCompute,
-        velLayout,
-        dustCompute,
-        dustLayout,
-        dustRender,
-        edgeRender,
-        starRender,
-        renderLayout,
-        cta,
-      }
-    })()
+    pending = createTitlePipelines(device, { format, sampleCount, hasDepth, includeCta })
     byKey.set(key, pending)
     void pending.catch(() => {
       if (byKey?.get(key) === pending) byKey.delete(key)
     })
   }
   return pending
+}
+
+async function createTitlePipelines(
+  device: GPUDevice,
+  { format, sampleCount, hasDepth, includeCta }: Required<TitlePipelineTarget>,
+): Promise<TitlePipelines> {
+  const module = await shaderModule(device, 'Hero constellation title shader', titleShader)
+
+  const velLayout = device.createBindGroupLayout({
+    label: 'Hero title velocity compute layout',
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+      {
+        binding: 3,
+        visibility: GPUShaderStage.COMPUTE,
+        storageTexture: { access: 'write-only', format: 'rgba16float' },
+      },
+    ],
+  })
+  const dustLayout = device.createBindGroupLayout({
+    label: 'Hero title dust compute layout',
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+      { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+    ],
+  })
+  const vf = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT
+  const renderLayout = device.createBindGroupLayout({
+    label: 'Hero title render layout',
+    entries: [
+      { binding: 0, visibility: vf, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: vf, buffer: { type: 'read-only-storage' } },
+      { binding: 2, visibility: vf, sampler: { type: 'filtering' } },
+      { binding: 3, visibility: vf, buffer: { type: 'read-only-storage' } },
+      { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+      { binding: 5, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+      { binding: 6, visibility: vf, texture: { sampleType: 'float' } },
+    ],
+  })
+
+  const additive: GPUBlendState = {
+    color: { srcFactor: 'one', dstFactor: 'one' },
+    alpha: { srcFactor: 'zero', dstFactor: 'one' },
+  }
+  const depthStencil: GPUDepthStencilState | undefined = hasDepth
+    ? {
+        format: 'depth32float',
+        depthWriteEnabled: false,
+        depthCompare: 'always',
+      }
+    : undefined
+  const renderPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [renderLayout] })
+  const makeRender = (label: string, layout: GPUPipelineLayout, vertexEntry: string, fragmentEntry: string) =>
+    device.createRenderPipelineAsync({
+      label,
+      layout,
+      multisample: { count: sampleCount },
+      vertex: { module, entryPoint: vertexEntry },
+      fragment: { module, entryPoint: fragmentEntry, targets: [{ format, blend: additive }] },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil,
+    })
+  const ctaPromise = includeCta ? createCtaPipelines(device, module, makeRender) : undefined
+
+  const [velCompute, dustCompute, dustRender, edgeRender, starRender, cta] = await Promise.all([
+    device.createComputePipelineAsync({
+      label: 'Hero title fluid velocity compute',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [velLayout] }),
+      compute: { module, entryPoint: 'velCompute' },
+    }),
+    device.createComputePipelineAsync({
+      label: 'Hero title stardust particle compute',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [dustLayout] }),
+      compute: { module, entryPoint: 'dustCompute' },
+    }),
+    makeRender('Hero title stardust particle render', renderPipelineLayout, 'dustVertex', 'dustFragment'),
+    makeRender('Hero title constellation edges render', renderPipelineLayout, 'edgeVertex', 'edgeFragment'),
+    makeRender('Hero title HDR stars render', renderPipelineLayout, 'starVertex', 'starFragment'),
+    ctaPromise,
+  ])
+
+  return {
+    velCompute,
+    velLayout,
+    dustCompute,
+    dustLayout,
+    dustRender,
+    edgeRender,
+    starRender,
+    renderLayout,
+    cta,
+  }
+}
+
+async function createCtaPipelines(
+  device: GPUDevice,
+  module: GPUShaderModule,
+  makeRender: (
+    label: string,
+    layout: GPUPipelineLayout,
+    vertexEntry: string,
+    fragmentEntry: string,
+  ) => Promise<GPURenderPipeline>,
+): Promise<CtaPipelines> {
+  const vf = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT
+  const ctaDustLayout = device.createBindGroupLayout({
+    label: 'Hero CTA dust compute layout',
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+      { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+    ],
+  })
+  const ctaRenderLayout = device.createBindGroupLayout({
+    label: 'Hero CTA render layout',
+    entries: [
+      { binding: 0, visibility: vf, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: vf, buffer: { type: 'read-only-storage' } },
+      { binding: 3, visibility: vf, buffer: { type: 'read-only-storage' } },
+      { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+      { binding: 7, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+    ],
+  })
+  const ctaRenderPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [ctaRenderLayout] })
+  const [ctaDustCompute, ctaDustRender, ctaEdgeRender, ctaStarRender] = await Promise.all([
+    device.createComputePipelineAsync({
+      label: 'Hero CTA stardust particle compute',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [ctaDustLayout] }),
+      compute: { module, entryPoint: 'ctaDustCompute' },
+    }),
+    makeRender('Hero CTA stardust particle render', ctaRenderPipelineLayout, 'ctaDustVertex', 'dustFragment'),
+    makeRender('Hero CTA constellation edges render', ctaRenderPipelineLayout, 'edgeVertex', 'ctaEdgeFragment'),
+    makeRender('Hero CTA HDR stars render', ctaRenderPipelineLayout, 'ctaStarVertex', 'starFragment'),
+  ])
+  return { ctaDustCompute, ctaDustLayout, ctaDustRender, ctaEdgeRender, ctaStarRender, ctaRenderLayout }
+}
+
+type CanvasBounds = { left: number; top: number; width: number; height: number }
+type ViewPoint = { x: number; y: number }
+
+function createTitleBindGroups(
+  device: GPUDevice,
+  pipelines: TitlePipelines,
+  buffers: { uniforms: GPUBuffer; stars: GPUBuffer; edges: GPUBuffer; dustHome: GPUBuffer; dustState: GPUBuffer },
+  velViews: readonly [GPUTextureView, GPUTextureView],
+  sampler: GPUSampler,
+) {
+  const velocity = (read: GPUTextureView, write: GPUTextureView) =>
+    device.createBindGroup({
+      layout: pipelines.velLayout,
+      entries: [
+        { binding: 0, resource: { buffer: buffers.uniforms } },
+        { binding: 1, resource: read },
+        { binding: 2, resource: sampler },
+        { binding: 3, resource: write },
+      ],
+    })
+  const dust = (velocityView: GPUTextureView) =>
+    device.createBindGroup({
+      layout: pipelines.dustLayout,
+      entries: [
+        { binding: 0, resource: { buffer: buffers.uniforms } },
+        { binding: 1, resource: { buffer: buffers.dustHome } },
+        { binding: 2, resource: { buffer: buffers.dustState } },
+        { binding: 3, resource: velocityView },
+        { binding: 4, resource: sampler },
+      ],
+    })
+  const render = (velocityView: GPUTextureView) =>
+    device.createBindGroup({
+      layout: pipelines.renderLayout,
+      entries: [
+        { binding: 0, resource: { buffer: buffers.uniforms } },
+        { binding: 1, resource: { buffer: buffers.stars } },
+        { binding: 2, resource: sampler },
+        { binding: 3, resource: { buffer: buffers.edges } },
+        { binding: 4, resource: { buffer: buffers.dustHome } },
+        { binding: 5, resource: { buffer: buffers.dustState } },
+        { binding: 6, resource: velocityView },
+      ],
+    })
+
+  // Each frame reads its current velocity texture and renders from the updated texture.
+  return {
+    velocity: [velocity(velViews[0], velViews[1]), velocity(velViews[1], velViews[0])] as const,
+    dust: [dust(velViews[1]), dust(velViews[0])] as const,
+    render: [render(velViews[1]), render(velViews[0])] as const,
+  }
 }
 
 function initStarRecord(
@@ -385,78 +447,22 @@ export class ConstellationTitleOverlay {
 
     const velViews = [this.velTextures[0].createView(), this.velTextures[1].createView()] as const
 
-    // For ping = 0: read from 0 -> write to 1; then render reads 1.
-    // For ping = 1: read from 1 -> write to 0; then render reads 0.
-    this.velBindGroups = [
-      device.createBindGroup({
-        layout: pipelines.velLayout,
-        entries: [
-          { binding: 0, resource: { buffer: this.uniformBuffer } },
-          { binding: 1, resource: velViews[0] },
-          { binding: 2, resource: this.sampler },
-          { binding: 3, resource: velViews[1] },
-        ],
-      }),
-      device.createBindGroup({
-        layout: pipelines.velLayout,
-        entries: [
-          { binding: 0, resource: { buffer: this.uniformBuffer } },
-          { binding: 1, resource: velViews[1] },
-          { binding: 2, resource: this.sampler },
-          { binding: 3, resource: velViews[0] },
-        ],
-      }),
-    ]
-
-    this.dustBindGroups = [
-      device.createBindGroup({
-        layout: pipelines.dustLayout,
-        entries: [
-          { binding: 0, resource: { buffer: this.uniformBuffer } },
-          { binding: 1, resource: { buffer: this.dustHomeBuffer } },
-          { binding: 2, resource: { buffer: this.dustStateBuffer } },
-          { binding: 3, resource: velViews[1] },
-          { binding: 4, resource: this.sampler },
-        ],
-      }),
-      device.createBindGroup({
-        layout: pipelines.dustLayout,
-        entries: [
-          { binding: 0, resource: { buffer: this.uniformBuffer } },
-          { binding: 1, resource: { buffer: this.dustHomeBuffer } },
-          { binding: 2, resource: { buffer: this.dustStateBuffer } },
-          { binding: 3, resource: velViews[0] },
-          { binding: 4, resource: this.sampler },
-        ],
-      }),
-    ]
-
-    this.renderBindGroups = [
-      device.createBindGroup({
-        layout: pipelines.renderLayout,
-        entries: [
-          { binding: 0, resource: { buffer: this.uniformBuffer } },
-          { binding: 1, resource: { buffer: this.starBuffer } },
-          { binding: 2, resource: this.sampler },
-          { binding: 3, resource: { buffer: this.edgeBuffer } },
-          { binding: 4, resource: { buffer: this.dustHomeBuffer } },
-          { binding: 5, resource: { buffer: this.dustStateBuffer } },
-          { binding: 6, resource: velViews[1] },
-        ],
-      }),
-      device.createBindGroup({
-        layout: pipelines.renderLayout,
-        entries: [
-          { binding: 0, resource: { buffer: this.uniformBuffer } },
-          { binding: 1, resource: { buffer: this.starBuffer } },
-          { binding: 2, resource: this.sampler },
-          { binding: 3, resource: { buffer: this.edgeBuffer } },
-          { binding: 4, resource: { buffer: this.dustHomeBuffer } },
-          { binding: 5, resource: { buffer: this.dustStateBuffer } },
-          { binding: 6, resource: velViews[0] },
-        ],
-      }),
-    ]
+    const groups = createTitleBindGroups(
+      device,
+      pipelines,
+      {
+        uniforms: this.uniformBuffer,
+        stars: this.starBuffer,
+        edges: this.edgeBuffer,
+        dustHome: this.dustHomeBuffer,
+        dustState: this.dustStateBuffer,
+      },
+      velViews,
+      this.sampler,
+    )
+    this.velBindGroups = groups.velocity
+    this.dustBindGroups = groups.dust
+    this.renderBindGroups = groups.render
   }
 
   static async fromAssets(device: GPUDevice, assets: TitleDustAssets, target?: TitlePipelineTarget) {
@@ -481,7 +487,7 @@ export class ConstellationTitleOverlay {
   prepare(
     encoder: GPUCommandEncoder,
     stageRect: TitleStageRect,
-    canvasRect: { left: number; top: number; width: number; height: number },
+    canvasRect: CanvasBounds,
     width: number,
     height: number,
     ratio: number,
@@ -495,11 +501,56 @@ export class ConstellationTitleOverlay {
 
     const dt = this.lastTime < 0 ? 1 / 60 : Math.min(0.05, Math.max(0.001, timeSeconds - this.lastTime))
     this.lastTime = timeSeconds
+    const cursorView = this.updatePointer(canvasRect, stageRect, width, height, dt, reducedMotion, blackHole)
+    const parallax = reducedMotion ? { x: 0, y: 0 } : this.smoothParallax
+    const starsDirty =
+      !this.starsUploaded ||
+      Math.abs(parallax.x - this.lastStarParallaxX) > 1e-6 ||
+      Math.abs(parallax.y - this.lastStarParallaxY) > 1e-6
+    if (starsDirty) this.uploadStars(parallax)
+    if (!this.edgesUploaded || starsDirty || Math.abs(ratio - this.lastEdgeRatio) > 1e-6) this.uploadEdges(ratio)
+
+    const outlineShiftX = -parallax.x * 0.35 * MAX_PARALLAX_X
+    const outlineShiftY = -parallax.y * 0.35 * MAX_PARALLAX_Y
+    this.uniformData.set([width, height, ratio, opacity], 0)
+    this.uniformData.set([stageRect.leftPx, stageRect.topPx, stageRect.widthPx, stageRect.heightPx], 4)
+    this.uniformData.set([VIEW_W, VIEW_H, FIELD_PAD, 0], 8)
+    this.uniformData.set([timeSeconds, dt, outlineShiftX, outlineShiftY], 12)
+    this.uniformData.set([this.dustCount, reducedMotion ? 1 : 0, 0, 0], 16)
+    this.writeSlashUniforms(cursorView, dt)
+    this.uniformData.fill(0, 28)
+    this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformData)
+
+    const compute = encoder.beginComputePass({ label: 'Hero title stardust simulation' })
+
+    // 1. Update 2D fluid velocity & slash wake field.
+    compute.setPipeline(this.pipelines.velCompute)
+    compute.setBindGroup(0, this.velBindGroups[this.ping])
+    compute.dispatchWorkgroups(Math.ceil(VEL_W / 8), Math.ceil(VEL_H / 8))
+
+    // 2. Advance 24k GPU stardust particles forming the typography.
+    compute.setPipeline(this.pipelines.dustCompute)
+    compute.setBindGroup(0, this.dustBindGroups[this.ping])
+    compute.dispatchWorkgroups(Math.ceil(this.dustCount / 128))
+
+    compute.end()
+    this.prepared = true
+  }
+
+  private updatePointer(
+    canvasRect: CanvasBounds,
+    stageRect: TitleStageRect,
+    width: number,
+    height: number,
+    dt: number,
+    reducedMotion: boolean,
+    blackHole?: BlackHoleGeometry,
+  ) {
     const parallaxLerp = reducedMotion ? 1 : 1 - Math.exp(-dt * 3.8)
 
     let targetParX = 0
     let targetParY = 0
-    let cursorView: { x: number; y: number } | null = null
+    let cursorView: ViewPoint | null = null
 
     if (this.pointerClient && canvasRect.width > 0 && canvasRect.height > 0) {
       const screenU = (this.pointerClient.x - canvasRect.left) / canvasRect.width
@@ -525,8 +576,10 @@ export class ConstellationTitleOverlay {
 
     this.smoothParallax.x += (targetParX - this.smoothParallax.x) * parallaxLerp
     this.smoothParallax.y += (targetParY - this.smoothParallax.y) * parallaxLerp
-    const parallax = reducedMotion ? { x: 0, y: 0 } : this.smoothParallax
+    return cursorView
+  }
 
+  private writeSlashUniforms(cursorView: ViewPoint | null, dt: number) {
     let slashAx = 0
     let slashAy = 0
     let slashBx = 0
@@ -557,125 +610,94 @@ export class ConstellationTitleOverlay {
     } else {
       this.prevCursorView = null
     }
+    this.uniformData.set([slashAx, slashAy, slashBx, slashBy, slashVx, slashVy, slashActive, brushRadius], 20)
+  }
 
-    // Only re-project and upload stars & edges when parallax or pixel ratio actually changes.
-    const starsDirty =
-      !this.starsUploaded ||
-      Math.abs(parallax.x - this.lastStarParallaxX) > 1e-6 ||
-      Math.abs(parallax.y - this.lastStarParallaxY) > 1e-6
-    const edgesDirty = !this.edgesUploaded || starsDirty || Math.abs(ratio - this.lastEdgeRatio) > 1e-6
-    if (starsDirty) {
-      let sOff = 0
-      for (let li = 0; li < CONSTELLATION_LETTERS.length; li++) {
-        const srcStars = CONSTELLATION_LETTERS[li].stars
-        const dstStars = this.projectedLetterStars[li]
-        for (let si = 0; si < srcStars.length; si++) {
-          const pos = projectStar(srcStars[si], parallax)
-          const dst = dstStars[si]
-          dst.x = pos.x
-          dst.y = pos.y
-          this.starData[sOff] = pos.x
-          this.starData[sOff + 1] = pos.y
-          sOff += STAR_FLOATS
-        }
-      }
-      for (let ci = 0; ci < COMPANION_STARS.length; ci++) {
-        const pos = projectStar(COMPANION_STARS[ci], parallax)
-        const dst = this.projectedCompanionStars[ci]
+  private uploadStars(parallax: ViewPoint) {
+    let sOff = 0
+    for (let li = 0; li < CONSTELLATION_LETTERS.length; li++) {
+      const srcStars = CONSTELLATION_LETTERS[li].stars
+      const dstStars = this.projectedLetterStars[li]
+      for (let si = 0; si < srcStars.length; si++) {
+        const pos = projectStar(srcStars[si], parallax)
+        const dst = dstStars[si]
         dst.x = pos.x
         dst.y = pos.y
         this.starData[sOff] = pos.x
         this.starData[sOff + 1] = pos.y
         sOff += STAR_FLOATS
       }
-      this.device.queue.writeBuffer(this.starBuffer, 0, this.starData)
-      this.starsUploaded = true
-      this.lastStarParallaxX = parallax.x
-      this.lastStarParallaxY = parallax.y
+    }
+    for (let ci = 0; ci < COMPANION_STARS.length; ci++) {
+      const pos = projectStar(COMPANION_STARS[ci], parallax)
+      const dst = this.projectedCompanionStars[ci]
+      dst.x = pos.x
+      dst.y = pos.y
+      this.starData[sOff] = pos.x
+      this.starData[sOff + 1] = pos.y
+      sOff += STAR_FLOATS
+    }
+    this.device.queue.writeBuffer(this.starBuffer, 0, this.starData)
+    this.starsUploaded = true
+    this.lastStarParallaxX = parallax.x
+    this.lastStarParallaxY = parallax.y
+  }
+
+  private uploadEdges(ratio: number) {
+    let eOff = 0
+    let edgeCount = 0
+    const pushEdge = (
+      x1: number,
+      y1: number,
+      x2: number,
+      y2: number,
+      baseOp: number,
+      baseWidthPx: number,
+      kind: number,
+    ) => {
+      this.edgeData[eOff++] = x1
+      this.edgeData[eOff++] = y1
+      this.edgeData[eOff++] = x2
+      this.edgeData[eOff++] = y2
+      this.edgeData[eOff++] = baseOp
+      this.edgeData[eOff++] = baseWidthPx
+      this.edgeData[eOff++] = kind
+      this.edgeData[eOff++] = 0
+      edgeCount++
     }
 
-    if (edgesDirty) {
-      let eOff = 0
-      let edgeCount = 0
-      const pushEdge = (
-        x1: number,
-        y1: number,
-        x2: number,
-        y2: number,
-        baseOp: number,
-        baseWidthPx: number,
-        kind: number,
-      ) => {
-        this.edgeData[eOff++] = x1
-        this.edgeData[eOff++] = y1
-        this.edgeData[eOff++] = x2
-        this.edgeData[eOff++] = y2
-        this.edgeData[eOff++] = baseOp
-        this.edgeData[eOff++] = baseWidthPx
-        this.edgeData[eOff++] = kind
-        this.edgeData[eOff++] = 0
-        edgeCount++
-      }
-
-      for (let li = 0; li < CONSTELLATION_LETTERS.length; li++) {
-        const letter = CONSTELLATION_LETTERS[li]
-        const stars = this.projectedLetterStars[li]
-        for (const [i, j] of letter.edges) {
-          const a = stars[i]
-          const b = stars[j]
-          const seg = trimmedSegment(a, b)
-          if (!seg) continue
-          const avgDepth = (a.z + b.z) * 0.5
-          pushEdge(seg.x1, seg.y1, seg.x2, seg.y2, 0.09 + avgDepth * 0.08, (0.65 + avgDepth * 0.22) * ratio, 0)
-        }
-      }
-
-      for (const [refA, refB] of CROSS_SIGHTLINES) {
-        const a =
-          'companion' in refA
-            ? this.projectedCompanionStars[refA.companion]
-            : this.projectedLetterStars[refA.letter][refA.star]
-        const b =
-          'companion' in refB
-            ? this.projectedCompanionStars[refB.companion]
-            : this.projectedLetterStars[refB.letter][refB.star]
+    for (let li = 0; li < CONSTELLATION_LETTERS.length; li++) {
+      const letter = CONSTELLATION_LETTERS[li]
+      const stars = this.projectedLetterStars[li]
+      for (const [i, j] of letter.edges) {
+        const a = stars[i]
+        const b = stars[j]
         const seg = trimmedSegment(a, b)
         if (!seg) continue
-        pushEdge(seg.x1, seg.y1, seg.x2, seg.y2, 0.1, 0.7 * ratio, 1)
-      }
-      this.lastEdgeCount = edgeCount
-      this.edgesUploaded = true
-      this.lastEdgeRatio = ratio
-      if (edgeCount > 0) {
-        this.device.queue.writeBuffer(this.edgeBuffer, 0, this.edgeData.subarray(0, edgeCount * EDGE_FLOATS))
+        const avgDepth = (a.z + b.z) * 0.5
+        pushEdge(seg.x1, seg.y1, seg.x2, seg.y2, 0.09 + avgDepth * 0.08, (0.65 + avgDepth * 0.22) * ratio, 0)
       }
     }
 
-    const outlineShiftX = -parallax.x * 0.35 * MAX_PARALLAX_X
-    const outlineShiftY = -parallax.y * 0.35 * MAX_PARALLAX_Y
-    this.uniformData.set([width, height, ratio, opacity], 0)
-    this.uniformData.set([stageRect.leftPx, stageRect.topPx, stageRect.widthPx, stageRect.heightPx], 4)
-    this.uniformData.set([VIEW_W, VIEW_H, FIELD_PAD, 0], 8)
-    this.uniformData.set([timeSeconds, dt, outlineShiftX, outlineShiftY], 12)
-    this.uniformData.set([this.dustCount, reducedMotion ? 1 : 0, 0, 0], 16)
-    this.uniformData.set([slashAx, slashAy, slashBx, slashBy, slashVx, slashVy, slashActive, brushRadius], 20)
-    this.uniformData.fill(0, 28)
-    this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformData)
-
-    const compute = encoder.beginComputePass({ label: 'Hero title stardust simulation' })
-
-    // 1. Update 2D fluid velocity & slash wake field.
-    compute.setPipeline(this.pipelines.velCompute)
-    compute.setBindGroup(0, this.velBindGroups[this.ping])
-    compute.dispatchWorkgroups(Math.ceil(VEL_W / 8), Math.ceil(VEL_H / 8))
-
-    // 2. Advance 24k GPU stardust particles forming the typography.
-    compute.setPipeline(this.pipelines.dustCompute)
-    compute.setBindGroup(0, this.dustBindGroups[this.ping])
-    compute.dispatchWorkgroups(Math.ceil(this.dustCount / 128))
-
-    compute.end()
-    this.prepared = true
+    for (const [refA, refB] of CROSS_SIGHTLINES) {
+      const a =
+        'companion' in refA
+          ? this.projectedCompanionStars[refA.companion]
+          : this.projectedLetterStars[refA.letter][refA.star]
+      const b =
+        'companion' in refB
+          ? this.projectedCompanionStars[refB.companion]
+          : this.projectedLetterStars[refB.letter][refB.star]
+      const seg = trimmedSegment(a, b)
+      if (!seg) continue
+      pushEdge(seg.x1, seg.y1, seg.x2, seg.y2, 0.1, 0.7 * ratio, 1)
+    }
+    this.lastEdgeCount = edgeCount
+    this.edgesUploaded = true
+    this.lastEdgeRatio = ratio
+    if (edgeCount > 0) {
+      this.device.queue.writeBuffer(this.edgeBuffer, 0, this.edgeData.subarray(0, edgeCount * EDGE_FLOATS))
+    }
   }
 
   /** Draw the 24k GPU stardust typography + underlying constellations inside the HDR pass. */
@@ -754,7 +776,7 @@ export class StardustCtaOverlay {
   private lastEdgeRatio = 0
   private lastHitContext: {
     stageRect: TitleStageRect
-    canvasRect: { left: number; top: number; width: number; height: number }
+    canvasRect: CanvasBounds
     width: number
     height: number
     blackHole?: BlackHoleGeometry
@@ -861,7 +883,7 @@ export class StardustCtaOverlay {
   prepare(
     encoder: GPUCommandEncoder,
     stageRect: TitleStageRect,
-    canvasRect: { left: number; top: number; width: number; height: number },
+    canvasRect: CanvasBounds,
     width: number,
     height: number,
     ratio: number,
@@ -879,6 +901,52 @@ export class StardustCtaOverlay {
 
     const dt = this.lastTime < 0 ? 1 / 60 : Math.min(0.05, Math.max(0.001, timeSeconds - this.lastTime))
     this.lastTime = timeSeconds
+    this.updateInteraction(canvasRect, dt, reducedMotion)
+    const parallax = reducedMotion ? { x: 0, y: 0 } : this.smoothParallax
+
+    // Gently nudge the ↗ constellation arrow tip forward along its travel vector on hover for tactile button affordance.
+    const arrowAdvance = this.hoverLevel * 6.5 + this.pressedLevel * 2.5
+    const starsDirty =
+      !this.starsUploaded ||
+      Math.abs(parallax.x - this.lastStarKeyX) > 1e-6 ||
+      Math.abs(parallax.y - this.lastStarKeyY) > 1e-6 ||
+      Math.abs(arrowAdvance - this.lastArrowAdvance) > 1e-6
+    if (starsDirty) this.uploadStars(parallax, arrowAdvance)
+    if (!this.edgesUploaded || starsDirty || Math.abs(ratio - this.lastEdgeRatio) > 1e-6) this.uploadEdges(ratio)
+
+    const outlineShiftX = -parallax.x * 0.22 * MAX_PARALLAX_X
+    const outlineShiftY = -parallax.y * 0.22 * MAX_PARALLAX_Y
+    this.uniformData.set([width, height, ratio, opacity], 0)
+    this.uniformData.set([stageRect.leftPx, stageRect.topPx, stageRect.widthPx, stageRect.heightPx], 4)
+    this.uniformData.set([CTA_VIEW_W, CTA_VIEW_H, CTA_PAD, 0], 8)
+    this.uniformData.set([timeSeconds, dt, outlineShiftX, outlineShiftY], 12)
+    this.uniformData.set([this.dustCount, reducedMotion ? 1 : 0, 0, 0], 16)
+    this.uniformData.fill(0, 20, 28)
+    this.writeStreamUniforms(stageRect, width, height, blackHole)
+    this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformData)
+
+    const compute = encoder.beginComputePass({ label: 'Hero CTA stardust simulation' })
+    compute.setPipeline(this.pipelines.ctaDustCompute)
+    compute.setBindGroup(0, this.dustBindGroup)
+    compute.dispatchWorkgroups(Math.ceil(this.dustCount / 128))
+    compute.end()
+    this.prepared = true
+  }
+
+  private writeStreamUniforms(stageRect: TitleStageRect, width: number, height: number, blackHole?: BlackHoleGeometry) {
+    const sinkPxX = (blackHole ? blackHole.cx : 0.5) * width
+    const sinkPxY = (blackHole ? blackHole.cy : 2.155) * height
+    const sinkViewX = ((sinkPxX - stageRect.leftPx) / stageRect.widthPx) * CTA_VIEW_W
+    const sinkViewY = ((sinkPxY - stageRect.topPx) / stageRect.heightPx) * CTA_VIEW_H
+    const horizonViewR = (((blackHole ? blackHole.rh : 1.12) * height) / stageRect.heightPx) * CTA_VIEW_H
+    const bottomViewY = ((height - stageRect.topPx) / stageRect.heightPx) * CTA_VIEW_H
+    this.uniformData.set(
+      [sinkViewX, sinkViewY, horizonViewR, bottomViewY, this.hoverLevel, this.pressedLevel, 0, 0],
+      28,
+    )
+  }
+
+  private updateInteraction(canvasRect: CanvasBounds, dt: number, reducedMotion: boolean) {
     const parallaxLerp = reducedMotion ? 1 : 1 - Math.exp(-dt * 3.8)
 
     let targetParX = 0
@@ -897,7 +965,6 @@ export class StardustCtaOverlay {
 
     this.smoothParallax.x += (targetParX - this.smoothParallax.x) * parallaxLerp
     this.smoothParallax.y += (targetParY - this.smoothParallax.y) * parallaxLerp
-    const parallax = reducedMotion ? { x: 0, y: 0 } : this.smoothParallax
 
     // Smooth cohesive whole-button hover & press charge (never flees from cursor!).
     // When pointer coordinates are tracked, use the lensed-aware `pointerInside` check so
@@ -908,95 +975,59 @@ export class StardustCtaOverlay {
     this.hoverLevel += (targetHover - this.hoverLevel) * (reducedMotion ? 1 : 1 - Math.exp(-dt * hoverRate))
     const targetPressed = this.pressed ? 1 : 0
     this.pressedLevel += (targetPressed - this.pressedLevel) * (reducedMotion ? 1 : 1 - Math.exp(-dt * 18))
+  }
 
-    // Gently nudge the ↗ constellation arrow tip forward along its travel vector on hover for tactile button affordance.
-    const arrowAdvance = this.hoverLevel * 6.5 + this.pressedLevel * 2.5
-    const starsDirty =
-      !this.starsUploaded ||
-      Math.abs(parallax.x - this.lastStarKeyX) > 1e-6 ||
-      Math.abs(parallax.y - this.lastStarKeyY) > 1e-6 ||
-      Math.abs(arrowAdvance - this.lastArrowAdvance) > 1e-6
-    const edgesDirty = !this.edgesUploaded || starsDirty || Math.abs(ratio - this.lastEdgeRatio) > 1e-6
-    if (starsDirty) {
-      const arrowDx = arrowAdvance * 0.94
-      const arrowDy = arrowAdvance * -0.34
-      let sOff = 0
-      for (let idx = 0; idx < CTA_STARS.length; idx++) {
-        const st = CTA_STARS[idx]
-        const isArrowStar = idx >= 3
-        const px = st.x + parallax.x * (st.z - 0.5) * 2.2 + (isArrowStar ? arrowDx : 0)
-        const py = st.y + parallax.y * (st.z - 0.5) * 1.6 + (isArrowStar ? arrowDy : 0)
-        this.projectedStars[idx].x = px
-        this.projectedStars[idx].y = py
-        this.starData[sOff] = px
-        this.starData[sOff + 1] = py
-        sOff += STAR_FLOATS
-      }
-      this.device.queue.writeBuffer(this.starBuffer, 0, this.starData)
-      this.starsUploaded = true
-      this.lastStarKeyX = parallax.x
-      this.lastStarKeyY = parallax.y
-      this.lastArrowAdvance = arrowAdvance
+  private uploadStars(parallax: ViewPoint, arrowAdvance: number) {
+    const arrowDx = arrowAdvance * 0.94
+    const arrowDy = arrowAdvance * -0.34
+    let sOff = 0
+    for (let idx = 0; idx < CTA_STARS.length; idx++) {
+      const st = CTA_STARS[idx]
+      const isArrowStar = idx >= 3
+      const px = st.x + parallax.x * (st.z - 0.5) * 2.2 + (isArrowStar ? arrowDx : 0)
+      const py = st.y + parallax.y * (st.z - 0.5) * 1.6 + (isArrowStar ? arrowDy : 0)
+      this.projectedStars[idx].x = px
+      this.projectedStars[idx].y = py
+      this.starData[sOff] = px
+      this.starData[sOff + 1] = py
+      sOff += STAR_FLOATS
     }
+    this.device.queue.writeBuffer(this.starBuffer, 0, this.starData)
+    this.starsUploaded = true
+    this.lastStarKeyX = parallax.x
+    this.lastStarKeyY = parallax.y
+    this.lastArrowAdvance = arrowAdvance
+  }
 
-    if (edgesDirty) {
-      let eOff = 0
-      let edgeCount = 0
-      for (const [i, j] of CTA_EDGES) {
-        const a = this.projectedStars[i]
-        const b = this.projectedStars[j]
-        const dx = b.x - a.x
-        const dy = b.y - a.y
-        const len = Math.hypot(dx, dy)
-        if (len < 6) continue
-        const pad = Math.min(3.5, len * 0.14)
-        const ux = dx / len
-        const uy = dy / len
-        this.edgeData[eOff++] = a.x + ux * pad
-        this.edgeData[eOff++] = a.y + uy * pad
-        this.edgeData[eOff++] = b.x - ux * pad
-        this.edgeData[eOff++] = b.y - uy * pad
-        this.edgeData[eOff++] = i >= 2 ? 0.24 : 0.14
-        this.edgeData[eOff++] = 0.72 * ratio
-        this.edgeData[eOff++] = 0
-        this.edgeData[eOff++] = 0
-        edgeCount++
-      }
-      this.lastEdgeCount = edgeCount
-      this.edgesUploaded = true
-      this.lastEdgeRatio = ratio
-      if (edgeCount > 0) {
-        this.device.queue.writeBuffer(this.edgeBuffer, 0, this.edgeData.subarray(0, edgeCount * EDGE_FLOATS))
-      }
+  private uploadEdges(ratio: number) {
+    let eOff = 0
+    let edgeCount = 0
+    for (const [i, j] of CTA_EDGES) {
+      const a = this.projectedStars[i]
+      const b = this.projectedStars[j]
+      const dx = b.x - a.x
+      const dy = b.y - a.y
+      const len = Math.hypot(dx, dy)
+      if (len < 6) continue
+      const pad = Math.min(3.5, len * 0.14)
+      const ux = dx / len
+      const uy = dy / len
+      this.edgeData[eOff++] = a.x + ux * pad
+      this.edgeData[eOff++] = a.y + uy * pad
+      this.edgeData[eOff++] = b.x - ux * pad
+      this.edgeData[eOff++] = b.y - uy * pad
+      this.edgeData[eOff++] = i >= 2 ? 0.24 : 0.14
+      this.edgeData[eOff++] = 0.72 * ratio
+      this.edgeData[eOff++] = 0
+      this.edgeData[eOff++] = 0
+      edgeCount++
     }
-
-    const sinkPxX = (blackHole ? blackHole.cx : 0.5) * width
-    const sinkPxY = (blackHole ? blackHole.cy : 2.155) * height
-    const sinkViewX = ((sinkPxX - stageRect.leftPx) / stageRect.widthPx) * CTA_VIEW_W
-    const sinkViewY = ((sinkPxY - stageRect.topPx) / stageRect.heightPx) * CTA_VIEW_H
-    const horizonViewR = (((blackHole ? blackHole.rh : 1.12) * height) / stageRect.heightPx) * CTA_VIEW_H
-    const bottomViewY = ((height - stageRect.topPx) / stageRect.heightPx) * CTA_VIEW_H
-
-    const outlineShiftX = -parallax.x * 0.22 * MAX_PARALLAX_X
-    const outlineShiftY = -parallax.y * 0.22 * MAX_PARALLAX_Y
-    this.uniformData.set([width, height, ratio, opacity], 0)
-    this.uniformData.set([stageRect.leftPx, stageRect.topPx, stageRect.widthPx, stageRect.heightPx], 4)
-    this.uniformData.set([CTA_VIEW_W, CTA_VIEW_H, CTA_PAD, 0], 8)
-    this.uniformData.set([timeSeconds, dt, outlineShiftX, outlineShiftY], 12)
-    this.uniformData.set([this.dustCount, reducedMotion ? 1 : 0, 0, 0], 16)
-    this.uniformData.fill(0, 20, 28)
-    this.uniformData.set(
-      [sinkViewX, sinkViewY, horizonViewR, bottomViewY, this.hoverLevel, this.pressedLevel, 0, 0],
-      28,
-    )
-    this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformData)
-
-    const compute = encoder.beginComputePass({ label: 'Hero CTA stardust simulation' })
-    compute.setPipeline(this.pipelines.ctaDustCompute)
-    compute.setBindGroup(0, this.dustBindGroup)
-    compute.dispatchWorkgroups(Math.ceil(this.dustCount / 128))
-    compute.end()
-    this.prepared = true
+    this.lastEdgeCount = edgeCount
+    this.edgesUploaded = true
+    this.lastEdgeRatio = ratio
+    if (edgeCount > 0) {
+      this.device.queue.writeBuffer(this.edgeBuffer, 0, this.edgeData.subarray(0, edgeCount * EDGE_FLOATS))
+    }
   }
 
   draw(pass: GPURenderPassEncoder) {

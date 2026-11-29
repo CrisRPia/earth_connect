@@ -23,10 +23,7 @@ def build_sky_webp():
     w, h = dw.max.x - dw.min.x + 1, dw.max.y - dw.min.y + 1
     pt = Imath.PixelType(Imath.PixelType.FLOAT)
     rgb = np.stack(
-        [
-            np.frombuffer(exr.channel(c, pt), dtype=np.float32).reshape(h, w)
-            for c in "RGB"
-        ],
+        [np.frombuffer(exr.channel(c, pt), dtype=np.float32).reshape(h, w) for c in "RGB"],
         axis=-1,
     )
     # Calibrate linear HDR EXR gently so Milky Way dust matches natural space luminance
@@ -36,10 +33,7 @@ def build_sky_webp():
     # Subtle TPDF dither only on visible nebula/sky pixels to prevent 8-bit Milky Way banding
     # while keeping pure-black deep space noise-free for tight WebP compression.
     rng = np.random.default_rng(4851)
-    dither = (
-        rng.random(srgb.shape, dtype=np.float32)
-        - rng.random(srgb.shape, dtype=np.float32)
-    ) * 0.50
+    dither = (rng.random(srgb.shape, dtype=np.float32) - rng.random(srgb.shape, dtype=np.float32)) * 0.50
     mask = (srgb > 2.5).astype(np.float32)
     u8 = np.clip(np.round(srgb + dither * mask), 0, 255).astype(np.uint8)
     img = Image.fromarray(u8, mode="RGB")

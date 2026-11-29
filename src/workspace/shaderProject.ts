@@ -1,5 +1,7 @@
+import type { DBSchema, IDBPDatabase, IDBPTransaction } from 'idb'
 import { comparisonExamples } from './comparisonExamples.ts'
 import { helloWorldExample } from './helloWorldExample.ts'
+import { openWorkspaceDatabase } from './openWorkspaceDatabase.ts'
 
 const examples = [...comparisonExamples, helloWorldExample]
 
@@ -43,54 +45,86 @@ const metaKey = 'project'
 
 type ProjectMeta = { activeFileId: string; fileOrder: string[] }
 
-let openDatabasePromise: Promise<IDBDatabase | null> | null = null
+interface ProjectDatabase extends DBSchema {
+  files: { key: IDBValidKey; value: unknown }
+  meta: { key: string; value: unknown }
+}
+
+let openDatabasePromise: Promise<IDBPDatabase<ProjectDatabase> | undefined> | undefined
 let writeQueue = Promise.resolve()
 
-function openProjectDatabase(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null)
+function openProjectDatabase() {
+  try {
+    if (typeof indexedDB === 'undefined') return Promise.resolve(undefined)
+  } catch {
+    return Promise.resolve(undefined)
+  }
   if (!openDatabasePromise) {
-    const pending = new Promise<IDBDatabase | null>(resolve => {
-      let settled = false
-      const finish = (db: IDBDatabase | null) => {
-        if (settled) {
-          db?.close()
-          return
-        }
-        settled = true
-        if (!db && openDatabasePromise === pending) openDatabasePromise = null
-        resolve(db)
-      }
-      try {
-        const request = indexedDB.open(dbName, 1)
-        request.onupgradeneeded = () => {
-          const db = request.result
-          if (!db.objectStoreNames.contains(filesStore)) db.createObjectStore(filesStore, { keyPath: 'id' })
-          if (!db.objectStoreNames.contains(metaStore)) db.createObjectStore(metaStore)
-        }
-        request.onsuccess = () => {
-          const db = request.result
-          if (settled) {
-            db.close()
-            return
-          }
-          db.onversionchange = () => {
-            db.close()
-            if (openDatabasePromise === pending) openDatabasePromise = null
-          }
-          db.onclose = () => {
-            if (openDatabasePromise === pending) openDatabasePromise = null
-          }
-          finish(db)
-        }
-        request.onerror = () => finish(null)
-        request.onblocked = () => finish(null)
-      } catch {
-        finish(null)
-      }
+    const reset = () => {
+      if (openDatabasePromise === pending) openDatabasePromise = undefined
+    }
+    const pending = openWorkspaceDatabase<ProjectDatabase>(
+      dbName,
+      db => {
+        if (!db.objectStoreNames.contains(filesStore)) db.createObjectStore(filesStore, { keyPath: 'id' })
+        if (!db.objectStoreNames.contains(metaStore)) db.createObjectStore(metaStore)
+      },
+      { blocking: reset, terminated: reset },
+    ).then(db => {
+      if (!db) reset()
+      return db
     })
     openDatabasePromise = pending
   }
   return openDatabasePromise
+}
+
+function restoreProjectRecords(meta: unknown, records: unknown[]) {
+  if (!meta || typeof meta !== 'object') return null
+  const { activeFileId, fileOrder } = meta as Partial<ProjectMeta>
+  const byId = new Map<string, unknown>()
+  for (const record of records) {
+    if (record && typeof record === 'object' && 'id' in record && typeof record.id === 'string') {
+      byId.set(record.id, record)
+    }
+  }
+  const files: unknown[] = []
+  if (Array.isArray(fileOrder)) {
+    for (const id of fileOrder) {
+      if (typeof id !== 'string' || !byId.has(id)) continue
+      files.push(byId.get(id))
+      byId.delete(id)
+    }
+  }
+  return { activeFileId, files: [...files, ...byId.values()] }
+}
+
+async function writeProjectRecords(
+  tx: IDBPTransaction<ProjectDatabase, ['files', 'meta'], 'readwrite'>,
+  project: ShaderProject,
+) {
+  try {
+    const store = tx.objectStore(filesStore)
+    const fileOrder = project.files.map(file => file.id)
+    const nextIds = new Set(fileOrder)
+    const keys = await store.getAllKeys()
+    const removed = keys.filter(key => typeof key === 'string' && !nextIds.has(key))
+    await Promise.all([
+      ...removed.map(async key => store.delete(key)),
+      ...project.files.map(async file => store.put(file)),
+    ])
+    await tx
+      .objectStore(metaStore)
+      .put({ activeFileId: project.activeFileId, fileOrder } satisfies ProjectMeta, metaKey)
+  } catch (error) {
+    // A synchronous request failure must roll back earlier writes too.
+    try {
+      tx.abort()
+    } catch {
+      /* The transaction already aborted. */
+    }
+    throw error
+  }
 }
 
 function createIndexedDbStorage(): ShaderProjectStorage {
@@ -98,73 +132,19 @@ function createIndexedDbStorage(): ShaderProjectStorage {
     async load() {
       const db = await openProjectDatabase()
       if (!db) return undefined
-      return new Promise<unknown>((resolve, reject) => {
-        const tx = db.transaction([filesStore, metaStore], 'readonly')
-        const metaRequest = tx.objectStore(metaStore).get(metaKey)
-        const filesRequest = tx.objectStore(filesStore).getAll()
-        let meta: unknown
-        let records: unknown[] = []
-        metaRequest.onsuccess = () => {
-          meta = metaRequest.result
-        }
-        filesRequest.onsuccess = () => {
-          records = Array.isArray(filesRequest.result) ? filesRequest.result : []
-        }
-        tx.oncomplete = () => {
-          if (!meta || typeof meta !== 'object') {
-            resolve(null)
-            return
-          }
-          const { activeFileId, fileOrder } = meta as Partial<ProjectMeta>
-          const byId = new Map<string, unknown>()
-          for (const record of records) {
-            if (record && typeof record === 'object' && 'id' in record && typeof record.id === 'string') {
-              byId.set(record.id, record)
-            }
-          }
-          const ordered: unknown[] = []
-          const seen = new Set<string>()
-          if (Array.isArray(fileOrder)) {
-            for (const id of fileOrder) {
-              if (typeof id !== 'string' || seen.has(id) || !byId.has(id)) continue
-              seen.add(id)
-              ordered.push(byId.get(id))
-            }
-          }
-          for (const [id, record] of byId) {
-            if (!seen.has(id)) ordered.push(record)
-          }
-          resolve({ activeFileId, files: ordered })
-        }
-        tx.onerror = () => reject(tx.error ?? new Error('Could not read shader project from IndexedDB.'))
-        tx.onabort = () => reject(tx.error ?? new Error('Shader project read transaction was aborted.'))
-      })
+      const tx = db.transaction([filesStore, metaStore], 'readonly')
+      const [meta, records] = await Promise.all([
+        tx.objectStore(metaStore).get(metaKey),
+        tx.objectStore(filesStore).getAll(),
+        tx.done,
+      ])
+      return restoreProjectRecords(meta, Array.isArray(records) ? records : [])
     },
     async save(project) {
       const db = await openProjectDatabase()
       if (!db) throw new Error('IndexedDB is unavailable.')
-      await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction([filesStore, metaStore], 'readwrite')
-        const store = tx.objectStore(filesStore)
-        const nextIds = new Set(project.files.map(file => file.id))
-        const keysRequest = store.getAllKeys()
-        keysRequest.onsuccess = () => {
-          for (const key of keysRequest.result) {
-            if (typeof key === 'string' && !nextIds.has(key)) store.delete(key)
-          }
-          for (const file of project.files) {
-            store.put(file)
-          }
-          const meta: ProjectMeta = {
-            activeFileId: project.activeFileId,
-            fileOrder: project.files.map(file => file.id),
-          }
-          tx.objectStore(metaStore).put(meta, metaKey)
-        }
-        tx.oncomplete = () => resolve()
-        tx.onerror = () => reject(tx.error ?? new Error('Could not save shader project to IndexedDB.'))
-        tx.onabort = () => reject(tx.error ?? new Error('Shader project write transaction was aborted.'))
-      })
+      const tx = db.transaction([filesStore, metaStore], 'readwrite')
+      await Promise.all([writeProjectRecords(tx, project), tx.done])
     },
   }
 }

@@ -71,46 +71,20 @@ async function dispatchAtlasShader(
   return best ? { latitude: best.latitude, longitude: best.longitude } : null
 }
 
-export function AtlasSection({
-  scrollerRef,
-  assets,
-  resources,
-  onOpenWorkspace,
-}: {
-  scrollerRef: React.RefObject<HTMLElement | null>
-  assets: WorkspaceAssets
-  resources: EarthWorkspaceResources
-  onOpenWorkspace: () => void
-}) {
-  const [siteId, setSiteId] = useState<SiteId>('jezero')
-  const [jezeroBasin, setJezeroBasin] = useState(true)
-  const [jezeroArid, setJezeroArid] = useState(true)
-  const [apolloBare, setApolloBare] = useState(true)
-  const [tychoProminence, setTychoProminence] = useState(true)
-  const [showCode, setShowCode] = useState(false)
-  const [peak, setPeak] = useState<{ key: string; latitude: number; longitude: number } | null>(null)
-  const [atlasError, setAtlasError] = useState<string | null>(null)
-  const [atlasEnv, setAtlasEnv] = useState<{
-    renderer: SurfaceRenderer
-    world: ReturnType<EarthWorkspaceResources['acquireWorld']>
-  } | null>(null)
+type AtlasEnvironment = {
+  renderer: SurfaceRenderer
+  world: ReturnType<EarthWorkspaceResources['acquireWorld']>
+}
+
+type AtlasPeak = { key: string; latitude: number; longitude: number }
+
+function useAtlasVisibility(
+  scrollerRef: React.RefObject<HTMLElement | null>,
+  rendererRef: React.RefObject<SurfaceRenderer | null>,
+) {
   const [activated, setActivated] = useState(() => typeof IntersectionObserver === 'undefined')
-  const [canvasReady, setCanvasReady] = useState(false)
-
   const sectionRef = useRef<HTMLElement>(null)
-  const canvasRef = useRef<HTMLCanvasElement>(null)
-  const rendererRef = useRef<SurfaceRenderer | null>(null)
-  const settledRendererRef = useRef<SurfaceRenderer | null>(null)
   const visibleRef = useRef(typeof IntersectionObserver === 'undefined')
-
-  const activeSite = SITES.find(s => s.id === siteId) ?? SITES[0]
-  const activeShader = useMemo(
-    () => buildSiteShader(siteId, { jezeroBasin, jezeroArid, apolloBare, tychoProminence }),
-    [siteId, jezeroBasin, jezeroArid, apolloBare, tychoProminence],
-  )
-  const shaderKey = `${siteId}:${jezeroBasin}:${jezeroArid}:${apolloBare}:${tychoProminence}`
-  const peakPending = Boolean(peak && peak.key !== shaderKey)
-  const codeLines = activeShader.source.trim().split('\n')
 
   useEffect(() => {
     const scroller = scrollerRef.current
@@ -159,7 +133,24 @@ export function AtlasSection({
       removeListeners?.()
       io.disconnect()
     }
-  }, [scrollerRef])
+  }, [scrollerRef, rendererRef])
+
+  return { activated, sectionRef, visibleRef }
+}
+
+function useAtlasRenderer(
+  assets: WorkspaceAssets,
+  resources: EarthWorkspaceResources,
+  scrollerRef: React.RefObject<HTMLElement | null>,
+) {
+  const [atlasError, setAtlasError] = useState<string | null>(null)
+  const [atlasEnv, setAtlasEnv] = useState<AtlasEnvironment | null>(null)
+  const [canvasReady, setCanvasReady] = useState(false)
+
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const rendererRef = useRef<SurfaceRenderer | null>(null)
+  const settledRendererRef = useRef<SurfaceRenderer | null>(null)
+  const { activated, sectionRef, visibleRef } = useAtlasVisibility(scrollerRef, rendererRef)
 
   useEffect(() => {
     if (!activated) return
@@ -247,8 +238,20 @@ export function AtlasSection({
       world = null
       renderer?.destroy()
     }
-  }, [activated, assets, resources])
+  }, [activated, assets, resources, visibleRef])
 
+  return { sectionRef, canvasRef, settledRendererRef, atlasEnv, atlasError, setAtlasError, canvasReady, setCanvasReady }
+}
+
+function useAtlasScore(
+  atlasEnv: AtlasEnvironment | null,
+  activeShader: SiteShaderRule,
+  shaderKey: string,
+  settledRendererRef: React.RefObject<SurfaceRenderer | null>,
+  setCanvasReady: (ready: boolean) => void,
+  setAtlasError: (error: string | null) => void,
+) {
+  const [peak, setPeak] = useState<AtlasPeak | null>(null)
   useEffect(() => {
     if (!atlasEnv) return
     const controller = new AbortController()
@@ -277,7 +280,227 @@ export function AtlasSection({
       }
     })()
     return () => controller.abort()
-  }, [atlasEnv, activeShader, shaderKey])
+  }, [atlasEnv, activeShader, shaderKey, settledRendererRef, setCanvasReady, setAtlasError])
+  return peak
+}
+
+function AtlasHeader({
+  activeSite,
+  siteId,
+  setSiteId,
+}: {
+  activeSite: (typeof SITES)[number]
+  siteId: SiteId
+  setSiteId: (site: SiteId) => void
+}) {
+  return (
+    <header className="atlas-header">
+      <Tabs.Root
+        value={siteId}
+        orientation="vertical"
+        onValueChange={value => {
+          if (value === 'jezero' || value === 'apollo' || value === 'tycho') setSiteId(value)
+        }}
+      >
+        <Tabs.List className="atlas-site-nav" aria-label="Planetary comparison sites">
+          {SITES.map(site => (
+            <Tabs.Tab key={site.id} value={site.id} className="atlas-site-btn">
+              <span className="atlas-site-label">{site.label}</span>
+              <span className="atlas-site-body">{site.body}</span>
+            </Tabs.Tab>
+          ))}
+          <Tabs.Indicator className="ed-tab-rail-indicator" />
+        </Tabs.List>
+      </Tabs.Root>
+
+      <EdTooltip label={`${activeSite.body} source coordinates`}>
+        <p className="atlas-origin">
+          <Compass className="ed-icon" size={14} strokeWidth={1.75} aria-hidden="true" />
+          <CoordFlow lat={activeSite.lat} lon={activeSite.lon} />
+        </p>
+      </EdTooltip>
+
+      <AnimatePresence mode="wait" initial={false}>
+        <m.div
+          key={activeSite.id}
+          className="atlas-narrative"
+          initial={{ opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -4 }}
+          transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+        >
+          <h3 className="atlas-question">{activeSite.question}</h3>
+          <p className="atlas-subline">{activeSite.subline}</p>
+        </m.div>
+      </AnimatePresence>
+    </header>
+  )
+}
+
+function AtlasCriteria({
+  siteId,
+  jezeroBasin,
+  jezeroArid,
+  apolloBare,
+  tychoProminence,
+  setJezeroBasin,
+  setJezeroArid,
+  setApolloBare,
+  setTychoProminence,
+}: {
+  siteId: SiteId
+  jezeroBasin: boolean
+  jezeroArid: boolean
+  apolloBare: boolean
+  tychoProminence: boolean
+  setJezeroBasin: (active: boolean) => void
+  setJezeroArid: (active: boolean) => void
+  setApolloBare: (active: boolean) => void
+  setTychoProminence: (active: boolean) => void
+}) {
+  return (
+    <div className="atlas-toggles" role="group" aria-label="Comparison criteria">
+      {siteId === 'jezero' && (
+        <>
+          <TogglePair
+            label="Scope"
+            active={jezeroBasin}
+            firstValue={false}
+            firstLabel="5 km local"
+            secondLabel="21 km basin"
+            onChange={setJezeroBasin}
+          />
+          <TogglePair
+            label="Climate"
+            active={jezeroArid}
+            firstValue={true}
+            firstLabel="Dry & bare"
+            secondLabel="Any climate"
+            onChange={setJezeroArid}
+          />
+        </>
+      )}
+
+      {siteId === 'apollo' && (
+        <TogglePair
+          label="Ground"
+          active={apolloBare}
+          firstValue={true}
+          firstLabel="Bare ground"
+          secondLabel="Any cover"
+          onChange={setApolloBare}
+        />
+      )}
+
+      {siteId === 'tycho' && (
+        <TogglePair
+          label="Relief"
+          active={tychoProminence}
+          firstValue={true}
+          firstLabel="Full prominence"
+          secondLabel="Steepness only"
+          onChange={setTychoProminence}
+        />
+      )}
+    </div>
+  )
+}
+
+function AtlasFigure({
+  canvasRef,
+  canvasReady,
+  activeSite,
+  activeShader,
+  showCode,
+  setShowCode,
+}: {
+  canvasRef: React.RefObject<HTMLCanvasElement | null>
+  canvasReady: boolean
+  activeSite: (typeof SITES)[number]
+  activeShader: SiteShaderRule
+  showCode: boolean
+  setShowCode: (show: boolean) => void
+}) {
+  const codeLines = activeShader.source.trim().split('\n')
+  return (
+    <Collapsible.Root className="atlas-figure" open={showCode} onOpenChange={setShowCode}>
+      <div className="atlas-stage">
+        <canvas
+          ref={canvasRef}
+          className="atlas-plane-canvas"
+          data-ready={canvasReady ? 'true' : undefined}
+          role="img"
+          aria-label={`Equal Earth map highlighting terrestrial analogues for ${activeSite.label}.`}
+        />
+      </div>
+
+      <div className="atlas-caption">
+        <Collapsible.Trigger className="atlas-code-toggle">
+          {showCode ? (
+            <X className="atlas-code-toggle-mark" size={14} strokeWidth={1.8} aria-hidden="true" />
+          ) : (
+            <Code2 className="atlas-code-toggle-mark" size={15} strokeWidth={1.8} aria-hidden="true" />
+          )}
+          <span>{activeShader.filename}</span>
+        </Collapsible.Trigger>
+      </div>
+
+      <Collapsible.Panel className="atlas-code-panel">
+        <div className="atlas-code-drawer">
+          <pre className="atlas-code-pre" aria-label={`${activeShader.filename} source`}>
+            <code>
+              {codeLines.map((line, idx) => (
+                <span key={`${activeShader.filename}-${idx}`} className="atlas-code-line">
+                  <span className="atlas-code-ln" aria-hidden="true">
+                    {String(idx + 1).padStart(2, '0')}
+                  </span>
+                  <span className="atlas-code-src">{highlightWgslLine(line, idx)}</span>
+                </span>
+              ))}
+            </code>
+          </pre>
+        </div>
+      </Collapsible.Panel>
+    </Collapsible.Root>
+  )
+}
+
+export function AtlasSection({
+  scrollerRef,
+  assets,
+  resources,
+  onOpenWorkspace,
+}: {
+  scrollerRef: React.RefObject<HTMLElement | null>
+  assets: WorkspaceAssets
+  resources: EarthWorkspaceResources
+  onOpenWorkspace: () => void
+}) {
+  const [siteId, setSiteId] = useState<SiteId>('jezero')
+  const [jezeroBasin, setJezeroBasin] = useState(true)
+  const [jezeroArid, setJezeroArid] = useState(true)
+  const [apolloBare, setApolloBare] = useState(true)
+  const [tychoProminence, setTychoProminence] = useState(true)
+  const [showCode, setShowCode] = useState(false)
+  const {
+    sectionRef,
+    canvasRef,
+    atlasEnv,
+    atlasError,
+    setAtlasError,
+    canvasReady,
+    setCanvasReady,
+    settledRendererRef,
+  } = useAtlasRenderer(assets, resources, scrollerRef)
+
+  const activeSite = SITES.find(s => s.id === siteId) ?? SITES[0]
+  const activeShader = useMemo(
+    () => buildSiteShader(siteId, { jezeroBasin, jezeroArid, apolloBare, tychoProminence }),
+    [siteId, jezeroBasin, jezeroArid, apolloBare, tychoProminence],
+  )
+  const shaderKey = `${siteId}:${jezeroBasin}:${jezeroArid}:${apolloBare}:${tychoProminence}`
+  const peak = useAtlasScore(atlasEnv, activeShader, shaderKey, settledRendererRef, setCanvasReady, setAtlasError)
+  const peakPending = Boolean(peak && peak.key !== shaderKey)
 
   const handleLaunchClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return
@@ -289,92 +512,19 @@ export function AtlasSection({
     <section ref={sectionRef} className="atlas-section ed-grid" aria-label="Live planetary analogue map">
       {/* Left rail · narrative, site index, live controls & readout (sticky beside the bleeding map) */}
       <div className="atlas-rail">
-        <header className="atlas-header">
-          <Tabs.Root
-            value={siteId}
-            orientation="vertical"
-            onValueChange={value => {
-              if (value === 'jezero' || value === 'apollo' || value === 'tycho') setSiteId(value)
-            }}
-          >
-            <Tabs.List className="atlas-site-nav" aria-label="Planetary comparison sites">
-              {SITES.map(site => (
-                <Tabs.Tab key={site.id} value={site.id} className="atlas-site-btn">
-                  <span className="atlas-site-label">{site.label}</span>
-                  <span className="atlas-site-body">{site.body}</span>
-                </Tabs.Tab>
-              ))}
-              <Tabs.Indicator className="ed-tab-rail-indicator" />
-            </Tabs.List>
-          </Tabs.Root>
-
-          <EdTooltip label={`${activeSite.body} source coordinates`}>
-            <p className="atlas-origin">
-              <Compass className="ed-icon" size={14} strokeWidth={1.75} aria-hidden="true" />
-              <CoordFlow lat={activeSite.lat} lon={activeSite.lon} />
-            </p>
-          </EdTooltip>
-
-          <AnimatePresence mode="wait" initial={false}>
-            <m.div
-              key={activeSite.id}
-              className="atlas-narrative"
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -4 }}
-              transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-            >
-              <h3 className="atlas-question">{activeSite.question}</h3>
-              <p className="atlas-subline">{activeSite.subline}</p>
-            </m.div>
-          </AnimatePresence>
-        </header>
-
+        <AtlasHeader activeSite={activeSite} siteId={siteId} setSiteId={setSiteId} />
         <div className="atlas-console">
-          <div className="atlas-toggles" role="group" aria-label="Comparison criteria">
-            {siteId === 'jezero' && (
-              <>
-                <TogglePair
-                  label="Scope"
-                  active={jezeroBasin}
-                  firstValue={false}
-                  firstLabel="5 km local"
-                  secondLabel="21 km basin"
-                  onChange={setJezeroBasin}
-                />
-                <TogglePair
-                  label="Climate"
-                  active={jezeroArid}
-                  firstValue={true}
-                  firstLabel="Dry & bare"
-                  secondLabel="Any climate"
-                  onChange={setJezeroArid}
-                />
-              </>
-            )}
-
-            {siteId === 'apollo' && (
-              <TogglePair
-                label="Ground"
-                active={apolloBare}
-                firstValue={true}
-                firstLabel="Bare ground"
-                secondLabel="Any cover"
-                onChange={setApolloBare}
-              />
-            )}
-
-            {siteId === 'tycho' && (
-              <TogglePair
-                label="Relief"
-                active={tychoProminence}
-                firstValue={true}
-                firstLabel="Full prominence"
-                secondLabel="Steepness only"
-                onChange={setTychoProminence}
-              />
-            )}
-          </div>
+          <AtlasCriteria
+            siteId={siteId}
+            jezeroBasin={jezeroBasin}
+            jezeroArid={jezeroArid}
+            apolloBare={apolloBare}
+            tychoProminence={tychoProminence}
+            setJezeroBasin={setJezeroBasin}
+            setJezeroArid={setJezeroArid}
+            setApolloBare={setApolloBare}
+            setTychoProminence={setTychoProminence}
+          />
 
           <EdTooltip label="Peak analogue on Earth">
             <div className="atlas-readout" aria-live="polite" aria-label="Peak match on Earth">
@@ -403,45 +553,14 @@ export function AtlasSection({
       </div>
 
       {/* Monumental Equal Earth plate · oversized and cropped by the right edge of the viewport */}
-      <Collapsible.Root className="atlas-figure" open={showCode} onOpenChange={setShowCode}>
-        <div className="atlas-stage">
-          <canvas
-            ref={canvasRef}
-            className="atlas-plane-canvas"
-            data-ready={canvasReady ? 'true' : undefined}
-            role="img"
-            aria-label={`Equal Earth map highlighting terrestrial analogues for ${activeSite.label}.`}
-          />
-        </div>
-
-        <div className="atlas-caption">
-          <Collapsible.Trigger className="atlas-code-toggle">
-            {showCode ? (
-              <X className="atlas-code-toggle-mark" size={14} strokeWidth={1.8} aria-hidden="true" />
-            ) : (
-              <Code2 className="atlas-code-toggle-mark" size={15} strokeWidth={1.8} aria-hidden="true" />
-            )}
-            <span>{activeShader.filename}</span>
-          </Collapsible.Trigger>
-        </div>
-
-        <Collapsible.Panel className="atlas-code-panel">
-          <div className="atlas-code-drawer">
-            <pre className="atlas-code-pre" aria-label={`${activeShader.filename} source`}>
-              <code>
-                {codeLines.map((line, idx) => (
-                  <span key={`${activeShader.filename}-${idx}`} className="atlas-code-line">
-                    <span className="atlas-code-ln" aria-hidden="true">
-                      {String(idx + 1).padStart(2, '0')}
-                    </span>
-                    <span className="atlas-code-src">{highlightWgslLine(line, idx)}</span>
-                  </span>
-                ))}
-              </code>
-            </pre>
-          </div>
-        </Collapsible.Panel>
-      </Collapsible.Root>
+      <AtlasFigure
+        canvasRef={canvasRef}
+        canvasReady={canvasReady}
+        activeSite={activeSite}
+        activeShader={activeShader}
+        showCode={showCode}
+        setShowCode={setShowCode}
+      />
     </section>
   )
 }

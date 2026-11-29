@@ -1,7 +1,14 @@
 import type { WorkspaceAssets } from '../workspace/workspaceAssets.ts'
 import { solarPosition } from './sun.ts'
 import { HIGHLIGHT_FULL, HIGHLIGHT_START, resolveScoreStyle, ScoreDistribution, type ColorMode } from './score-style.ts'
-import { LOUPE_TEXTURE_SIZE, PostProcess, type LoupeOverlay, type PostMarkers, type TileRect } from './postprocess.ts'
+import {
+  LOUPE_TEXTURE_SIZE,
+  PostProcess,
+  type LoupeOverlay,
+  type PostMarkers,
+  type MarkerUniform,
+  type TileRect,
+} from './postprocess.ts'
 import { cameraChanged, motionBlurUniforms } from './motion-blur.ts'
 import { loadSrgbMipmappedTexture, raceAbort, shaderModule, uploadBuffer, writeTextureChunkedAsync } from './gpu.ts'
 import { getPipelineCompileQueue, type DeferredPipeline } from './pipeline-queue.ts'
@@ -407,168 +414,185 @@ function getSurfacePipelines(
   const key = `${banks}:${bankSize}:${filterable}:${reverseDepth}`
   let pending = cache.pipelines.get(key)
   if (!pending) {
-    pending = (async () => {
-      const vf = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT
-      const bindLayout = device.createBindGroupLayout({
-        label: 'Surface resources',
-        entries: [
-          { binding: 0, visibility: vf, buffer: { type: 'uniform' } },
-          { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint' } },
-          { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-          { binding: 3, visibility: vf, texture: { sampleType: filterable ? 'float' : 'unfilterable-float' } },
-          { binding: 4, visibility: vf, sampler: { type: 'filtering' } },
-          { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-          ...Array.from({ length: banks }, (_, i) => ({
-            binding: 6 + i,
-            visibility: GPUShaderStage.FRAGMENT,
-            texture: { sampleType: 'uint' as const, viewDimension: '2d-array' as const },
-          })),
-          { binding: 6 + banks, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint' } },
-          {
-            binding: 7 + banks,
-            visibility: GPUShaderStage.FRAGMENT,
-            texture: { sampleType: 'float', viewDimension: '2d-array' },
-          },
-          { binding: 8 + banks, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-          {
-            binding: 9 + banks,
-            visibility: GPUShaderStage.FRAGMENT,
-            texture: { sampleType: 'float', viewDimension: '2d-array' },
-          },
-          { binding: 10 + banks, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-        ],
-      })
-      const module = await shaderModule(device, 'Earth surface WGSL', surfaceShader(banks, filterable))
-      const layout = device.createPipelineLayout({ bindGroupLayouts: [bindLayout] })
-      const surfaceConstants = {
-        TILE_SIZE: SIZE,
-        BANK_SIZE: bankSize,
-        HIGHLIGHT_START,
-        HIGHLIGHT_FULL,
-        VIRTUAL_TILE_SIZE,
-        VIRTUAL_TILE_INNER,
-        VIRTUAL_TILE_GUTTER,
-        EARTH_TILE_BASE_COLS,
-        EARTH_TILE_BASE_ROWS,
-      }
-      const coverageConstants = { TILE_SIZE: SIZE, BANK_SIZE: bankSize }
-      const pipeline = (
-        label: string,
-        entryPoint: string,
-        targets: GPUColorTargetState[],
-        count = 1,
-        vertexEntry = 'surfaceVertex',
-        depthWriteEnabled = true,
-        constants?: Record<string, number>,
-      ): GPURenderPipelineDescriptor => ({
-        label,
-        layout,
-        vertex: {
-          module,
-          entryPoint: vertexEntry,
-          buffers: [
-            {
-              arrayStride: 12,
-              stepMode: 'vertex',
-              attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
-            },
-            {
-              arrayStride: EARTH_INSTANCE_FLOATS * 4,
-              stepMode: 'instance',
-              attributes: [
-                { shaderLocation: 1, offset: 0, format: 'float32x2' },
-                { shaderLocation: 2, offset: 8, format: 'float32x2' },
-                { shaderLocation: 3, offset: 16, format: 'float32' },
-                { shaderLocation: 4, offset: 20, format: 'float32' },
-              ],
-            },
-          ],
-        },
-        fragment: { module, entryPoint, targets, constants },
-        primitive: { topology: 'triangle-list', cullMode: 'back' },
-        depthStencil: {
-          format: reverseDepth ? 'depth32float' : 'depth24plus',
-          depthWriteEnabled,
-          depthCompare: reverseDepth ? 'greater' : 'less',
-        },
-        multisample: { count },
-      })
-      const smallPipeline = (
-        label: string,
-        entryPoint: string,
-        targets: GPUColorTargetState[],
-        constants?: Record<string, number>,
-      ): GPURenderPipelineDescriptor => ({
-        label,
-        layout,
-        vertex: { module, entryPoint: 'smallSurfaceVertex' },
-        fragment: { module, entryPoint, targets, constants },
-        primitive: { topology: 'triangle-list', cullMode: 'none' },
-        depthStencil: {
-          format: reverseDepth ? 'depth32float' : 'depth24plus',
-          depthWriteEnabled: true,
-          depthCompare: reverseDepth ? 'greater' : 'less',
-        },
-        multisample: { count: 4 },
-      })
-      const surface = await device.createRenderPipelineAsync(
-        pipeline(
-          '4x MSAA Earth surface',
-          'surfaceFragment',
-          [{ format: 'rgba16float' }],
-          4,
-          'surfaceVertex',
-          true,
-          surfaceConstants,
-        ),
-      )
-      const compileQueue = getPipelineCompileQueue(device)
-      return {
-        layout: bindLayout,
-        surface,
-        annotation: compileQueue.register(20, () =>
-          pipeline('Geographic annotations', 'annotationFragment', [{ format: 'rgba16float' }], 4, 'annotationVertex'),
-        ),
-        surfaceSmall: compileQueue.register(40, () =>
-          smallPipeline(
-            '4x MSAA Earth small per-sample ellipsoid',
-            'smallSurfaceFragment',
-            [{ format: 'rgba16float' }],
-            surfaceConstants,
-          ),
-        ),
-        annotationSmall: compileQueue.register(60, () =>
-          smallPipeline('4x MSAA Earth small per-sample annotations', 'smallAnnotationFragment', [
-            { format: 'rgba16float' },
-          ]),
-        ),
-        coverage: compileQueue.register(80, () =>
-          pipeline(
-            'Geographic annotations with coverage',
-            'coverageAnnotationFragment',
-            [{ format: 'rgba16float' }, { format: 'rg8unorm' }],
-            4,
-            'annotationVertex',
-            true,
-            coverageConstants,
-          ),
-        ),
-        coverageSmall: compileQueue.register(81, () =>
-          smallPipeline(
-            '4x MSAA Earth small per-sample annotations with coverage',
-            'smallCoverageAnnotationFragment',
-            [{ format: 'rgba16float' }, { format: 'rg8unorm' }],
-            coverageConstants,
-          ),
-        ),
-      }
-    })()
+    pending = compileSurfacePipelines(device, banks, bankSize, filterable, reverseDepth)
     cache.pipelines.set(key, pending)
     void pending.catch(() => {
       if (cache.pipelines.get(key) === pending) cache.pipelines.delete(key)
     })
   }
   return pending
+}
+
+function createSurfaceBindLayout(device: GPUDevice, banks: number, filterable: boolean) {
+  const vf = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT
+  return device.createBindGroupLayout({
+    label: 'Surface resources',
+    entries: [
+      { binding: 0, visibility: vf, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint' } },
+      { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 3, visibility: vf, texture: { sampleType: filterable ? 'float' : 'unfilterable-float' } },
+      { binding: 4, visibility: vf, sampler: { type: 'filtering' } },
+      { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      ...Array.from({ length: banks }, (_, i) => ({
+        binding: 6 + i,
+        visibility: GPUShaderStage.FRAGMENT,
+        texture: { sampleType: 'uint' as const, viewDimension: '2d-array' as const },
+      })),
+      { binding: 6 + banks, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint' } },
+      {
+        binding: 7 + banks,
+        visibility: GPUShaderStage.FRAGMENT,
+        texture: { sampleType: 'float', viewDimension: '2d-array' },
+      },
+      { binding: 8 + banks, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      {
+        binding: 9 + banks,
+        visibility: GPUShaderStage.FRAGMENT,
+        texture: { sampleType: 'float', viewDimension: '2d-array' },
+      },
+      { binding: 10 + banks, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+    ],
+  })
+}
+
+function surfacePipelineDescriptors(layout: GPUPipelineLayout, module: GPUShaderModule, reverseDepth: boolean) {
+  const pipeline = (
+    label: string,
+    entryPoint: string,
+    targets: GPUColorTargetState[],
+    count = 1,
+    vertexEntry = 'surfaceVertex',
+    depthWriteEnabled = true,
+    constants?: Record<string, number>,
+  ): GPURenderPipelineDescriptor => ({
+    label,
+    layout,
+    vertex: {
+      module,
+      entryPoint: vertexEntry,
+      buffers: [
+        {
+          arrayStride: 12,
+          stepMode: 'vertex',
+          attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
+        },
+        {
+          arrayStride: EARTH_INSTANCE_FLOATS * 4,
+          stepMode: 'instance',
+          attributes: [
+            { shaderLocation: 1, offset: 0, format: 'float32x2' },
+            { shaderLocation: 2, offset: 8, format: 'float32x2' },
+            { shaderLocation: 3, offset: 16, format: 'float32' },
+            { shaderLocation: 4, offset: 20, format: 'float32' },
+          ],
+        },
+      ],
+    },
+    fragment: { module, entryPoint, targets, constants },
+    primitive: { topology: 'triangle-list', cullMode: 'back' },
+    depthStencil: {
+      format: reverseDepth ? 'depth32float' : 'depth24plus',
+      depthWriteEnabled,
+      depthCompare: reverseDepth ? 'greater' : 'less',
+    },
+    multisample: { count },
+  })
+  const smallPipeline = (
+    label: string,
+    entryPoint: string,
+    targets: GPUColorTargetState[],
+    constants?: Record<string, number>,
+  ): GPURenderPipelineDescriptor => ({
+    label,
+    layout,
+    vertex: { module, entryPoint: 'smallSurfaceVertex' },
+    fragment: { module, entryPoint, targets, constants },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: {
+      format: reverseDepth ? 'depth32float' : 'depth24plus',
+      depthWriteEnabled: true,
+      depthCompare: reverseDepth ? 'greater' : 'less',
+    },
+    multisample: { count: 4 },
+  })
+  return { pipeline, smallPipeline }
+}
+
+async function compileSurfacePipelines(
+  device: GPUDevice,
+  banks: number,
+  bankSize: number,
+  filterable: boolean,
+  reverseDepth: boolean,
+): Promise<SurfacePipelines> {
+  const bindLayout = createSurfaceBindLayout(device, banks, filterable)
+  const module = await shaderModule(device, 'Earth surface WGSL', surfaceShader(banks, filterable))
+  const layout = device.createPipelineLayout({ bindGroupLayouts: [bindLayout] })
+  const surfaceConstants = {
+    TILE_SIZE: SIZE,
+    BANK_SIZE: bankSize,
+    HIGHLIGHT_START,
+    HIGHLIGHT_FULL,
+    VIRTUAL_TILE_SIZE,
+    VIRTUAL_TILE_INNER,
+    VIRTUAL_TILE_GUTTER,
+    EARTH_TILE_BASE_COLS,
+    EARTH_TILE_BASE_ROWS,
+  }
+  const coverageConstants = { TILE_SIZE: SIZE, BANK_SIZE: bankSize }
+  const { pipeline, smallPipeline } = surfacePipelineDescriptors(layout, module, reverseDepth)
+  const surface = await device.createRenderPipelineAsync(
+    pipeline(
+      '4x MSAA Earth surface',
+      'surfaceFragment',
+      [{ format: 'rgba16float' }],
+      4,
+      'surfaceVertex',
+      true,
+      surfaceConstants,
+    ),
+  )
+  const compileQueue = getPipelineCompileQueue(device)
+  return {
+    layout: bindLayout,
+    surface,
+    annotation: compileQueue.register(20, () =>
+      pipeline('Geographic annotations', 'annotationFragment', [{ format: 'rgba16float' }], 4, 'annotationVertex'),
+    ),
+    surfaceSmall: compileQueue.register(40, () =>
+      smallPipeline(
+        '4x MSAA Earth small per-sample ellipsoid',
+        'smallSurfaceFragment',
+        [{ format: 'rgba16float' }],
+        surfaceConstants,
+      ),
+    ),
+    annotationSmall: compileQueue.register(60, () =>
+      smallPipeline('4x MSAA Earth small per-sample annotations', 'smallAnnotationFragment', [
+        { format: 'rgba16float' },
+      ]),
+    ),
+    coverage: compileQueue.register(80, () =>
+      pipeline(
+        'Geographic annotations with coverage',
+        'coverageAnnotationFragment',
+        [{ format: 'rgba16float' }, { format: 'rg8unorm' }],
+        4,
+        'annotationVertex',
+        true,
+        coverageConstants,
+      ),
+    ),
+    coverageSmall: compileQueue.register(81, () =>
+      smallPipeline(
+        '4x MSAA Earth small per-sample annotations with coverage',
+        'smallCoverageAnnotationFragment',
+        [{ format: 'rgba16float' }, { format: 'rg8unorm' }],
+        coverageConstants,
+      ),
+    ),
+  }
 }
 
 function getSharedMeshGpu(device: GPUDevice): SharedMeshGpu {
@@ -594,6 +618,15 @@ function getSharedMeshGpu(device: GPUDevice): SharedMeshGpu {
   }
   return cache.mesh
 }
+
+type FrameDimensions = ReturnType<SurfaceRenderer['configureFrame']>
+type FrameView = ReturnType<SurfaceRenderer['updateFrameView']>
+type FrameResolution = ReturnType<SurfaceRenderer['planResolution']>
+type RenderFrameEarth = ReturnType<SurfaceRenderer['planEarthGeometry']>
+type FrameInteraction = ReturnType<SurfaceRenderer['planInteraction']>
+type SurfaceUniformBase = Omit<SurfaceUniformParams, 'matrix' | 'pixelRatio' | 'contourDetail' | 'smallView'>
+type RenderFrame = ReturnType<SurfaceRenderer['planFrame']>
+type FrameBuilds = ReturnType<PostProcess['finish']>
 
 export class SurfaceRenderer {
   private device!: GPUDevice
@@ -981,7 +1014,53 @@ export class SurfaceRenderer {
     const { adapter, device } = await lease.ready
     if (this.destroyed || this.deviceLease !== lease) return
     const filterable = device.features.has('float32-filterable')
-    const adapterInfo = adapter.info
+    this.writeAdapterTelemetry(adapter.info)
+    this.device = device
+    this.observeDeviceLoss(device, lease, restoreScores)
+    this.format = navigator.gpu.getPreferredCanvasFormat()
+    this.context.configure({ device, format: this.format, alphaMode: this.transparent ? 'premultiplied' : 'opaque' })
+    this.onDevice?.(device)
+    this.bankSize = Math.min(256, device.limits.maxTextureArrayLayers)
+    const banks = Math.ceil(tileCount / this.bankSize)
+    const reverseDepth = Boolean(this.solarSettings)
+    const post = new PostProcess(device, this.format, this.transparent, reverseDepth)
+    this.post = post
+    const [pipelines, solar] = await Promise.all([
+      getSurfacePipelines(device, banks, this.bankSize, filterable, reverseDepth),
+      this.createSolarScene(device),
+      post.initialize(),
+    ])
+    if (this.destroyed || this.device !== device) {
+      solar?.destroy()
+      return
+    }
+    this.layout = pipelines.layout
+    this.pipelines = pipelines
+    if (solar) {
+      this.solar = solar
+      this.solarCamera = solar.camera
+    }
+    const sunlight = this.solar?.sunlight('earth') as Vec3 | undefined
+    if (this.destroyed || this.device !== device) return
+    this.createSurfaceResources(device, banks)
+    this.writeDeviceTelemetry(sunlight, filterable)
+    this.bindResources()
+    this.finishInitialization(restoreScores)
+  }
+
+  private finishInitialization(restoreScores: boolean) {
+    this.lost = false
+    if (this.terrain) this.uploadTerrain()
+    if (this.earthImageUrl) this.startEarthUpload(this.earthImageUrl)
+    this.canvas.dispatchEvent(new Event('computedevicechange'))
+    if (!this.heroStage && !this.peakLoupe) this.canvas.classList.add('custom-cursor')
+    if (restoreScores && !this.distribution) {
+      this.onStatus('WebGPU recovered. Run the live query again to restore the score map.')
+    }
+    this.invalidate()
+  }
+
+  private writeAdapterTelemetry(adapterInfo: GPUAdapterInfo) {
     this.canvas.dataset.adapter = [
       adapterInfo?.vendor,
       adapterInfo?.architecture,
@@ -990,7 +1069,13 @@ export class SurfaceRenderer {
     ]
       .filter(Boolean)
       .join(' · ')
-    this.device = device
+  }
+
+  private observeDeviceLoss(
+    device: GPUDevice,
+    lease: NonNullable<SurfaceRenderer['deviceLease']>,
+    restoreScores: boolean,
+  ) {
     const deviceErrors = (this.deviceErrors = new AbortController())
     device.addEventListener(
       'uncapturederror',
@@ -1018,44 +1103,26 @@ export class SurfaceRenderer {
         if (!this.destroyed) this.onError(error instanceof Error ? error : new Error(String(error)))
       })
     })
-    this.format = navigator.gpu.getPreferredCanvasFormat()
-    this.context.configure({ device, format: this.format, alphaMode: this.transparent ? 'premultiplied' : 'opaque' })
-    this.onDevice?.(device)
-    this.bankSize = Math.min(256, device.limits.maxTextureArrayLayers)
-    const banks = Math.ceil(tileCount / this.bankSize)
-    const reverseDepth = Boolean(this.solarSettings)
-    const post = new PostProcess(device, this.format, this.transparent, reverseDepth)
-    this.post = post
-    const [pipelines, solar] = await Promise.all([
-      getSurfacePipelines(device, banks, this.bankSize, filterable, reverseDepth),
-      this.solarSettings
-        ? this.solarSettings.createScene(
-            device,
-            new Date(this.sun.timestamp),
-            () => this.invalidate(),
-            this.onError,
-            this.solarCamera,
-            this.solarSettings.assetUrl,
-            this.solarSettings.loadTerrain,
-            this.heroStage
-              ? { bodies: this.heroStage.bodies, eagerTerrain: true, albedoMaxWidths: { moon: 4096, mars: 4096 } }
-              : undefined,
-          )
-        : Promise.resolve(undefined),
-      post.initialize(),
-    ])
-    if (this.destroyed || this.device !== device) {
-      solar?.destroy()
-      return
-    }
-    this.layout = pipelines.layout
-    this.pipelines = pipelines
-    if (solar) {
-      this.solar = solar
-      this.solarCamera = solar.camera
-    }
-    const sunlight = this.solar?.sunlight('earth') as Vec3 | undefined
-    if (this.destroyed || this.device !== device) return
+  }
+
+  private createSolarScene(device: GPUDevice) {
+    return this.solarSettings
+      ? this.solarSettings.createScene(
+          device,
+          new Date(this.sun.timestamp),
+          () => this.invalidate(),
+          this.onError,
+          this.solarCamera,
+          this.solarSettings.assetUrl,
+          this.solarSettings.loadTerrain,
+          this.heroStage
+            ? { bodies: this.heroStage.bodies, eagerTerrain: true, albedoMaxWidths: { moon: 4096, mars: 4096 } }
+            : undefined,
+        )
+      : Promise.resolve(undefined)
+  }
+
+  private createSurfaceResources(device: GPUDevice, banks: number) {
     this.uniformBuffer = device.createBuffer({
       label: 'Surface parameters',
       size: this.uniformValues.byteLength,
@@ -1121,6 +1188,9 @@ export class SurfaceRenderer {
     })
     this.terrainNormalsOwned = true
     device.queue.writeTexture({ texture: this.terrainNormalsTexture }, new Uint8Array([128, 128, 255, 128]), {}, [1, 1])
+  }
+
+  private writeDeviceTelemetry(sunlight: Vec3 | undefined, filterable: boolean) {
     this.canvas.dataset.sunTime = this.sun.timestamp
     this.canvas.dataset.sunLatitude = (sunlight ? (Math.asin(sunlight[1]) * 180) / Math.PI : this.sun.latitude).toFixed(
       6,
@@ -1132,16 +1202,6 @@ export class SurfaceRenderer {
     this.canvas.dataset.hdr = 'float16'
     this.canvas.dataset.terrainPrecision = 'float32'
     this.canvas.dataset.terrainFiltering = filterable ? 'hardware' : 'shader'
-    this.bindResources()
-    this.lost = false
-    if (this.terrain) this.uploadTerrain()
-    if (this.earthImageUrl) this.startEarthUpload(this.earthImageUrl)
-    this.canvas.dispatchEvent(new Event('computedevicechange'))
-    if (!this.heroStage && !this.peakLoupe) this.canvas.classList.add('custom-cursor')
-    if (restoreScores && !this.distribution) {
-      this.onStatus('WebGPU recovered. Run the live query again to restore the score map.')
-    }
-    this.invalidate()
   }
 
   private bindResources() {
@@ -1268,21 +1328,17 @@ export class SurfaceRenderer {
     if (!device) throw new Error('WebGPU is still initializing. Try again shortly.')
     const bankCount = this.scoreMap!.banks.length
     const sites = earth.layout.sites.length
-    const existing = this.scoreSlots.get(slot)
-    const canReuseExisting =
-      existing &&
-      existing.textures !== this.scoreMap &&
-      scoreTexturesMatch(existing.textures, this.bankSize, bankCount, sites)
+    const existingTextures = this.reusableSlotTextures(slot, bankCount, sites)
     const { textures, histogram, bestAddress, bytes } = await prepareComputedScores(
       device,
       earth,
       this.bankSize,
       bankCount,
       signal,
-      canReuseExisting ? existing.textures : undefined,
+      existingTextures,
     )
     if (signal?.aborted || this.computeDevice !== device) {
-      if (!canReuseExisting) destroyScoreTextures(textures)
+      if (!existingTextures) destroyScoreTextures(textures)
       signal?.throwIfAborted()
       throw new Error('The WebGPU device changed while preparing scores.')
     }
@@ -1300,20 +1356,28 @@ export class SurfaceRenderer {
       bytes,
     }
     this.scoreSlots.set(slot, entry)
-    if (this.activeScoreSlot === slot) {
-      const oldMap = this.scoreMap
-      this.scoreMap = entry.textures
-      this.computed = entry.computed
-      this.bindResources()
-      if (oldMap && oldMap !== entry.textures && !this.isSlotOwned(oldMap)) {
-        destroyScoreTextures(oldMap)
-      }
-      this.publishScoreInfo(entry.score, entry.distribution, entry.entries, entry.bytes)
-      this.invalidate()
-    }
+    if (this.activeScoreSlot === slot) this.refreshActiveScoreSlot(entry)
     if (!distribution.valid || bestAddress === null) return null
     const center = earth.layout.locate(bestAddress)?.center
     return center ? { latitude: center.latitude, longitude: center.longitude, score: distribution.best } : null
+  }
+
+  private reusableSlotTextures(slot: string, bankCount: number, sites: number) {
+    const textures = this.scoreSlots.get(slot)?.textures
+    if (textures && textures !== this.scoreMap && scoreTexturesMatch(textures, this.bankSize, bankCount, sites))
+      return textures
+  }
+
+  private refreshActiveScoreSlot(entry: SavedScoreSlot) {
+    const oldMap = this.scoreMap
+    this.scoreMap = entry.textures
+    this.computed = entry.computed
+    this.bindResources()
+    if (oldMap && oldMap !== entry.textures && !this.isSlotOwned(oldMap)) {
+      destroyScoreTextures(oldMap)
+    }
+    this.publishScoreInfo(entry.score, entry.distribution, entry.entries, entry.bytes)
+    this.invalidate()
   }
 
   /** Instant O(1) swap to a previously cached score slot (no GPU recompute). */
@@ -1356,14 +1420,7 @@ export class SurfaceRenderer {
     const started = performance.now()
     const bankCount = this.scoreMap!.banks.length
     const sites = earth.layout.sites.length
-    let target = this.spareScoreMap
-    if (target) {
-      this.spareScoreMap = null
-      if (!scoreTexturesMatch(target, this.bankSize, bankCount, sites)) {
-        destroyScoreTextures(target)
-        target = null
-      }
-    }
+    let target = this.takeSpareScoreMap(bankCount, sites)
     try {
       const { textures, histogram, bestAddress, bytes } = await prepareComputedScores(
         device,
@@ -1375,15 +1432,8 @@ export class SurfaceRenderer {
       )
       target = null
       if (active.aborted || this.computeDevice !== device) {
-        if (
-          this.computeDevice === device &&
-          !this.spareScoreMap &&
-          scoreTexturesMatch(textures, this.bankSize, bankCount, sites)
-        ) {
-          this.spareScoreMap = textures
-        } else {
-          destroyScoreTextures(textures)
-        }
+        if (this.computeDevice === device) this.recycleScoreMap(textures, bankCount, sites)
+        else destroyScoreTextures(textures)
         active.throwIfAborted()
         throw new Error('The WebGPU device changed while preparing scores.')
       }
@@ -1392,13 +1442,7 @@ export class SurfaceRenderer {
       this.computed = { layout: earth.layout, bestAddress }
       this.activeScoreSlot = null
       this.bindResources()
-      if (!this.isSlotOwned(previous)) {
-        if (!this.spareScoreMap && scoreTexturesMatch(previous, this.bankSize, bankCount, sites)) {
-          this.spareScoreMap = previous
-        } else {
-          destroyScoreTextures(previous)
-        }
-      }
+      if (!this.isSlotOwned(previous)) this.recycleScoreMap(previous, bankCount, sites)
       const entries = earth.layout.rows
       const distribution = new ScoreDistribution(histogram)
       this.publishScoreInfo({ name, description }, distribution, entries, bytes)
@@ -1414,6 +1458,22 @@ export class SurfaceRenderer {
       throw error
     } finally {
       if (this.pendingComputed === request) this.pendingComputed = null
+    }
+  }
+
+  private takeSpareScoreMap(bankCount: number, sites: number) {
+    const target = this.spareScoreMap
+    this.spareScoreMap = null
+    if (!target || scoreTexturesMatch(target, this.bankSize, bankCount, sites)) return target
+    destroyScoreTextures(target)
+    return null
+  }
+
+  private recycleScoreMap(textures: ScoreTextures, bankCount: number, sites: number) {
+    if (!this.spareScoreMap && scoreTexturesMatch(textures, this.bankSize, bankCount, sites)) {
+      this.spareScoreMap = textures
+    } else {
+      destroyScoreTextures(textures)
     }
   }
 
@@ -1552,13 +1612,7 @@ export class SurfaceRenderer {
     if (!this.solarSettings || this.solarFocus === focus) return
     this.lockedLoupe = null
     this.pendingSolarProjection = undefined
-    if (this.options.morph !== 1) {
-      if (this.globeView) {
-        this.rotation = this.globeView.rotation
-        this.zoom = this.globeView.zoom
-      }
-      this.update({ morph: 1 })
-    }
+    this.restoreGlobeProjection()
     this.pointerBlur()
     this.solarViews.set(this.solarFocus, { rotation: this.rotation, zoom: this.zoom, center: this.center })
     this.solarFocus = focus
@@ -1574,6 +1628,16 @@ export class SurfaceRenderer {
     this.solarCamera?.startFlight(this.reducedMotion.matches)
     if (focus === 'moon' || focus === 'mars') this.solar?.loadTerrain(focus)
     this.invalidate()
+  }
+
+  private restoreGlobeProjection() {
+    if (this.options.morph !== 1) {
+      if (this.globeView) {
+        this.rotation = this.globeView.rotation
+        this.zoom = this.globeView.zoom
+      }
+      this.update({ morph: 1 })
+    }
   }
 
   setSourcePoint(body: SourceBody, point: SourcePoint) {
@@ -1695,7 +1759,7 @@ export class SurfaceRenderer {
     this.rendering = true
     try {
       this.applyPendingMove()
-      if (this.dirty || this.annotationsDirty || this.displayDirty || this.overlayDirty) {
+      if (this.hasPendingDraw()) {
         const redraw = this.dirty,
           annotations = this.annotationsDirty,
           display = this.displayDirty
@@ -1710,31 +1774,124 @@ export class SurfaceRenderer {
       if (!this.destroyed && !this.lost) this.onError(error instanceof Error ? error : new Error(String(error)))
     } finally {
       this.rendering = false
-      const keepFading = this.tilesFading && this.phase !== 'prepare'
-      // Input events schedule work. Keep flights ticking even if a frame was skipped or errored.
-      if (
-        this.dirty ||
-        this.annotationsDirty ||
-        this.displayDirty ||
-        this.overlayDirty ||
-        this.solar?.camera.flying ||
-        keepFading
-      ) {
-        if (this.solar?.camera.flying || keepFading) this.dirty = true
-        this.schedule()
-      }
+      this.schedulePendingFrame()
+    }
+  }
+
+  private hasPendingDraw() {
+    return this.dirty || this.annotationsDirty || this.displayDirty || this.overlayDirty
+  }
+
+  private schedulePendingFrame() {
+    const keepFading = this.tilesFading && this.phase !== 'prepare'
+    const flying = this.solar?.camera.flying
+    // Input events schedule work. Keep flights ticking even if a frame was skipped or errored.
+    if (this.hasPendingDraw() || flying || keepFading) {
+      if (flying || keepFading) this.dirty = true
+      this.schedule()
     }
   }
 
   private render(redraw = true, annotations = true, display = true) {
-    if (this.destroyed || this.lost) return false
-    const canvas = this.canvas,
-      device = this.device
+    if (this.destroyed || this.lost || this.phase === 'prepare') return false
+    const device = this.device
+    const frame = this.planFrame(redraw, annotations, display)
+    this.prepareEarthDraw(device, frame)
+    const encoder = device.createCommandEncoder({ label: 'Surface frame' })
+    const pipelines = this.pipelines!
+    if (frame.redraw) this.encodeScene(encoder, frame, pipelines)
+    this.encodeAnnotations(encoder, frame, pipelines)
+    const rect = this.canvas.getBoundingClientRect()
+    const locked = frame.view.flying ? null : this.lockedLoupe
+    const loupeOverlay = this.renderLoupe(encoder, frame, rect, locked)
+    const built = this.finishFrame(encoder, frame, rect, loupeOverlay)
+    device.queue.submit([encoder.finish()])
+    this.updateFrameTiles(frame, rect, locked, loupeOverlay)
+    this.recordFrameCamera(frame)
+    this.scheduleRefinement(frame, built.motion)
+    this.writeDrawTelemetry(frame, built)
+    this.writeDisplayTelemetry(frame, built, loupeOverlay)
+    if (frame.view.sceneFrame)
+      this.publishSolarFrame(frame.view.solar!, frame.view.sceneFrame, frame.hero, frame.redraw)
+    this.completeFrame(frame)
+    return true
+  }
+
+  private planFrame(redraw: boolean, annotations: boolean, display: boolean) {
     const hero = this.heroStage
-    if (this.phase === 'prepare') return false
+    const size = this.configureFrame(hero)
+    if (size.resized) redraw = annotations = display = true
+    const hdr = this.options.hdr
+    const camera = this.camera()
+    const style = this.style
+    const view = this.updateFrameView(camera, hero, redraw)
+    const clientHeight = Math.max(1, this.canvas.clientHeight)
+    const { sceneFrame, solar } = view
+    const renderEarth = !sceneFrame || solar!.drawEarth(sceneFrame, clientHeight)
+    if (this.needsEarthCoverage()) annotations = true
+    const resolution = this.planResolution(size, view, redraw)
+    const earth = this.planEarthGeometry(sceneFrame, solar, clientHeight)
+    const interaction = this.planInteraction(hero, view, resolution)
+    if (this.needsFrameAnnotations(redraw, resolution, interaction)) annotations = true
+    const { earthMorph } = earth
+    const metresPerPixel = (2 * Math.tan(FOV / 2) * (view.camera.distance - earthMorph) * EARTH_AXIS) / clientHeight
+    const detail = contourDetail(metresPerPixel)
+    const tileRevision = (this.earthTiles?.revision ?? 0) + (solar?.tileRevision ?? 0)
+    const heroBackdropEligible = this.canEncodeHeroBackdrop(hero, view, resolution)
+    const canUseHeroBackdrop =
+      heroBackdropEligible &&
+      redraw &&
+      this.canReuseHeroBackdrop(hero!, sceneFrame!, resolution, hdr, tileRevision, solar)
+    const { peakLoupeAnimating, peakCmChanged } = this.updatePeakLoupe(view.frameTime)
+    if (peakCmChanged) redraw = display = true
+    const tileFade = view.flying && solar ? solar.camera.flightTileFade(view.frameTime) : 1
+    const surfaceUniformBase = this.surfaceUniformBase(view, earth, style, hdr, tileFade)
+    return {
+      hero,
+      hdr,
+      size,
+      view,
+      clientHeight,
+      renderEarth,
+      resolution,
+      earth,
+      interaction,
+      metresPerPixel,
+      detail,
+      tileRevision,
+      heroBackdropEligible,
+      canUseHeroBackdrop,
+      peakLoupeAnimating,
+      peakCmChanged,
+      tileFade,
+      surfaceUniformBase,
+      drawSystemOrbits: Boolean(sceneFrame && this.solarFocus === 'system'),
+      redraw,
+      annotations,
+      display,
+    }
+  }
+
+  private needsEarthCoverage() {
+    return this.options.dataBoundary && this.solarFocus === 'earth' && !this.post.hasCurrentCoverage
+  }
+
+  private needsFrameAnnotations(redraw: boolean, resolution: FrameResolution, interaction: FrameInteraction) {
+    const { skipAnnotations, hasSelectedMarker, hover, earthBoundary } = interaction
+    if (skipAnnotations) return false
+    if (redraw && !this.post.hasAnnotations(resolution.useLowRes)) return true
+    return this.annotationsStale && Boolean(hasSelectedMarker || hover || earthBoundary)
+  }
+
+  private canEncodeHeroBackdrop(hero: HeroStage | undefined, view: FrameView, resolution: FrameResolution) {
+    return Boolean(hero && view.sceneFrame && !view.motion && !resolution.tile && !resolution.useLowRes)
+  }
+
+  private configureFrame(hero: HeroStage | undefined) {
+    const canvas = this.canvas
     const displayRatio = hero || this.peakLoupe ? 1 : Math.min(window.devicePixelRatio || 1, 2)
     const progressive = !hero && displayRatio > 1.25
-    const maxDim = device.limits.maxTextureDimension2D
+    const maxDim = this.device.limits.maxTextureDimension2D
     // Render interactive motion/preview frames at DPR 1 and refine into native DPR 2
     // across 4 even-aligned scissor tiles once motion stops on HiDPI screens.
     const baseWidth = Math.min(
@@ -1752,19 +1909,17 @@ export class SurfaceRenderer {
       canvas.width = width
       canvas.height = height
     }
-    if (this.post.configure(baseWidth, baseHeight, width, height, ratio)) {
-      redraw = true
-      annotations = true
-      display = true
+    const resized = this.post.configure(baseWidth, baseHeight, width, height, ratio)
+    if (resized) {
       this.annotationsStale = true
       this.settlePass = -1
       this.cameraHistory = undefined
       this.lastStandaloneCamera = undefined
     }
-    const hdr = this.options.hdr
-    let camera = this.camera()
-    const o = this.options,
-      s = this.style
+    return { baseWidth, baseHeight, width, height, ratio, progressive, resized }
+  }
+
+  private updateFrameView(camera: Camera, hero: HeroStage | undefined, redraw: boolean) {
     const solar = this.solar
     const frameTime = performance.now()
     const heroTimeSeconds = hero ? (frameTime - this.heroStartedAt) / 1000 : 0
@@ -1772,23 +1927,10 @@ export class SurfaceRenderer {
       ? hero.frame(camera.aspect, heroTimeSeconds)
       : solar?.camera.update(solar.bodies, this.solarFocus, camera, frameTime)
     const flying = hero ? false : (solar?.camera.flying ?? false)
-    const earthFading =
-      !flying && this.solarFocus === 'earth' && this.earthTiles ? this.earthTiles.updateFades(frameTime) : false
-    const planetFading = !flying && solar ? solar.updatePlanetTileFades(frameTime) : false
-    this.tilesFading = earthFading || planetFading
+    this.updateTileFades(solar, frameTime, flying)
     const stableCamera = sceneFrame
     const prior = this.cameraHistory
-    const cameraMoved =
-      !hero &&
-      redraw &&
-      (stableCamera
-        ? Boolean(prior && cameraChanged(prior.camera, stableCamera))
-        : Boolean(
-            this.lastStandaloneCamera &&
-              (Math.abs(camera.distance - this.lastStandaloneCamera.distance) > 1e-7 ||
-                this.rotation.some((v, i) => Math.abs(v - this.lastStandaloneCamera!.rotation[i]) > 1e-9) ||
-                this.center.some((v, i) => Math.abs(v - this.lastStandaloneCamera!.center[i]) > 1e-9)),
-          ))
+    const cameraMoved = !hero && redraw && this.frameCameraMoved(camera, stableCamera, prior)
     const motion =
       !hero && stableCamera && redraw && !this.reducedMotion.matches && prior?.flying === flying
         ? motionBlurUniforms(prior.camera, stableCamera, frameTime - prior.time, 1, !flying)
@@ -1799,6 +1941,33 @@ export class SurfaceRenderer {
       this.center = [0, 0, 0]
       camera = this.camera()
     }
+    this.applyPendingSolarProjection(solar)
+    return { camera, solar, frameTime, heroTimeSeconds, sceneFrame, flying, prior, cameraMoved, motion }
+  }
+
+  private updateTileFades(solar: SolarScene | undefined, frameTime: number, flying: boolean) {
+    const earthFading =
+      !flying && this.solarFocus === 'earth' && this.earthTiles ? this.earthTiles.updateFades(frameTime) : false
+    const planetFading = !flying && solar ? solar.updatePlanetTileFades(frameTime) : false
+    this.tilesFading = earthFading || planetFading
+  }
+
+  private frameCameraMoved(
+    camera: Camera,
+    sceneFrame: SolarFrame | undefined,
+    prior: SurfaceRenderer['cameraHistory'],
+  ) {
+    if (sceneFrame) return Boolean(prior && cameraChanged(prior.camera, sceneFrame))
+    const previous = this.lastStandaloneCamera
+    return Boolean(
+      previous &&
+        (Math.abs(camera.distance - previous.distance) > 1e-7 ||
+          this.rotation.some((v, i) => Math.abs(v - previous.rotation[i]) > 1e-9) ||
+          this.center.some((v, i) => Math.abs(v - previous.center[i]) > 1e-9)),
+    )
+  }
+
+  private applyPendingSolarProjection(solar: SolarScene | undefined) {
     if (this.pendingSolarProjection && solar && !solar.camera.transitioning) {
       const projection = this.pendingSolarProjection
       this.pendingSolarProjection = undefined
@@ -1806,18 +1975,30 @@ export class SurfaceRenderer {
         if (!this.destroyed && this.solarFocus === 'earth') this.setProjection(projection)
       })
     }
-    const clientHeight = Math.max(1, canvas.clientHeight)
-    const renderEarth = !sceneFrame || solar!.drawEarth(sceneFrame, clientHeight)
-    if (o.dataBoundary && this.solarFocus === 'earth' && !this.post.hasCurrentCoverage) annotations = true
-    const dragging = this.pointers.size > 0 && Boolean(this.gesture?.moved)
+  }
+
+  private isDragging() {
+    return this.pointers.size > 0 && Boolean(this.gesture?.moved)
+  }
+
+  private planResolution(size: FrameDimensions, view: FrameView, redraw: boolean) {
+    const { progressive, baseWidth, baseHeight, width, height, ratio } = size
+    const { motion, cameraMoved, flying } = view
+    const dragging = this.isDragging()
     const needsPreview = progressive && redraw && !this.post.hasValidDisplay
     const inMotion = Boolean(motion) || cameraMoved || dragging || flying || this.tilesFading
-    const activeSettlePass = progressive && redraw && !inMotion && !needsPreview ? Math.max(0, this.settlePass) : -1
-    const useLowRes = redraw ? progressive && (inMotion || needsPreview) : this.post.isLowResActive
+    const renderPreview = inMotion || needsPreview
+    const activeSettlePass = progressive && redraw && !renderPreview ? Math.max(0, this.settlePass) : -1
+    const useLowRes = redraw ? progressive && renderPreview : this.post.isLowResActive
     const tile = activeSettlePass >= 0 ? settleTile(width, height, activeSettlePass) : undefined
     const renderWidth = useLowRes ? baseWidth : width
     const renderHeight = useLowRes ? baseHeight : height
     const renderRatio = useLowRes ? 1 : ratio
+    return { dragging, activeSettlePass, useLowRes, tile, renderWidth, renderHeight, renderRatio }
+  }
+
+  private planEarthGeometry(sceneFrame: SolarFrame | undefined, solar: SolarScene | undefined, clientHeight: number) {
+    const o = this.options
     const earthMorph = ease(o.morph)
     // Smoothly taper 3D mesh relief to zero before the small-planet analytical switch so
     // neither the rendered silhouette nor annotations pop when crossing the size threshold.
@@ -1830,57 +2011,74 @@ export class SurfaceRenderer {
       sceneFrame && earthMorph >= 0.999 && solar!.isSmallBody(sceneFrame, 'earth', clientHeight),
     )
     const marsSmall = Boolean(sceneFrame && solar!.isSmallBody(sceneFrame, 'mars', clientHeight))
+    return { earthMorph, activeMeshRelief, earthSmall, marsSmall }
+  }
+
+  private planInteraction(hero: HeroStage | undefined, view: FrameView, resolution: FrameResolution) {
+    const { flying } = view
+    const { dragging, activeSettlePass } = resolution
+    const o = this.options
     const cursor =
-      !hero && this.cursor && document.elementFromPoint(this.cursor.x, this.cursor.y) === canvas ? this.cursor : null
-    const hover =
-      cursor && !dragging && !flying
-        ? this.solarFocus === 'earth'
-          ? this.pickAt(cursor.x, cursor.y)
-          : (this.pickSourceAt(cursor.x, cursor.y) ?? null)
+      !hero && this.cursor && document.elementFromPoint(this.cursor.x, this.cursor.y) === this.canvas
+        ? this.cursor
         : null
+    const hover = this.pickFrameHover(cursor, dragging, flying)
     const earthBoundary = !hero && o.dataBoundary && this.solarFocus === 'earth'
     const hasSelectedMarker = !hero && Boolean(this.selected || this.sourcePoints.moon || this.sourcePoints.mars)
     const skipAnnotations =
       Boolean(hero) || activeSettlePass > 0 || ((flying || dragging) && !hasSelectedMarker && !hover && !o.dataBoundary)
-    if (redraw && !this.post.hasAnnotations(useLowRes) && !skipAnnotations) annotations = true
-    if (this.annotationsStale && !skipAnnotations && (hasSelectedMarker || hover || earthBoundary)) annotations = true
-    const metresPerPixel = (2 * Math.tan(FOV / 2) * (camera.distance - earthMorph) * EARTH_AXIS) / clientHeight
-    const detail = contourDetail(metresPerPixel)
-    const tileRevision = (this.earthTiles?.revision ?? 0) + (solar?.tileRevision ?? 0)
-    const canUseHeroBackdrop = Boolean(
-      hero &&
-        sceneFrame &&
-        redraw &&
-        !motion &&
-        !tile &&
-        !useLowRes &&
-        !this.tilesFading &&
-        this.post.hasValidHeroBackdrop &&
-        this.heroBackdrop &&
-        this.heroBackdrop.width === renderWidth &&
-        this.heroBackdrop.height === renderHeight &&
-        this.heroBackdrop.hdr === hdr &&
-        this.heroBackdrop.bodies === hero.bodies &&
-        this.heroBackdrop.earthReady === this.earthReady &&
-        this.heroBackdrop.terrainReady === this.terrainGpuReady &&
-        this.heroBackdrop.solarTerrainCount === (solar?.terrainReadyCount ?? 0) &&
-        this.heroBackdrop.tileRevision === tileRevision &&
-        this.heroBackdrop.scoreRevision === this.scoreRevision &&
-        Math.abs(this.heroBackdrop.frame.aspect - sceneFrame.aspect) < 1e-4 &&
-        Math.hypot(
-          this.heroBackdrop.frame.eye[0] - sceneFrame.eye[0],
-          this.heroBackdrop.frame.eye[1] - sceneFrame.eye[1],
-          this.heroBackdrop.frame.eye[2] - sceneFrame.eye[2],
-        ) < 2.2 &&
-        Math.max(
-          Math.abs(this.heroBackdrop.frame.back[0] - sceneFrame.back[0]),
-          Math.abs(this.heroBackdrop.frame.back[1] - sceneFrame.back[1]),
-          Math.abs(this.heroBackdrop.frame.back[2] - sceneFrame.back[2]),
-          Math.abs(this.heroBackdrop.frame.right[0] - sceneFrame.right[0]),
-          Math.abs(this.heroBackdrop.frame.right[1] - sceneFrame.right[1]),
-          Math.abs(this.heroBackdrop.frame.right[2] - sceneFrame.right[2]),
-        ) < 0.00022,
+    return { cursor, hover, earthBoundary, hasSelectedMarker, skipAnnotations }
+  }
+
+  private pickFrameHover(cursor: SurfaceRenderer['cursor'], dragging: boolean, flying: boolean) {
+    if (!cursor || dragging || flying) return null
+    return this.solarFocus === 'earth'
+      ? this.pickAt(cursor.x, cursor.y)
+      : (this.pickSourceAt(cursor.x, cursor.y) ?? null)
+  }
+
+  private canReuseHeroBackdrop(
+    hero: HeroStage,
+    sceneFrame: SolarFrame,
+    resolution: FrameResolution,
+    hdr: boolean,
+    tileRevision: number,
+    solar: SolarScene | undefined,
+  ) {
+    const { renderWidth, renderHeight } = resolution
+    const backdrop = this.heroBackdrop
+    if (this.tilesFading || !this.post.hasValidHeroBackdrop || !backdrop) return false
+    return Boolean(
+      backdrop.width === renderWidth &&
+        backdrop.height === renderHeight &&
+        backdrop.hdr === hdr &&
+        backdrop.bodies === hero.bodies &&
+        backdrop.earthReady === this.earthReady &&
+        backdrop.terrainReady === this.terrainGpuReady &&
+        backdrop.solarTerrainCount === (solar?.terrainReadyCount ?? 0) &&
+        backdrop.tileRevision === tileRevision &&
+        backdrop.scoreRevision === this.scoreRevision &&
+        this.heroBackdropAligned(backdrop.frame, sceneFrame),
     )
+  }
+
+  private heroBackdropAligned(previous: SolarFrame, current: SolarFrame) {
+    return (
+      Math.abs(previous.aspect - current.aspect) < 1e-4 &&
+      Math.hypot(previous.eye[0] - current.eye[0], previous.eye[1] - current.eye[1], previous.eye[2] - current.eye[2]) <
+        2.2 &&
+      Math.max(
+        Math.abs(previous.back[0] - current.back[0]),
+        Math.abs(previous.back[1] - current.back[1]),
+        Math.abs(previous.back[2] - current.back[2]),
+        Math.abs(previous.right[0] - current.right[0]),
+        Math.abs(previous.right[1] - current.right[1]),
+        Math.abs(previous.right[2] - current.right[2]),
+      ) < 0.00022
+    )
+  }
+
+  private updatePeakLoupe(frameTime: number) {
     let peakLoupeAnimating = false
     let peakCmChanged = false
     if (this.peakLoupe && this.peakLoupeState) {
@@ -1924,15 +2122,23 @@ export class SurfaceRenderer {
         if (!loupeSettled || !cmSettled) peakLoupeAnimating = true
       }
     }
-    if (peakCmChanged) {
-      redraw = true
-      display = true
-    }
+    return { peakLoupeAnimating, peakCmChanged }
+  }
+
+  private surfaceUniformBase(
+    view: FrameView,
+    earth: RenderFrameEarth,
+    s: SurfaceRenderer['style'],
+    hdr: boolean,
+    tileFade: number,
+  ): SurfaceUniformBase {
+    const { camera, sceneFrame, solar } = view
+    const { earthMorph, activeMeshRelief } = earth
+    const o = this.options
     const peakLonShift = this.peakLoupe && this.peakLoupeState ? wrap01(this.peakLoupeState.cm / (2 * Math.PI)) : 0
-    const tileFade = flying && solar ? solar.camera.flightTileFade(frameTime) : 1
     const earthSun = sceneFrame ? solar!.sunlight('earth') : this.sun.direction
     const earthEye = sceneFrame ? solar!.earthEye(sceneFrame) : cameraBasis(camera).eye
-    const surfaceUniformBase = {
+    return {
       anchors: s.anchors,
       cutoff: s.cutoff,
       contrast: s.contrast,
@@ -1964,202 +2170,244 @@ export class SurfaceRenderer {
       sunDirection: earthSun,
       eyePos: earthEye,
     } as const
-    if ((redraw && !canUseHeroBackdrop) || (annotations && !skipAnnotations)) {
-      const baseMatrix = sceneFrame ? solar!.earthMatrix(sceneFrame) : cameraMatrix(camera)
-      writeSurfaceUniforms(this.uniformValues, {
-        ...surfaceUniformBase,
-        matrix: baseMatrix,
-        pixelRatio: renderRatio,
-        contourDetail: detail,
-        smallView: sceneFrame ? solar!.bodySmallView(sceneFrame, 'earth', renderWidth, renderHeight) : undefined,
-      })
-      device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformValues)
-      if (renderEarth && !earthSmall) {
-        this.earthPatchCount = this.earthQuadtree.selectPatches(
+  }
+
+  private prepareEarthDraw(device: GPUDevice, frame: RenderFrame) {
+    const { redraw, annotations, canUseHeroBackdrop, surfaceUniformBase, detail, renderEarth } = frame
+    const { skipAnnotations } = frame.interaction
+    if ((!redraw || canUseHeroBackdrop) && (!annotations || skipAnnotations)) return
+    const { sceneFrame, solar, camera } = frame.view
+    const { renderWidth, renderHeight, renderRatio } = frame.resolution
+    const { earthSmall } = frame.earth
+    const baseMatrix = sceneFrame ? solar!.earthMatrix(sceneFrame) : cameraMatrix(camera)
+    writeSurfaceUniforms(this.uniformValues, {
+      ...surfaceUniformBase,
+      matrix: baseMatrix,
+      pixelRatio: renderRatio,
+      contourDetail: detail,
+      smallView: sceneFrame ? solar!.bodySmallView(sceneFrame, 'earth', renderWidth, renderHeight) : undefined,
+    })
+    device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformValues)
+    if (renderEarth && !earthSmall) {
+      this.earthPatchCount = this.earthQuadtree.selectPatches(
+        this.patchInstances,
+        baseMatrix,
+        surfaceUniformBase.eyePos,
+        renderWidth,
+        renderHeight,
+        surfaceUniformBase.morph,
+        surfaceUniformBase.meshRelief,
+      )
+      if (this.earthPatchCount > 0) {
+        device.queue.writeBuffer(
+          this.patchInstanceBuffer,
+          0,
           this.patchInstances,
-          baseMatrix,
-          earthEye,
-          renderWidth,
-          renderHeight,
-          earthMorph,
-          activeMeshRelief,
-        )
-        if (this.earthPatchCount > 0) {
-          device.queue.writeBuffer(
-            this.patchInstanceBuffer,
-            0,
-            this.patchInstances,
-            0,
-            this.earthPatchCount * EARTH_INSTANCE_FLOATS,
-          )
-        }
-      }
-    }
-    const encoder = device.createCommandEncoder({ label: 'Surface frame' })
-    const drawMesh = (
-      pass: GPURenderPassEncoder,
-      pipeline: GPURenderPipeline,
-      bindings: GPUBindGroup,
-      instanceBuffer = this.patchInstanceBuffer,
-      instanceCount = this.earthPatchCount,
-    ) => {
-      if (instanceCount <= 0) return
-      pass.setPipeline(pipeline)
-      pass.setBindGroup(0, bindings)
-      pass.setVertexBuffer(0, this.vertexBuffer)
-      pass.setVertexBuffer(1, instanceBuffer)
-      pass.setIndexBuffer(this.indexBuffer, 'uint16')
-      pass.drawIndexed(sharedPatchMesh.indexCount, instanceCount)
-    }
-    const pipelines = this.pipelines!
-    const drawSystemOrbits = Boolean(sceneFrame && this.solarFocus === 'system')
-    if (redraw) {
-      const overlayFrame = canUseHeroBackdrop && this.heroBackdrop ? this.heroBackdrop.frame : sceneFrame
-      if (overlayFrame && hero?.prepareOverlay) {
-        hero.prepareOverlay(encoder, overlayFrame, renderWidth, renderHeight, renderRatio, heroTimeSeconds)
-      }
-      if (hero && sceneFrame && !motion && !tile && !useLowRes) {
-        if (!canUseHeroBackdrop) {
-          const backdropPass = this.post.beginHeroBackdrop(encoder, hdr)
-          solar!.draw(
-            backdropPass,
-            sceneFrame,
-            renderWidth,
-            renderHeight,
-            clientHeight,
-            hdr,
-            renderRatio,
-            false,
-            undefined,
-            renderEarth
-              ? () => {
-                  if (earthSmall) {
-                    backdropPass.setPipeline(pipelines.surfaceSmall.get())
-                    backdropPass.setBindGroup(0, this.bindings)
-                    backdropPass.draw(6)
-                  } else {
-                    drawMesh(backdropPass, pipelines.surface, this.bindings)
-                  }
-                }
-              : undefined,
-          )
-          if (renderEarth && earthMorph > 0.001)
-            solar!.drawEarthAtmosphere(backdropPass, sceneFrame, earthMorph, clientHeight, earthSmall)
-          solar!.drawMarsAtmosphere(backdropPass, sceneFrame, clientHeight, marsSmall)
-          solar!.drawHalo(backdropPass)
-          backdropPass.end()
-          this.heroBackdrop = {
-            frame: sceneFrame,
-            width: renderWidth,
-            height: renderHeight,
-            hdr,
-            bodies: hero.bodies,
-            earthReady: this.earthReady,
-            terrainReady: this.terrainGpuReady,
-            solarTerrainCount: solar?.terrainReadyCount ?? 0,
-            tileRevision,
-            scoreRevision: this.scoreRevision,
-          }
-        }
-        const overlayPass = this.post.beginHeroOverlay(encoder, canUseHeroBackdrop)
-        if (hero.drawOverlay) {
-          const overlayFrame = canUseHeroBackdrop ? this.heroBackdrop!.frame : sceneFrame
-          hero.drawOverlay(overlayPass, overlayFrame, renderWidth, renderHeight, renderRatio, heroTimeSeconds)
-        }
-        overlayPass.end()
-      } else {
-        const pass = this.post.begin(encoder, hdr, Boolean(motion) || drawSystemOrbits, useLowRes, tile)
-        if (sceneFrame) {
-          const overview = this.solarFocus === 'system'
-          const flightTarget = this.solarFocus !== 'system' && solar!.camera.flying ? this.solarFocus : undefined
-          solar!.draw(
-            pass,
-            sceneFrame,
-            renderWidth,
-            renderHeight,
-            clientHeight,
-            hdr,
-            renderRatio,
-            overview,
-            flightTarget,
-            renderEarth
-              ? () => {
-                  if (earthSmall) {
-                    pass.setPipeline(pipelines.surfaceSmall.get())
-                    pass.setBindGroup(0, this.bindings)
-                    pass.draw(6)
-                  } else {
-                    drawMesh(pass, pipelines.surface, this.bindings)
-                  }
-                }
-              : undefined,
-            tileFade,
-          )
-        } else if (renderEarth) {
-          drawMesh(pass, pipelines.surface, this.bindings)
-        }
-        if (sceneFrame && !motion && renderEarth && earthMorph > 0.001)
-          solar!.drawEarthAtmosphere(pass, sceneFrame, earthMorph, clientHeight, earthSmall)
-        if (sceneFrame && !motion) solar!.drawMarsAtmosphere(pass, sceneFrame, clientHeight, marsSmall)
-        if (sceneFrame) solar!.drawHalo(pass)
-        if (sceneFrame && hero?.drawOverlay)
-          hero.drawOverlay(pass, sceneFrame, renderWidth, renderHeight, renderRatio, heroTimeSeconds)
-        pass.end()
-      }
-    }
-    if (annotations && !skipAnnotations) {
-      const pass = this.post.beginAnnotations(encoder, earthBoundary, useLowRes)
-      if (renderEarth) {
-        if (earthSmall) {
-          const smallPipe = earthBoundary ? pipelines.coverageSmall.get() : pipelines.annotationSmall.get()
-          pass.setPipeline(smallPipe)
-          pass.setBindGroup(0, this.bindings)
-          pass.draw(6)
-        } else {
-          const pipeline = earthBoundary ? pipelines.coverage.get() : pipelines.annotation.get()
-          drawMesh(pass, pipeline, this.bindings)
-        }
-      }
-      if (sceneFrame) {
-        const overview = this.solarFocus === 'system'
-        const flightTarget = this.solarFocus !== 'system' && solar!.camera.flying ? this.solarFocus : undefined
-        solar!.drawAnnotations(
-          pass,
-          sceneFrame,
-          clientHeight,
-          renderWidth,
-          renderHeight,
-          overview,
-          flightTarget,
-          earthBoundary,
-          renderRatio,
+          0,
+          this.earthPatchCount * EARTH_INSTANCE_FLOATS,
         )
       }
-      pass.end()
-      this.annotationsStale = false
-    } else if (annotations && skipAnnotations && activeSettlePass <= 0) {
-      this.annotationsStale = true
     }
-    const rect = canvas.getBoundingClientRect()
-    const locked = !flying ? this.lockedLoupe : null
-    const loupeOverlay = this.renderLoupe(
-      encoder,
-      drawMesh,
-      camera,
+  }
+
+  private drawMesh(
+    pass: GPURenderPassEncoder,
+    pipeline: GPURenderPipeline,
+    bindings: GPUBindGroup,
+    instanceBuffer = this.patchInstanceBuffer,
+    instanceCount = this.earthPatchCount,
+  ) {
+    if (instanceCount <= 0) return
+    pass.setPipeline(pipeline)
+    pass.setBindGroup(0, bindings)
+    pass.setVertexBuffer(0, this.vertexBuffer)
+    pass.setVertexBuffer(1, instanceBuffer)
+    pass.setIndexBuffer(this.indexBuffer, 'uint16')
+    pass.drawIndexed(sharedPatchMesh.indexCount, instanceCount)
+  }
+
+  private drawEarthSurface(pass: GPURenderPassEncoder, earthSmall: boolean, pipelines: SurfacePipelines) {
+    if (earthSmall) {
+      pass.setPipeline(pipelines.surfaceSmall.get())
+      pass.setBindGroup(0, this.bindings)
+      pass.draw(6)
+    } else {
+      this.drawMesh(pass, pipelines.surface, this.bindings)
+    }
+  }
+
+  private encodeScene(encoder: GPUCommandEncoder, frame: RenderFrame, pipelines: SurfacePipelines) {
+    const { hero, canUseHeroBackdrop } = frame
+    const { sceneFrame, solar, heroTimeSeconds } = frame.view
+    const { renderWidth, renderHeight, renderRatio } = frame.resolution
+    const overlayFrame = canUseHeroBackdrop && this.heroBackdrop ? this.heroBackdrop.frame : sceneFrame
+    if (overlayFrame && hero?.prepareOverlay) {
+      hero.prepareOverlay(encoder, overlayFrame, renderWidth, renderHeight, renderRatio, heroTimeSeconds)
+    }
+    if (hero && sceneFrame && frame.heroBackdropEligible) {
+      if (!canUseHeroBackdrop) this.encodeHeroBackdrop(encoder, frame, hero, solar!, sceneFrame, pipelines)
+      const overlayPass = this.post.beginHeroOverlay(encoder, canUseHeroBackdrop)
+      if (hero.drawOverlay) {
+        const drawFrame = canUseHeroBackdrop ? this.heroBackdrop!.frame : sceneFrame
+        hero.drawOverlay(overlayPass, drawFrame, renderWidth, renderHeight, renderRatio, heroTimeSeconds)
+      }
+      overlayPass.end()
+    } else {
+      this.encodeSurfacePass(encoder, frame, pipelines)
+    }
+  }
+
+  private encodeHeroBackdrop(
+    encoder: GPUCommandEncoder,
+    frame: RenderFrame,
+    hero: HeroStage,
+    solar: SolarScene,
+    sceneFrame: SolarFrame,
+    pipelines: SurfacePipelines,
+  ) {
+    const { hdr, renderEarth, clientHeight, tileRevision } = frame
+    const { renderWidth, renderHeight, renderRatio } = frame.resolution
+    const { earthMorph, earthSmall, marsSmall } = frame.earth
+    const backdropPass = this.post.beginHeroBackdrop(encoder, hdr)
+    solar.draw(
+      backdropPass,
       sceneFrame,
-      surfaceUniformBase,
-      rect,
-      width,
-      height,
+      renderWidth,
+      renderHeight,
       clientHeight,
-      metresPerPixel,
       hdr,
-      redraw,
-      flying,
-      cursor,
-      Boolean(hover),
-      locked,
+      renderRatio,
+      false,
+      undefined,
+      renderEarth ? () => this.drawEarthSurface(backdropPass, earthSmall, pipelines) : undefined,
     )
+    if (renderEarth && earthMorph > 0.001)
+      solar.drawEarthAtmosphere(backdropPass, sceneFrame, earthMorph, clientHeight, earthSmall)
+    solar.drawMarsAtmosphere(backdropPass, sceneFrame, clientHeight, marsSmall)
+    solar.drawHalo(backdropPass)
+    backdropPass.end()
+    this.heroBackdrop = {
+      frame: sceneFrame,
+      width: renderWidth,
+      height: renderHeight,
+      hdr,
+      bodies: hero.bodies,
+      earthReady: this.earthReady,
+      terrainReady: this.terrainGpuReady,
+      solarTerrainCount: solar.terrainReadyCount,
+      tileRevision,
+      scoreRevision: this.scoreRevision,
+    }
+  }
+
+  private encodeSurfacePass(encoder: GPUCommandEncoder, frame: RenderFrame, pipelines: SurfacePipelines) {
+    const { hero, hdr, renderEarth, clientHeight, drawSystemOrbits, tileFade } = frame
+    const { sceneFrame, solar, motion, heroTimeSeconds } = frame.view
+    const { renderWidth, renderHeight, renderRatio, tile, useLowRes } = frame.resolution
+    const { earthSmall } = frame.earth
+    const pass = this.post.begin(encoder, hdr, Boolean(motion) || drawSystemOrbits, useLowRes, tile)
+    if (sceneFrame) {
+      const overview = this.solarFocus === 'system'
+      const flightTarget = this.solarFocus !== 'system' && solar!.camera.flying ? this.solarFocus : undefined
+      solar!.draw(
+        pass,
+        sceneFrame,
+        renderWidth,
+        renderHeight,
+        clientHeight,
+        hdr,
+        renderRatio,
+        overview,
+        flightTarget,
+        renderEarth ? () => this.drawEarthSurface(pass, earthSmall, pipelines) : undefined,
+        tileFade,
+      )
+    } else if (renderEarth) {
+      this.drawEarthSurface(pass, false, pipelines)
+    }
+    if (sceneFrame) this.drawSolarAtmospheres(pass, solar!, sceneFrame, frame)
+    if (sceneFrame && hero?.drawOverlay)
+      hero.drawOverlay(pass, sceneFrame, renderWidth, renderHeight, renderRatio, heroTimeSeconds)
+    pass.end()
+  }
+
+  private drawSolarAtmospheres(
+    pass: GPURenderPassEncoder,
+    solar: SolarScene,
+    sceneFrame: SolarFrame,
+    frame: RenderFrame,
+  ) {
+    const { earthMorph, earthSmall, marsSmall } = frame.earth
+    if (!frame.view.motion) {
+      if (frame.renderEarth && earthMorph > 0.001)
+        solar.drawEarthAtmosphere(pass, sceneFrame, earthMorph, frame.clientHeight, earthSmall)
+      solar.drawMarsAtmosphere(pass, sceneFrame, frame.clientHeight, marsSmall)
+    }
+    solar.drawHalo(pass)
+  }
+
+  private encodeAnnotations(encoder: GPUCommandEncoder, frame: RenderFrame, pipelines: SurfacePipelines) {
+    const { annotations, renderEarth, clientHeight } = frame
+    const { skipAnnotations, earthBoundary } = frame.interaction
+    const { activeSettlePass, useLowRes, renderWidth, renderHeight, renderRatio } = frame.resolution
+    const { earthSmall } = frame.earth
+    const { sceneFrame, solar } = frame.view
+    if (!annotations) return
+    if (skipAnnotations) {
+      if (activeSettlePass <= 0) this.annotationsStale = true
+      return
+    }
+    const pass = this.post.beginAnnotations(encoder, earthBoundary, useLowRes)
+    if (renderEarth) this.drawEarthAnnotations(pass, earthSmall, earthBoundary, pipelines)
+    if (sceneFrame) {
+      const overview = this.solarFocus === 'system'
+      const flightTarget = this.solarFocus !== 'system' && solar!.camera.flying ? this.solarFocus : undefined
+      solar!.drawAnnotations(
+        pass,
+        sceneFrame,
+        clientHeight,
+        renderWidth,
+        renderHeight,
+        overview,
+        flightTarget,
+        earthBoundary,
+        renderRatio,
+      )
+    }
+    pass.end()
+    this.annotationsStale = false
+  }
+
+  private drawEarthAnnotations(
+    pass: GPURenderPassEncoder,
+    earthSmall: boolean,
+    earthBoundary: boolean,
+    pipelines: SurfacePipelines,
+  ) {
+    if (earthSmall) {
+      const pipeline = earthBoundary ? pipelines.coverageSmall.get() : pipelines.annotationSmall.get()
+      pass.setPipeline(pipeline)
+      pass.setBindGroup(0, this.bindings)
+      pass.draw(6)
+    } else {
+      const pipeline = earthBoundary ? pipelines.coverage.get() : pipelines.annotation.get()
+      this.drawMesh(pass, pipeline, this.bindings)
+    }
+  }
+
+  private finishFrame(
+    encoder: GPUCommandEncoder,
+    frame: RenderFrame,
+    rect: DOMRect,
+    loupeOverlay: LoupeOverlay | null,
+  ) {
+    const { hero, hdr, renderEarth, clientHeight, redraw, display, annotations, drawSystemOrbits } = frame
+    const { sceneFrame, solar, motion, heroTimeSeconds } = frame.view
+    const { cursor, hover, earthBoundary } = frame.interaction
+    const { width, height, ratio } = frame.size
+    const { useLowRes, tile, renderRatio } = frame.resolution
+    const { earthMorph, earthSmall, marsSmall } = frame.earth
+    const o = this.options
     const cursorScreen: [number, number] | null =
       cursor && !loupeOverlay && !this.peakLoupe
         ? [
@@ -2169,52 +2417,10 @@ export class SurfaceRenderer {
         : null
     const spaceCursor: [number, number] | null = hover ? null : cursorScreen
     const hoverScreen: [number, number] | null = hover ? cursorScreen : null
-    const earthMetrics =
-      sceneFrame && o.morph === 1
-        ? solar!.bodyMarkerMetrics(sceneFrame, 'earth', clientHeight)
-        : { scale: metresPerPixel / EARTH_AXIS, alpha: 1 }
-    const moonMetrics = sceneFrame ? solar!.bodyMarkerMetrics(sceneFrame, 'moon', clientHeight) : { scale: 1, alpha: 0 }
-    const marsMetrics = sceneFrame ? solar!.bodyMarkerMetrics(sceneFrame, 'mars', clientHeight) : { scale: 1, alpha: 0 }
     const hoverBody =
       this.solarFocus === 'earth' ? 0 : this.solarFocus === 'moon' ? 1 : this.solarFocus === 'mars' ? 2 : -1
-    const hoverScale =
-      hoverBody === 0
-        ? earthMetrics.scale
-        : hoverBody === 1
-          ? moonMetrics.scale
-          : hoverBody === 2
-            ? marsMetrics.scale
-            : metresPerPixel / EARTH_AXIS
-    const moonPoint = this.sourcePoints.moon
-    const marsPoint = this.sourcePoints.mars
-    const markers: PostMarkers = {
-      hover: {
-        u: (hover?.longitude ?? 0) / 360 + 0.5,
-        v: (hover?.latitude ?? 0) / 180 + 0.5,
-        opacity: Number(Boolean(hover && !loupeOverlay)),
-        unitsPerPixel: hoverScale,
-      },
-      earthMorph,
-      selEarth: {
-        u: (this.selected?.longitude ?? 0) / 360 + 0.5,
-        v: (this.selected?.latitude ?? 0) / 180 + 0.5,
-        opacity: this.selected ? earthMetrics.alpha : 0,
-        unitsPerPixel: earthMetrics.scale,
-      },
-      selMoon: {
-        u: (moonPoint?.longitude ?? 0) / 360 + 0.5,
-        v: (moonPoint?.latitude ?? 0) / 180 + 0.5,
-        opacity: moonPoint ? moonMetrics.alpha : 0,
-        unitsPerPixel: moonMetrics.scale,
-      },
-      selMars: {
-        u: (marsPoint?.longitude ?? 0) / 360 + 0.5,
-        v: (marsPoint?.latitude ?? 0) / 180 + 0.5,
-        opacity: marsPoint ? marsMetrics.alpha : 0,
-        unitsPerPixel: marsMetrics.scale,
-      },
-    }
-    const built = this.post.finish(
+    const markers = this.frameMarkers(frame, hoverBody, loupeOverlay)
+    return this.post.finish(
       encoder,
       this.context.getCurrentTexture().createView(),
       {
@@ -2259,51 +2465,98 @@ export class SurfaceRenderer {
       redraw,
       display || (annotations && earthBoundary),
     )
-    device.queue.submit([encoder.finish()])
+  }
+
+  private frameMarkers(frame: RenderFrame, hoverBody: number, loupeOverlay: LoupeOverlay | null): PostMarkers {
+    const { clientHeight, metresPerPixel } = frame
+    const { sceneFrame, solar } = frame.view
+    const { hover } = frame.interaction
+    const { earthMorph } = frame.earth
+    const o = this.options
+    const earthMetrics =
+      sceneFrame && o.morph === 1
+        ? solar!.bodyMarkerMetrics(sceneFrame, 'earth', clientHeight)
+        : { scale: metresPerPixel / EARTH_AXIS, alpha: 1 }
+    const moonMetrics = sceneFrame ? solar!.bodyMarkerMetrics(sceneFrame, 'moon', clientHeight) : { scale: 1, alpha: 0 }
+    const marsMetrics = sceneFrame ? solar!.bodyMarkerMetrics(sceneFrame, 'mars', clientHeight) : { scale: 1, alpha: 0 }
+    const hoverScale =
+      hoverBody === 0
+        ? earthMetrics.scale
+        : hoverBody === 1
+          ? moonMetrics.scale
+          : hoverBody === 2
+            ? marsMetrics.scale
+            : metresPerPixel / EARTH_AXIS
+    const moonPoint = this.sourcePoints.moon
+    const marsPoint = this.sourcePoints.mars
+    return {
+      hover: this.frameMarker(hover, hoverScale, Number(Boolean(hover && !loupeOverlay))),
+      earthMorph,
+      selEarth: this.frameMarker(this.selected, earthMetrics.scale, this.selected ? earthMetrics.alpha : 0),
+      selMoon: this.frameMarker(moonPoint, moonMetrics.scale, moonPoint ? moonMetrics.alpha : 0),
+      selMars: this.frameMarker(marsPoint, marsMetrics.scale, marsPoint ? marsMetrics.alpha : 0),
+    }
+  }
+
+  private frameMarker(
+    point: { longitude: number; latitude: number } | null | undefined,
+    unitsPerPixel: number,
+    opacity: number,
+  ): MarkerUniform {
+    return {
+      u: (point?.longitude ?? 0) / 360 + 0.5,
+      v: (point?.latitude ?? 0) / 180 + 0.5,
+      opacity,
+      unitsPerPixel,
+    }
+  }
+
+  private updateFrameTiles(
+    frame: RenderFrame,
+    rect: DOMRect,
+    locked: SurfaceRenderer['lockedLoupe'],
+    loupeOverlay: LoupeOverlay | null,
+  ) {
+    const { hero, redraw, renderEarth, clientHeight, metresPerPixel } = frame
+    const { camera, solar, sceneFrame, flying } = frame.view
+    const { ratio } = frame.size
+    const { hover } = frame.interaction
+    const o = this.options
     if (hero && sceneFrame && solar?.terrainReady && redraw) {
       solar.updatePlanetTiles(sceneFrame, 'mars', clientHeight, ratio, null)
-    } else if (
-      renderEarth &&
-      this.solarFocus === 'earth' &&
-      !flying &&
-      this.earthTiles?.attached &&
-      (redraw || loupeOverlay)
-    ) {
-      const loupePick = loupeOverlay
-        ? locked
-          ? this.pickAt(rect.left + locked.rx, rect.top + locked.ry)
-          : hover
-        : null
-      const loupePoint =
-        loupeOverlay && loupePick
-          ? {
-              lon: (loupePick.longitude * Math.PI) / 180,
-              lat: (loupePick.latitude * Math.PI) / 180,
-              zoom: loupeOverlay.zoom,
-            }
-          : null
+      return
+    }
+    if (flying || (!redraw && !loupeOverlay)) return
+    if (renderEarth && this.solarFocus === 'earth' && this.earthTiles?.attached) {
+      const loupePoint = this.loupeTilePoint(loupeOverlay, rect, locked, hover, true)
       this.earthTiles.updateView(camera, ease(o.morph), metresPerPixel / ratio, loupePoint)
-    } else if (
-      sceneFrame &&
-      (this.solarFocus === 'moon' || this.solarFocus === 'mars') &&
-      !flying &&
-      (redraw || loupeOverlay)
-    ) {
-      const loupePick = loupeOverlay
-        ? locked
-          ? this.pickSourceAt(rect.left + locked.rx, rect.top + locked.ry)
-          : hover
-        : null
-      const loupePoint =
-        loupeOverlay && loupePick
-          ? {
-              lon: (loupePick.longitude * Math.PI) / 180,
-              lat: (loupePick.latitude * Math.PI) / 180,
-              zoom: loupeOverlay.zoom,
-            }
-          : null
+    } else if (sceneFrame && (this.solarFocus === 'moon' || this.solarFocus === 'mars')) {
+      const loupePoint = this.loupeTilePoint(loupeOverlay, rect, locked, hover, false)
       solar!.updatePlanetTiles(sceneFrame, this.solarFocus, clientHeight, ratio, loupePoint)
     }
+  }
+
+  private loupeTilePoint(
+    loupeOverlay: LoupeOverlay | null,
+    rect: DOMRect,
+    locked: SurfaceRenderer['lockedLoupe'],
+    hover: FrameInteraction['hover'],
+    earth: boolean,
+  ) {
+    if (!loupeOverlay) return null
+    const pick = locked
+      ? earth
+        ? this.pickAt(rect.left + locked.rx, rect.top + locked.ry)
+        : this.pickSourceAt(rect.left + locked.rx, rect.top + locked.ry)
+      : hover
+    return pick
+      ? { lon: (pick.longitude * Math.PI) / 180, lat: (pick.latitude * Math.PI) / 180, zoom: loupeOverlay.zoom }
+      : null
+  }
+
+  private recordFrameCamera(frame: RenderFrame) {
+    const { redraw } = frame
+    const { sceneFrame: stableCamera, frameTime, flying, camera, prior } = frame.view
     if (redraw || !prior) this.cameraHistory = stableCamera && { camera: stableCamera, time: frameTime, flying }
     if (redraw && !stableCamera) {
       this.lastStandaloneCamera = {
@@ -2312,12 +2565,19 @@ export class SurfaceRenderer {
         center: [...this.center] as [number, number, number],
       }
     }
+  }
+
+  private scheduleRefinement(frame: RenderFrame, motion: boolean) {
+    const { redraw } = frame
+    const { progressive } = frame.size
+    const { flying } = frame.view
+    const { useLowRes, tile, dragging } = frame.resolution
     // Input may stop after this frame. In progressive HiDPI mode, render interactive/preview
     // frames at DPR 1 and refine into native DPR 2 across 4 even-aligned scissor tiles.
     if (progressive) {
-      if ((built.motion || (redraw && useLowRes)) && !flying) {
+      if ((motion || (redraw && useLowRes)) && !flying) {
         if (dragging) {
-          if (built.motion) this.invalidateDisplay()
+          if (motion) this.invalidateDisplay()
         } else {
           this.settlePass = 0
           this.dirty = true
@@ -2330,44 +2590,77 @@ export class SurfaceRenderer {
       } else if (tile && tile.index === tile.count - 1) {
         this.settlePass = -1
       }
-    } else if (built.motion && !flying) {
+    } else if (motion && !flying) {
       this.invalidateDisplay()
     }
+  }
+
+  private writeDrawTelemetry(frame: RenderFrame, built: FrameBuilds) {
+    const canvas = this.canvas
+    const { detail, redraw, annotations, hero, renderEarth } = frame
+    const { width, height } = frame.size
+    const { sceneFrame, solar, flying } = frame.view
+    const { skipAnnotations } = frame.interaction
     canvas.dataset.contourDetail = detail.map(value => value.toFixed(3)).join(',')
     canvas.dataset.samples = '4'
-    if (sceneFrame) {
-      canvas.dataset.cameraBlur = String(built.motion)
-      canvas.dataset.flightBlur = String(built.motion && flying)
-      if (built.motion) {
-        canvas.dataset.cameraBlurBuilds = String(Number(canvas.dataset.cameraBlurBuilds || 0) + 1)
-        if (flying) canvas.dataset.flightBlurBuilds = String(Number(canvas.dataset.flightBlurBuilds || 0) + 1)
-      }
-    }
+    if (sceneFrame) this.writeMotionTelemetry(built.motion, flying)
     canvas.dataset.renderSize = `${width} × ${height}`
     if (annotations && !skipAnnotations)
       canvas.dataset.annotationDraws = String(Number(canvas.dataset.annotationDraws || 0) + 1)
     if (redraw) {
       canvas.dataset.sceneDraws = String(Number(canvas.dataset.sceneDraws || 0) + 1)
-      if (solar) {
-        const needsSolarTerrain = Boolean(hero) || this.solarFocus === 'moon' || this.solarFocus === 'mars'
-        const settled =
-          renderEarth &&
-          (!this.options.imagery || this.earthReady) &&
-          this.terrain &&
-          solar.skySettled &&
-          (!needsSolarTerrain || solar.terrainReady) &&
-          (!hero || Boolean(this.computed))
-        canvas.dataset.frameSource = settled ? canvas.dataset.source || 'surface' : ''
-        // Defer Moon & Mars terrain/8K albedo loading until Earth has settled its first frame
-        // so startup CPU cores and GPU queue fences stay dedicated to Earth + scoring.
-        if (settled && !solar.terrainReady) solar.loadTerrain()
-      }
+      if (solar) this.writeFrameSource(solar, hero, renderEarth)
     }
+  }
+
+  private writeMotionTelemetry(motion: boolean, flying: boolean) {
+    const canvas = this.canvas
+    canvas.dataset.cameraBlur = String(motion)
+    canvas.dataset.flightBlur = String(motion && flying)
+    if (motion) {
+      canvas.dataset.cameraBlurBuilds = String(Number(canvas.dataset.cameraBlurBuilds || 0) + 1)
+      if (flying) canvas.dataset.flightBlurBuilds = String(Number(canvas.dataset.flightBlurBuilds || 0) + 1)
+    }
+  }
+
+  private writeFrameSource(solar: SolarScene, hero: HeroStage | undefined, renderEarth: boolean) {
+    const canvas = this.canvas
+    const needsSolarTerrain = Boolean(hero) || this.solarFocus === 'moon' || this.solarFocus === 'mars'
+    const settled =
+      renderEarth &&
+      (!this.options.imagery || this.earthReady) &&
+      this.terrain &&
+      solar.skySettled &&
+      (!needsSolarTerrain || solar.terrainReady) &&
+      (!hero || Boolean(this.computed))
+    canvas.dataset.frameSource = settled ? canvas.dataset.source || 'surface' : ''
+    // Defer Moon & Mars terrain/8K albedo loading until Earth has settled its first frame
+    // so startup CPU cores and GPU queue fences stay dedicated to Earth + scoring.
+    if (settled && !solar.terrainReady) solar.loadTerrain()
+  }
+
+  private writeDisplayTelemetry(frame: RenderFrame, built: FrameBuilds, loupeOverlay: LoupeOverlay | null) {
+    const canvas = this.canvas
+    const { solar } = frame.view
+    const { cursor, hover } = frame.interaction
     if (built.bloom) canvas.dataset.bloomBuilds = String(Number(canvas.dataset.bloomBuilds || 0) + 1)
     if (built.composition) canvas.dataset.displayBuilds = String(Number(canvas.dataset.displayBuilds || 0) + 1)
-    canvas.dataset.idle = String(
-      !this.dirty && !this.annotationsDirty && !this.displayDirty && !this.overlayDirty && this.settlePass < 0,
-    )
+    canvas.dataset.idle = String(!this.hasPendingDraw() && this.settlePass < 0)
+    this.writeCursorTelemetry(loupeOverlay, cursor, hover)
+    canvas.dataset.earthTiles = this.earthTiles?.ready
+      ? `${this.earthTiles.residentCount}/${this.earthTiles.indexedCount}`
+      : ''
+    canvas.dataset.planetTiles = solar ? solar.planetTileStatus() : ''
+    canvas.dataset.ready = String(Boolean(this.distribution))
+    canvas.dataset.draws = String(Number(canvas.dataset.draws || 0) + 1)
+  }
+
+  private writeCursorTelemetry(
+    loupeOverlay: LoupeOverlay | null,
+    cursor: SurfaceRenderer['cursor'],
+    hover: FrameInteraction['hover'],
+  ) {
+    const canvas = this.canvas
     canvas.dataset.cursor = this.peakLoupe
       ? 'hidden'
       : loupeOverlay
@@ -2380,28 +2673,29 @@ export class SurfaceRenderer {
             : 'space'
           : 'hidden'
     canvas.dataset.loupeZoom = loupeOverlay ? loupeOverlay.zoom.toFixed(2) : ''
-    canvas.dataset.earthTiles = this.earthTiles?.ready
-      ? `${this.earthTiles.residentCount}/${this.earthTiles.indexedCount}`
-      : ''
-    canvas.dataset.planetTiles = solar ? solar.planetTileStatus() : ''
-    canvas.dataset.ready = String(Boolean(this.distribution))
-    canvas.dataset.draws = String(Number(canvas.dataset.draws || 0) + 1)
-    if (sceneFrame) {
-      canvas.dataset.solarFocus = this.solarFocus
-      canvas.dataset.cameraFlight = String(solar!.camera.flying)
-      canvas.dataset.cameraKm = sceneFrame.eye.map(value => value.toFixed(3)).join(',')
-      canvas.dataset.solarTerrain = String(solar!.terrainReady)
-      const showLabels = this.solarFocus === 'system' && !solar!.camera.flying
-      if ((showLabels && redraw) || (!showLabels && this.hasSolarLabels)) {
-        canvas.dispatchEvent(new CustomEvent('solarlabels', { detail: showLabels ? solar!.labels(sceneFrame) : [] }))
-        this.hasSolarLabels = showLabels
-      }
-      if (
-        solar!.camera.flying ||
-        (hero?.animate && this.phase === 'live' && !this.heroPaused && !this.reducedMotion.matches && !document.hidden)
-      )
-        this.invalidate(false)
+  }
+
+  private publishSolarFrame(solar: SolarScene, sceneFrame: SolarFrame, hero: HeroStage | undefined, redraw: boolean) {
+    const canvas = this.canvas
+    canvas.dataset.solarFocus = this.solarFocus
+    canvas.dataset.cameraFlight = String(solar.camera.flying)
+    canvas.dataset.cameraKm = sceneFrame.eye.map(value => value.toFixed(3)).join(',')
+    canvas.dataset.solarTerrain = String(solar.terrainReady)
+    const showLabels = this.solarFocus === 'system' && !solar.camera.flying
+    if ((showLabels && redraw) || (!showLabels && this.hasSolarLabels)) {
+      canvas.dispatchEvent(new CustomEvent('solarlabels', { detail: showLabels ? solar.labels(sceneFrame) : [] }))
+      this.hasSolarLabels = showLabels
     }
+    if (
+      solar.camera.flying ||
+      (hero?.animate && this.phase === 'live' && !this.heroPaused && !this.reducedMotion.matches && !document.hidden)
+    )
+      this.invalidate(false)
+  }
+
+  private completeFrame(frame: RenderFrame) {
+    const canvas = this.canvas
+    const { peakLoupeAnimating, peakCmChanged } = frame
     if (peakLoupeAnimating && this.phase === 'live' && !this.heroPaused && !document.hidden) {
       if (peakCmChanged) this.invalidate(false)
       else this.invalidateOverlay()
@@ -2411,216 +2705,209 @@ export class SurfaceRenderer {
       for (const resolve of this.frameWaiters) resolve()
       this.frameWaiters.clear()
     }
-    return true
   }
 
   private renderLoupe(
     encoder: GPUCommandEncoder,
-    drawMesh: (
-      pass: GPURenderPassEncoder,
-      pipeline: GPURenderPipeline,
-      bindings: GPUBindGroup,
-      instanceBuffer?: GPUBuffer,
-      instanceCount?: number,
-    ) => void,
-    camera: Camera,
-    sceneFrame: SolarFrame | undefined,
-    surfaceUniformBase: Omit<SurfaceUniformParams, 'matrix' | 'pixelRatio' | 'contourDetail' | 'smallView'>,
+    frame: RenderFrame,
     rect: DOMRect,
-    width: number,
-    height: number,
-    clientHeight: number,
-    metresPerPixel: number,
-    hdr: boolean,
-    redraw: boolean,
-    flying: boolean,
-    cursor: { x: number; y: number } | null,
-    hasHover: boolean,
-    locked: typeof this.lockedLoupe,
+    locked: SurfaceRenderer['lockedLoupe'],
   ): LoupeOverlay | null {
-    if (this.peakLoupe) {
-      const s = this.peakLoupeState
-      if (!s || !this.computed || flying || this.solarFocus !== 'earth') return null
-      const baseMatrix = cameraMatrix(camera)
-      const [px, py] = equalEarthProject(wrapRadians(s.lon - s.cm), s.lat)
-      const cw = baseMatrix[3] * px + baseMatrix[7] * py + baseMatrix[11] * s.z + baseMatrix[15]
-      if (cw <= 0) return null
-      const nx = (baseMatrix[0] * px + baseMatrix[4] * py + baseMatrix[8] * s.z + baseMatrix[12]) / cw
-      const ny = (baseMatrix[1] * px + baseMatrix[5] * py + baseMatrix[9] * s.z + baseMatrix[13]) / cw
-      const loupeRadiusCss = this.peakLoupeRadiusCss(rect.width)
-      const loupeZoom = 5.2
-      const sx = (Math.max(1, rect.width) / (2 * loupeRadiusCss)) * loupeZoom
-      const sy = (Math.max(1, rect.height) / (2 * loupeRadiusCss)) * loupeZoom
-      const loupeMatrix = zoomProjectionMatrix(baseMatrix, nx, ny, sx, sy)
-      const loupeRatio = LOUPE_TEXTURE_SIZE / (2 * loupeRadiusCss)
-      const loupePass = this.post.beginLoupe(encoder, hdr)
-      writeSurfaceUniforms(this.loupeUniformValues, {
-        ...surfaceUniformBase,
-        matrix: loupeMatrix,
-        pixelRatio: loupeRatio,
-        contourDetail: contourDetail(metresPerPixel / loupeZoom),
-      })
-      this.device.queue.writeBuffer(this.loupeUniform, 0, this.loupeUniformValues)
-      const loupePatches = this.earthQuadtree.selectPatches(
-        this.loupePatchInstances,
-        loupeMatrix,
-        surfaceUniformBase.eyePos,
-        LOUPE_TEXTURE_SIZE,
-        LOUPE_TEXTURE_SIZE,
-        ease(this.options.morph),
-        this.displayedMeshRelief,
-      )
-      if (loupePatches > 0) {
-        this.device.queue.writeBuffer(
-          this.loupePatchInstanceBuffer,
-          0,
-          this.loupePatchInstances,
-          0,
-          loupePatches * EARTH_INSTANCE_FLOATS,
-        )
-      }
-      drawMesh(loupePass, this.pipelines!.surface, this.loupeBindings, this.loupePatchInstanceBuffer, loupePatches)
-      loupePass.end()
-      return {
-        x: (nx + 1) * 0.5 * width,
-        y: (1 - ny) * 0.5 * height,
-        radiusCss: loupeRadiusCss,
-        aimX: 0,
-        aimY: 0,
-        locked: false,
-        zoom: loupeZoom,
-        selected: null,
-      }
-    }
-    const scanning =
-      !locked &&
-      this.shiftDown &&
-      Boolean(cursor) &&
-      hasHover &&
-      !flying &&
-      !this.gesture?.moved &&
-      this.pointers.size <= 1
-    if (!locked && (!scanning || !cursor)) return null
-    const solar = this.solar
-    const o = this.options
-    const pipelines = this.pipelines!
+    if (this.peakLoupe) return this.renderPeakLoupe(encoder, frame, rect)
+    const { cursor } = frame.interaction
+    if (!locked && !this.canScanLoupe(frame)) return null
+    const { width, height } = frame.size
     const loupeRadiusCss = locked ? locked.radiusCss : 76
     const loupeZoom = locked ? locked.zoom : this.effectiveLoupeZoom()
     const centerClientX = locked ? rect.left + locked.rx : cursor!.x
     const centerClientY = locked ? rect.top + locked.ry : cursor!.y
-    const needsRender = !locked || locked.dirty || redraw
-    const baseMatrix = needsRender
-      ? this.solarFocus === 'earth'
-        ? sceneFrame
-          ? solar!.earthMatrix(sceneFrame)
-          : cameraMatrix(camera)
-        : sceneFrame && (this.solarFocus === 'moon' || this.solarFocus === 'mars')
-          ? solar!.sourceMatrix(sceneFrame, this.solarFocus)
-          : null
-      : null
-    if (needsRender && !baseMatrix) return null
-
     let loupeMatrix = locked?.matrix ?? null
-    if (needsRender && baseMatrix) {
-      const [nx, ny] = this.pointerCoordinates(centerClientX, centerClientY)
-      const sx = (Math.max(1, rect.width) / (2 * loupeRadiusCss)) * loupeZoom
-      const sy = (Math.max(1, rect.height) / (2 * loupeRadiusCss)) * loupeZoom
-      loupeMatrix = zoomProjectionMatrix(baseMatrix, nx, ny, sx, sy)
-      const loupeRatio = LOUPE_TEXTURE_SIZE / (2 * loupeRadiusCss)
-      const loupePass = this.post.beginLoupe(encoder, hdr)
-      if (this.solarFocus === 'earth') {
-        writeSurfaceUniforms(this.loupeUniformValues, {
-          ...surfaceUniformBase,
-          matrix: loupeMatrix,
-          pixelRatio: loupeRatio,
-          contourDetail: contourDetail(metresPerPixel / loupeZoom),
-        })
-        this.device.queue.writeBuffer(this.loupeUniform, 0, this.loupeUniformValues)
-        const loupeEye = surfaceUniformBase.eyePos
-        const loupePatches = this.earthQuadtree.selectPatches(
-          this.loupePatchInstances,
-          loupeMatrix,
-          loupeEye,
-          LOUPE_TEXTURE_SIZE,
-          LOUPE_TEXTURE_SIZE,
-          ease(o.morph),
-          this.displayedMeshRelief,
-        )
-        if (loupePatches > 0) {
-          this.device.queue.writeBuffer(
-            this.loupePatchInstanceBuffer,
-            0,
-            this.loupePatchInstances,
-            0,
-            loupePatches * EARTH_INSTANCE_FLOATS,
-          )
-        }
-        drawMesh(loupePass, pipelines.surface, this.loupeBindings, this.loupePatchInstanceBuffer, loupePatches)
-        if (sceneFrame) solar!.drawLoupeSky(loupePass, sceneFrame, nx, ny, 1 / sx, 1 / sy)
-        if (sceneFrame && o.morph > 0.001) solar!.drawLoupeEarthAtmosphere(loupePass, sceneFrame, ease(o.morph))
-      } else if (sceneFrame && (this.solarFocus === 'moon' || this.solarFocus === 'mars')) {
-        const bodyMetrics = solar!.bodyMarkerMetrics(sceneFrame, this.solarFocus, clientHeight)
-        const bodyMpp = (bodyMetrics.scale * solar!.bodies[this.solarFocus].radius * 1000) / loupeZoom
-        solar!.drawLoupe(loupePass, this.solarFocus, sceneFrame, loupeMatrix, bodyMpp, hdr, loupeRatio)
-        solar!.drawLoupeSky(loupePass, sceneFrame, nx, ny, 1 / sx, 1 / sy)
-        if (this.solarFocus === 'mars') solar!.drawLoupeMarsAtmosphere(loupePass, sceneFrame)
-      } else if (sceneFrame) {
-        solar!.drawLoupeSky(loupePass, sceneFrame, nx, ny, 1 / sx, 1 / sy)
-      }
-      loupePass.end()
+    if (!locked || locked.dirty || frame.redraw) {
+      loupeMatrix = this.encodeOpticalLoupe(
+        encoder,
+        frame,
+        rect,
+        loupeRadiusCss,
+        loupeZoom,
+        centerClientX,
+        centerClientY,
+      )
+      if (!loupeMatrix) return null
       if (locked) {
         locked.dirty = false
         locked.matrix = loupeMatrix
       }
     }
-
-    const selectedPoint =
-      this.solarFocus === 'earth'
-        ? this.selected
-        : this.solarFocus === 'moon' || this.solarFocus === 'mars'
-          ? (this.sourcePoints[this.solarFocus] ?? null)
-          : null
-    let selectedInLoupe: [number, number] | null = null
-    if (selectedPoint && loupeMatrix) {
-      const pos =
-        this.solarFocus === 'earth'
-          ? (this.selected?.position ?? null)
-          : this.solarFocus === 'moon' || this.solarFocus === 'mars'
-            ? solar!.sourcePosition(this.solarFocus, selectedPoint)
-            : null
-      const eye =
-        this.solarFocus === 'earth'
-          ? cameraBasis(camera).eye
-          : sceneFrame && (this.solarFocus === 'moon' || this.solarFocus === 'mars')
-            ? solar!.sourceEye(sceneFrame, this.solarFocus)
-            : null
-      if (pos && eye) {
-        const [px, py, pz] = pos
-        const r2 = px * px + py * py + pz * pz
-        const frontFacing =
-          (this.solarFocus === 'earth' && o.morph < 1) ||
-          px * (eye[0] - px) + py * (eye[1] - py) + pz * (eye[2] - pz) > -0.02 * r2
-        if (frontFacing) {
-          const m = loupeMatrix
-          const cw = m[3] * px + m[7] * py + m[11] * pz + m[15]
-          if (cw > 0) {
-            const lx = ((m[0] * px + m[4] * py + m[8] * pz + m[12]) / cw) * loupeRadiusCss
-            const ly = (-(m[1] * px + m[5] * py + m[9] * pz + m[13]) / cw) * loupeRadiusCss
-            if (Math.hypot(lx, ly) <= loupeRadiusCss + 8) selectedInLoupe = [lx, ly]
-          }
-        }
-      }
-    }
+    const selected = this.selectedLoupeOffset(frame.view, loupeMatrix, loupeRadiusCss)
+    const aimCursor = locked ? cursor : null
     return {
       x: ((centerClientX - rect.left) * width) / Math.max(1, rect.width),
       y: ((centerClientY - rect.top) * height) / Math.max(1, rect.height),
       radiusCss: loupeRadiusCss,
-      aimX: locked && cursor ? cursor.x - centerClientX : 0,
-      aimY: locked && cursor ? cursor.y - centerClientY : 0,
+      aimX: aimCursor ? aimCursor.x - centerClientX : 0,
+      aimY: aimCursor ? aimCursor.y - centerClientY : 0,
       locked: Boolean(locked),
       zoom: loupeZoom,
-      selected: selectedInLoupe,
+      selected,
     }
+  }
+
+  private canScanLoupe(frame: RenderFrame) {
+    return (
+      this.shiftDown &&
+      Boolean(frame.interaction.cursor) &&
+      Boolean(frame.interaction.hover) &&
+      !frame.view.flying &&
+      !this.gesture?.moved &&
+      this.pointers.size <= 1
+    )
+  }
+
+  private renderPeakLoupe(encoder: GPUCommandEncoder, frame: RenderFrame, rect: DOMRect): LoupeOverlay | null {
+    const { camera, flying } = frame.view
+    const { width, height } = frame.size
+    const s = this.peakLoupeState
+    if (!s || !this.computed || flying || this.solarFocus !== 'earth') return null
+    const baseMatrix = cameraMatrix(camera)
+    const [px, py] = equalEarthProject(wrapRadians(s.lon - s.cm), s.lat)
+    const cw = baseMatrix[3] * px + baseMatrix[7] * py + baseMatrix[11] * s.z + baseMatrix[15]
+    if (cw <= 0) return null
+    const nx = (baseMatrix[0] * px + baseMatrix[4] * py + baseMatrix[8] * s.z + baseMatrix[12]) / cw
+    const ny = (baseMatrix[1] * px + baseMatrix[5] * py + baseMatrix[9] * s.z + baseMatrix[13]) / cw
+    const loupeRadiusCss = this.peakLoupeRadiusCss(rect.width)
+    const loupeZoom = 5.2
+    const sx = (Math.max(1, rect.width) / (2 * loupeRadiusCss)) * loupeZoom
+    const sy = (Math.max(1, rect.height) / (2 * loupeRadiusCss)) * loupeZoom
+    const loupeMatrix = zoomProjectionMatrix(baseMatrix, nx, ny, sx, sy)
+    const loupeRatio = LOUPE_TEXTURE_SIZE / (2 * loupeRadiusCss)
+    const pass = this.post.beginLoupe(encoder, frame.hdr)
+    this.drawLoupeEarth(pass, frame, loupeMatrix, loupeRatio, loupeZoom)
+    pass.end()
+    return {
+      x: (nx + 1) * 0.5 * width,
+      y: (1 - ny) * 0.5 * height,
+      radiusCss: loupeRadiusCss,
+      aimX: 0,
+      aimY: 0,
+      locked: false,
+      zoom: loupeZoom,
+      selected: null,
+    }
+  }
+
+  private drawLoupeEarth(
+    pass: GPURenderPassEncoder,
+    frame: RenderFrame,
+    matrix: Float32Array,
+    ratio: number,
+    zoom: number,
+  ) {
+    const { surfaceUniformBase, metresPerPixel } = frame
+    writeSurfaceUniforms(this.loupeUniformValues, {
+      ...surfaceUniformBase,
+      matrix,
+      pixelRatio: ratio,
+      contourDetail: contourDetail(metresPerPixel / zoom),
+    })
+    this.device.queue.writeBuffer(this.loupeUniform, 0, this.loupeUniformValues)
+    const loupePatches = this.earthQuadtree.selectPatches(
+      this.loupePatchInstances,
+      matrix,
+      surfaceUniformBase.eyePos,
+      LOUPE_TEXTURE_SIZE,
+      LOUPE_TEXTURE_SIZE,
+      ease(this.options.morph),
+      this.displayedMeshRelief,
+    )
+    if (loupePatches > 0) {
+      this.device.queue.writeBuffer(
+        this.loupePatchInstanceBuffer,
+        0,
+        this.loupePatchInstances,
+        0,
+        loupePatches * EARTH_INSTANCE_FLOATS,
+      )
+    }
+    this.drawMesh(pass, this.pipelines!.surface, this.loupeBindings, this.loupePatchInstanceBuffer, loupePatches)
+  }
+
+  private loupeBaseMatrix(camera: Camera, sceneFrame: SolarFrame | undefined, solar: SolarScene | undefined) {
+    if (this.solarFocus === 'earth') return sceneFrame ? solar!.earthMatrix(sceneFrame) : cameraMatrix(camera)
+    if (sceneFrame && (this.solarFocus === 'moon' || this.solarFocus === 'mars'))
+      return solar!.sourceMatrix(sceneFrame, this.solarFocus)
+    return null
+  }
+
+  private encodeOpticalLoupe(
+    encoder: GPUCommandEncoder,
+    frame: RenderFrame,
+    rect: DOMRect,
+    radiusCss: number,
+    zoom: number,
+    centerClientX: number,
+    centerClientY: number,
+  ) {
+    const { camera, sceneFrame } = frame.view
+    const solar = this.solar
+    const baseMatrix = this.loupeBaseMatrix(camera, sceneFrame, solar)
+    if (!baseMatrix) return null
+    const [nx, ny] = this.pointerCoordinates(centerClientX, centerClientY)
+    const sx = (Math.max(1, rect.width) / (2 * radiusCss)) * zoom
+    const sy = (Math.max(1, rect.height) / (2 * radiusCss)) * zoom
+    const matrix = zoomProjectionMatrix(baseMatrix, nx, ny, sx, sy)
+    const ratio = LOUPE_TEXTURE_SIZE / (2 * radiusCss)
+    const pass = this.post.beginLoupe(encoder, frame.hdr)
+    if (this.solarFocus === 'earth') {
+      this.drawLoupeEarth(pass, frame, matrix, ratio, zoom)
+      if (sceneFrame) {
+        solar!.drawLoupeSky(pass, sceneFrame, nx, ny, 1 / sx, 1 / sy)
+        if (this.options.morph > 0.001) solar!.drawLoupeEarthAtmosphere(pass, sceneFrame, ease(this.options.morph))
+      }
+    } else if (sceneFrame && (this.solarFocus === 'moon' || this.solarFocus === 'mars')) {
+      const bodyMetrics = solar!.bodyMarkerMetrics(sceneFrame, this.solarFocus, frame.clientHeight)
+      const bodyMpp = (bodyMetrics.scale * solar!.bodies[this.solarFocus].radius * 1000) / zoom
+      solar!.drawLoupe(pass, this.solarFocus, sceneFrame, matrix, bodyMpp, frame.hdr, ratio)
+      solar!.drawLoupeSky(pass, sceneFrame, nx, ny, 1 / sx, 1 / sy)
+      if (this.solarFocus === 'mars') solar!.drawLoupeMarsAtmosphere(pass, sceneFrame)
+    } else if (sceneFrame) {
+      solar!.drawLoupeSky(pass, sceneFrame, nx, ny, 1 / sx, 1 / sy)
+    }
+    pass.end()
+    return matrix
+  }
+
+  private selectedLoupeOffset(view: FrameView, matrix: Float32Array | null, radius: number): [number, number] | null {
+    if (!matrix) return null
+    if (this.solarFocus === 'earth') {
+      if (!this.selected) return null
+      const eye = cameraBasis(view.camera).eye
+      return this.projectLoupeSelection(this.selected.position, eye, matrix, radius, this.options.morph < 1)
+    }
+    if (this.solarFocus !== 'moon' && this.solarFocus !== 'mars') return null
+    const selected = this.sourcePoints[this.solarFocus]
+    if (!selected || !view.sceneFrame) return null
+    const solar = this.solar!
+    const pos = solar.sourcePosition(this.solarFocus, selected)
+    const eye = solar.sourceEye(view.sceneFrame, this.solarFocus)
+    if (!pos || !eye) return null
+    return this.projectLoupeSelection(pos, eye, matrix, radius)
+  }
+
+  private projectLoupeSelection(
+    [px, py, pz]: readonly [number, number, number],
+    eye: readonly [number, number, number],
+    m: Float32Array,
+    radius: number,
+    planar = false,
+  ): [number, number] | null {
+    const r2 = px * px + py * py + pz * pz
+    const frontFacing = planar || px * (eye[0] - px) + py * (eye[1] - py) + pz * (eye[2] - pz) > -0.02 * r2
+    if (!frontFacing) return null
+    const cw = m[3] * px + m[7] * py + m[11] * pz + m[15]
+    if (!(cw > 0)) return null
+    const lx = ((m[0] * px + m[4] * py + m[8] * pz + m[12]) / cw) * radius
+    const ly = (-(m[1] * px + m[5] * py + m[9] * pz + m[13]) / cw) * radius
+    return Math.hypot(lx, ly) <= radius + 8 ? [lx, ly] : null
   }
 
   private effectiveLoupeZoom() {
@@ -2831,27 +3118,9 @@ export class SurfaceRenderer {
     this.applyPendingMove()
     if (!this.pointers.has(event.pointerId)) return
     if (this.pointers.size === 1 && this.gesture && !this.gesture.moved) {
-      if (event.button === 0 && !this.lockedLoupe && this.shiftDown && !this.solar?.camera.flying) {
-        const hit =
-          this.solarFocus === 'earth'
-            ? this.pickAt(event.clientX, event.clientY)
-            : this.pickSourceAt(event.clientX, event.clientY)
-        if (hit) {
-          const rect = this.canvas.getBoundingClientRect()
-          this.lockedLoupe = {
-            rx: event.clientX - rect.left,
-            ry: event.clientY - rect.top,
-            radiusCss: 76,
-            zoom: this.effectiveLoupeZoom(),
-            dirty: true,
-          }
-          this.invalidateOverlay()
-          this.pointers.delete(event.pointerId)
-          this.regrab()
-          if (this.canvas.hasPointerCapture(event.pointerId)) this.canvas.releasePointerCapture(event.pointerId)
-          if (!this.pointers.size) this.gesture = null
-          return
-        }
+      if (this.tryLockLoupe(event)) {
+        this.releasePointer(event.pointerId)
+        return
       }
       const [px, py] = this.loupeWorldPoint(event.clientX, event.clientY)
       if (this.solarFocus === 'earth') {
@@ -2871,11 +3140,37 @@ export class SurfaceRenderer {
       else this.invalidateOverlay()
     }
     const wasDrag = Boolean(this.gesture?.moved)
-    this.pointers.delete(event.pointerId)
-    this.regrab()
-    if (this.canvas.hasPointerCapture(event.pointerId)) this.canvas.releasePointerCapture(event.pointerId)
-    if (!this.pointers.size) this.gesture = null
+    this.releasePointer(event.pointerId)
     if (wasDrag) this.invalidate(true)
+  }
+
+  private tryLockLoupe(event: PointerEvent) {
+    if (event.button === 0 && !this.lockedLoupe && this.shiftDown && !this.solar?.camera.flying) {
+      const hit =
+        this.solarFocus === 'earth'
+          ? this.pickAt(event.clientX, event.clientY)
+          : this.pickSourceAt(event.clientX, event.clientY)
+      if (hit) {
+        const rect = this.canvas.getBoundingClientRect()
+        this.lockedLoupe = {
+          rx: event.clientX - rect.left,
+          ry: event.clientY - rect.top,
+          radiusCss: 76,
+          zoom: this.effectiveLoupeZoom(),
+          dirty: true,
+        }
+        this.invalidateOverlay()
+        return true
+      }
+    }
+    return false
+  }
+
+  private releasePointer(id: number) {
+    this.pointers.delete(id)
+    this.regrab()
+    if (this.canvas.hasPointerCapture(id)) this.canvas.releasePointerCapture(id)
+    if (!this.pointers.size) this.gesture = null
   }
 
   private reportPickedScore(selection: Selection | null) {
@@ -2951,21 +3246,23 @@ export class SurfaceRenderer {
         this.center = this.clampPlaneCenter([this.center[0], this.center[1] + panStep, 0])
       else if (event.key === 'ArrowDown')
         this.center = this.clampPlaneCenter([this.center[0], this.center[1] - panStep, 0])
-      else if (event.key === '+' || event.key === '=') this.setZoom(this.zoom * 1.12)
-      else if (event.key === '-') this.setZoom(this.zoom / 1.12)
-      else if (event.key === 'Home') this.resetCamera()
-      else return
+      else if (!this.handleCameraShortcut(event.key)) return
     } else if (event.key === 'ArrowLeft') this.rotation = orbitRotation(this.rotation, 0.12, 0)
     else if (event.key === 'ArrowRight') this.rotation = orbitRotation(this.rotation, -0.12, 0)
     else if (event.key === 'ArrowUp') this.rotation = orbitRotation(this.rotation, 0, 0.12)
     else if (event.key === 'ArrowDown') this.rotation = orbitRotation(this.rotation, 0, -0.12)
-    else if (event.key === '+' || event.key === '=') this.setZoom(this.zoom * 1.12)
-    else if (event.key === '-') this.setZoom(this.zoom / 1.12)
-    else if (event.key === 'Home') this.resetCamera()
-    else return
+    else if (!this.handleCameraShortcut(event.key)) return
     this.regrab()
     event.preventDefault()
     this.invalidate()
+  }
+
+  private handleCameraShortcut(key: string) {
+    if (key === '+' || key === '=') this.setZoom(this.zoom * 1.12)
+    else if (key === '-') this.setZoom(this.zoom / 1.12)
+    else if (key === 'Home') this.resetCamera()
+    else return false
+    return true
   }
 
   private setZoom(value: number) {
@@ -2990,6 +3287,18 @@ export class SurfaceRenderer {
     this.earthOwned = this.terrainOwned = this.terrainNormalsOwned = false
     this.earthReady = false
     this.terrainGpuReady = false
+    this.releaseScoreMaps()
+    this.uniformBuffer?.destroy()
+    this.loupeUniform?.destroy()
+    this.patchInstanceBuffer?.destroy()
+    this.loupePatchInstanceBuffer?.destroy()
+    this.heroBackdrop = null
+    this.tilesFading = false
+    this.post?.destroy()
+    this.pipelines = null
+  }
+
+  private releaseScoreMaps() {
     const uniqueScoreMaps = new Set<ScoreTextures>()
     if (this.scoreMap) uniqueScoreMaps.add(this.scoreMap)
     if (this.spareScoreMap) uniqueScoreMaps.add(this.spareScoreMap)
@@ -2999,14 +3308,6 @@ export class SurfaceRenderer {
     this.activeScoreSlot = null
     this.scoreMap = null
     this.spareScoreMap = null
-    this.uniformBuffer?.destroy()
-    this.loupeUniform?.destroy()
-    this.patchInstanceBuffer?.destroy()
-    this.loupePatchInstanceBuffer?.destroy()
-    this.heroBackdrop = null
-    this.tilesFading = false
-    this.post?.destroy()
-    this.pipelines = null
   }
 
   destroy() {

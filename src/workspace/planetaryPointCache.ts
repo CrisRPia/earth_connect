@@ -1,5 +1,7 @@
+import type { DBSchema, IDBPDatabase } from 'idb'
 import type { PlanetaryShaderMeasurement } from '../earth-score/planetShaderSchema.ts'
 import type { BodyId } from '../explorerData.ts'
+import { openWorkspaceDatabase } from './openWorkspaceDatabase.ts'
 
 export type CachedPlanetarySample = Readonly<{
   measurements: readonly PlanetaryShaderMeasurement[]
@@ -96,81 +98,59 @@ function decayedScore(score: number, lastUsed: number, now: number) {
   return age === 0 ? score : score * Math.pow(0.5, age / HALF_LIFE_MS)
 }
 
+interface PointDatabase extends DBSchema {
+  points: { key: string; value: PersistedPointRecord }
+}
+
 function createIndexedDbStorage(): PlanetaryPointStorage | null {
-  if (typeof indexedDB === 'undefined') return null
-  let dbPromise: Promise<IDBDatabase | undefined> | undefined
+  try {
+    if (typeof indexedDB === 'undefined') return null
+  } catch {
+    return null
+  }
+  let dbPromise: Promise<IDBPDatabase<PointDatabase> | undefined> | undefined
   function openDb() {
     if (!dbPromise) {
-      dbPromise = new Promise<IDBDatabase | undefined>(resolve => {
-        try {
-          let blocked = false
-          const request = indexedDB.open(DB_NAME, 1)
-          request.onupgradeneeded = () => {
-            if (!request.result.objectStoreNames.contains(STORE_NAME)) {
-              request.result.createObjectStore(STORE_NAME, { keyPath: 'key' })
-            }
-          }
-          request.onsuccess = () => {
-            const db = request.result
-            db.onversionchange = () => {
-              db.close()
-              dbPromise = undefined
-            }
-            if (blocked) db.close()
-            else resolve(db)
-          }
-          request.onerror = () => resolve(undefined)
-          request.onblocked = () => {
-            blocked = true
-            resolve(undefined)
-          }
-        } catch {
-          resolve(undefined)
-        }
+      const pending = openWorkspaceDatabase<PointDatabase>(
+        DB_NAME,
+        db => {
+          if (!db.objectStoreNames.contains(STORE_NAME)) db.createObjectStore(STORE_NAME, { keyPath: 'key' })
+        },
+        {
+          blocking: () => {
+            if (dbPromise === pending) dbPromise = undefined
+          },
+          terminated: () => {
+            if (dbPromise === pending) dbPromise = undefined
+          },
+        },
+      ).then(db => {
+        if (!db && dbPromise === pending) dbPromise = undefined
+        return db
       })
+      dbPromise = pending
     }
     return dbPromise
   }
   return {
     async loadAll() {
-      const db = await openDb()
-      if (!db) return []
-      return new Promise<PersistedPointRecord[]>(resolve => {
-        try {
-          const tx = db.transaction(STORE_NAME, 'readonly')
-          const req = tx.objectStore(STORE_NAME).getAll()
-          tx.oncomplete = () => resolve(Array.isArray(req.result) ? req.result : [])
-          tx.onerror = tx.onabort = () => resolve([])
-        } catch {
-          resolve([])
-        }
-      })
+      try {
+        const db = await openDb()
+        if (!db) return []
+        const tx = db.transaction(STORE_NAME)
+        const [records] = await Promise.all([tx.store.getAll(), tx.done])
+        return Array.isArray(records) ? records : []
+      } catch {
+        return []
+      }
     },
     async put(record) {
       const db = await openDb()
-      if (!db) return
-      await new Promise<void>(resolve => {
-        try {
-          const tx = db.transaction(STORE_NAME, 'readwrite')
-          tx.objectStore(STORE_NAME).put(record)
-          tx.oncomplete = tx.onerror = tx.onabort = () => resolve()
-        } catch {
-          resolve()
-        }
-      })
+      await db?.put(STORE_NAME, record).catch(() => {})
     },
     async delete(key) {
       const db = await openDb()
-      if (!db) return
-      await new Promise<void>(resolve => {
-        try {
-          const tx = db.transaction(STORE_NAME, 'readwrite')
-          tx.objectStore(STORE_NAME).delete(key)
-          tx.oncomplete = tx.onerror = tx.onabort = () => resolve()
-        } catch {
-          resolve()
-        }
-      })
+      await db?.delete(STORE_NAME, key).catch(() => {})
     },
   }
 }
@@ -192,16 +172,25 @@ type CacheEntry = {
   persistent: boolean
 }
 
-export function createPlanetaryPointCache(
-  load: LoadPoint,
-  lifetime: AbortSignal,
-  options: PlanetaryPointCacheOptions = {},
-) {
-  const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES
-  const storage = options.storage === undefined ? createIndexedDbStorage() : options.storage
+function restoreEntry(record: PersistedPointRecord, now: number): CacheEntry | undefined {
+  if (!record || typeof record.key !== 'string' || !record.sample || !Array.isArray(record.sample.measurements)) {
+    return undefined
+  }
+  const { key, sample } = record
+  const bytes = typeof record.bytes === 'number' && record.bytes > 0 ? record.bytes : estimateBytes(key, sample)
+  const score = typeof record.score === 'number' && Number.isFinite(record.score) && record.score > 0 ? record.score : 1
+  const lastUsed = typeof record.lastUsed === 'number' && Number.isFinite(record.lastUsed) ? record.lastUsed : now
+  return { key, sample, expires: Infinity, bytes, score, lastUsed, persistent: true }
+}
+
+function createCompletedCache(maxBytes: number, storage: PlanetaryPointStorage | null) {
   const completed = new Map<string, CacheEntry>()
-  const pending = new Map<string, Pending>()
   let totalBytes = 0
+
+  function remove(entry: CacheEntry) {
+    completed.delete(entry.key)
+    totalBytes -= entry.bytes
+  }
 
   function evictIfNeeded(now: number, keepKey?: string) {
     while (totalBytes > maxBytes && completed.size > 1) {
@@ -216,72 +205,115 @@ export function createPlanetaryPointCache(
         }
       }
       if (!victim) break
-      completed.delete(victim.key)
-      totalBytes -= victim.bytes
-      if (victim.persistent && storage) void storage.delete(victim.key).catch(() => {})
+      remove(victim)
+      if (victim.persistent) void storage?.delete(victim.key).catch(() => {})
     }
   }
 
-  function insertEntry(entry: CacheEntry, now: number, persist: boolean) {
-    const existing = completed.get(entry.key)
-    if (existing) totalBytes -= existing.bytes
-    completed.set(entry.key, entry)
-    totalBytes += entry.bytes
-    evictIfNeeded(now, entry.key)
-    if (persist && entry.persistent && storage) {
-      void storage
-        .put({
-          key: entry.key,
-          sample: entry.sample,
-          bytes: entry.bytes,
-          score: entry.score,
-          lastUsed: entry.lastUsed,
-        })
-        .catch(() => {})
-    }
+  function persist({ key, sample, bytes, score, lastUsed, persistent }: CacheEntry) {
+    if (persistent) void storage?.put({ key, sample, bytes, score, lastUsed }).catch(() => {})
   }
 
-  let hydration: Promise<void> | undefined = storage
-    ? storage
-        .loadAll()
-        .then(records => {
-          const now = Date.now()
-          for (const record of records) {
-            if (
-              !record ||
-              typeof record.key !== 'string' ||
-              !record.sample ||
-              !Array.isArray(record.sample.measurements)
-            )
-              continue
-            if (completed.has(record.key)) continue
-            const bytes =
-              typeof record.bytes === 'number' && record.bytes > 0
-                ? record.bytes
-                : estimateBytes(record.key, record.sample)
-            const score =
-              typeof record.score === 'number' && Number.isFinite(record.score) && record.score > 0 ? record.score : 1
-            const lastUsed =
-              typeof record.lastUsed === 'number' && Number.isFinite(record.lastUsed) ? record.lastUsed : now
-            completed.set(record.key, {
-              key: record.key,
-              sample: record.sample,
-              expires: Infinity,
-              bytes,
-              score,
-              lastUsed,
-              persistent: true,
-            })
-            totalBytes += bytes
-          }
-          // Evict once across all hydrated records without protecting the last enumerated key.
-          evictIfNeeded(now)
-        })
-        .catch(() => {})
-        .finally(() => {
-          hydration = undefined
-        })
-    : undefined
+  return {
+    hydrate(records: PersistedPointRecord[]) {
+      const now = Date.now()
+      for (const record of records) {
+        const entry = restoreEntry(record, now)
+        if (!entry || completed.has(entry.key)) continue
+        completed.set(entry.key, entry)
+        totalBytes += entry.bytes
+      }
+      // Evict across all hydrated records without protecting the last enumerated key.
+      evictIfNeeded(now)
+    },
+    get(key: string, now: number) {
+      const entry = completed.get(key)
+      if (!entry) return undefined
+      if (entry.expires <= now) {
+        remove(entry)
+        return undefined
+      }
+      entry.score = decayedScore(entry.score, entry.lastUsed, now) + 1
+      entry.lastUsed = now
+      persist(entry)
+      return entry.sample
+    },
+    insert(key: string, sample: CachedPlanetarySample, now: number) {
+      const refresh = sample.partial || !sample.measurements.some(item => typeof item.decoded === 'number')
+      const storedSample = refresh ? sample : compactSample(sample)
+      const entry: CacheEntry = {
+        key,
+        sample: storedSample,
+        expires: refresh ? now + partialLifetime : Infinity,
+        bytes: estimateBytes(key, storedSample),
+        score: 1,
+        lastUsed: now,
+        persistent: !refresh,
+      }
+      const existing = completed.get(key)
+      if (existing) totalBytes -= existing.bytes
+      completed.set(key, entry)
+      totalBytes += entry.bytes
+      evictIfNeeded(now, key)
+      persist(entry)
+    },
+  }
+}
+
+async function consumePoint(active: Pending, signal: AbortSignal, onUnused: () => void) {
+  clearTimeout(active.abortTimer)
+  active.consumers++
+  let abort: () => void = () => {}
+  try {
+    return await new Promise<CachedPlanetarySample>((resolve, reject) => {
+      abort = () => reject(signal.reason)
+      signal.addEventListener('abort', abort, { once: true })
+      if (signal.aborted) abort()
+      void active.request.then(resolve, reject)
+    })
+  } finally {
+    signal.removeEventListener('abort', abort)
+    if (--active.consumers === 0) onUnused()
+  }
+}
+
+export function createPlanetaryPointCache(
+  load: LoadPoint,
+  lifetime: AbortSignal,
+  options: PlanetaryPointCacheOptions = {},
+) {
+  const storage = options.storage === undefined ? createIndexedDbStorage() : options.storage
+  const completed = createCompletedCache(options.maxBytes ?? DEFAULT_MAX_BYTES, storage)
+  const pending = new Map<string, Pending>()
+
+  let hydration = storage
+    ?.loadAll()
+    .then(completed.hydrate)
+    .catch(() => {})
+    .finally(() => {
+      hydration = undefined
+    })
+
+  function startPoint(key: string, point: PlanetaryCoordinates): Pending {
+    const controller = new AbortController()
+    const requestSignal = AbortSignal.any([controller.signal, lifetime])
+    const request = load(point.body, point.latitude, point.longitude, requestSignal)
+      .then(sample => {
+        requestSignal.throwIfAborted()
+        completed.insert(key, sample, Date.now())
+        return sample
+      })
+      .finally(() => {
+        const active = pending.get(key)
+        if (active?.controller === controller) {
+          clearTimeout(active.abortTimer)
+          pending.delete(key)
+        }
+      })
+    const entry = { request, controller, consumers: 0 }
+    pending.set(key, entry)
+    return entry
+  }
 
   return async (reference: PlanetaryCoordinates, signal: AbortSignal): Promise<CachedPlanetarySample> => {
     signal.throwIfAborted()
@@ -296,86 +328,16 @@ export function createPlanetaryPointCache(
     }
     const point = canonicalPoint(reference)
     const key = pointKey(point)
-    const now = Date.now()
-    const cached = completed.get(key)
-    if (cached) {
-      if (cached.expires > now) {
-        cached.score = decayedScore(cached.score, cached.lastUsed, now) + 1
-        cached.lastUsed = now
-        if (cached.persistent && storage) {
-          void storage
-            .put({
-              key: cached.key,
-              sample: cached.sample,
-              bytes: cached.bytes,
-              score: cached.score,
-              lastUsed: cached.lastUsed,
-            })
-            .catch(() => {})
-        }
-        return cached.sample
-      }
-      completed.delete(key)
-      totalBytes -= cached.bytes
-    }
+    const cached = completed.get(key, Date.now())
+    if (cached) return cached
 
-    let entry = pending.get(key)
-    if (!entry) {
-      const controller = new AbortController()
-      const requestSignal = AbortSignal.any([controller.signal, lifetime])
-      const request = load(point.body, point.latitude, point.longitude, requestSignal)
-        .then(sample => {
-          requestSignal.throwIfAborted()
-          const savedAt = Date.now()
-          const refresh =
-            sample.partial || !sample.measurements.some(measurement => typeof measurement.decoded === 'number')
-          const storedSample = refresh ? sample : compactSample(sample)
-          const bytes = estimateBytes(key, storedSample)
-          insertEntry(
-            {
-              key,
-              sample: storedSample,
-              expires: refresh ? savedAt + partialLifetime : Infinity,
-              bytes,
-              score: 1,
-              lastUsed: savedAt,
-              persistent: !refresh,
-            },
-            savedAt,
-            !refresh,
-          )
-          return sample
-        })
-        .finally(() => {
-          const active = pending.get(key)
-          if (active?.controller === controller) {
-            clearTimeout(active.abortTimer)
-            pending.delete(key)
-          }
-        })
-      entry = { request, controller, consumers: 0 }
-      pending.set(key, entry)
-    }
-
-    const active = entry
-    clearTimeout(active.abortTimer)
-    active.consumers++
-    let abort: () => void = () => {}
-    try {
-      return await new Promise<CachedPlanetarySample>((resolve, reject) => {
-        abort = () => reject(signal.reason)
-        signal.addEventListener('abort', abort, { once: true })
-        if (signal.aborted) abort()
-        void active.request.then(resolve, reject)
-      })
-    } finally {
-      signal.removeEventListener('abort', abort)
-      if (--active.consumers === 0 && pending.get(key) === active) {
-        active.abortTimer = setTimeout(() => {
-          pending.delete(key)
-          active.controller.abort()
-        }, reuseWindow)
-      }
-    }
+    const active = pending.get(key) ?? startPoint(key, point)
+    return consumePoint(active, signal, () => {
+      if (pending.get(key) !== active) return
+      active.abortTimer = setTimeout(() => {
+        pending.delete(key)
+        active.controller.abort()
+      }, reuseWindow)
+    })
   }
 }

@@ -61,12 +61,7 @@ BODY_IDS = {"earth": 0, "moon": 1, "mars": 2}
 
 
 def ecv3_tile_key(kind: int, level: int, tx: int, ty: int) -> int:
-    return (
-        ((kind & 0xFF) << 24)
-        | ((level & 0xF) << 20)
-        | ((ty & 0x3FF) << 10)
-        | (tx & 0x3FF)
-    )
+    return ((kind & 0xFF) << 24) | ((level & 0xF) << 20) | ((ty & 0x3FF) << 10) | (tx & 0x3FF)
 
 
 def decode_ecv3_key(key: int) -> tuple[int, int, int, int]:
@@ -166,29 +161,14 @@ def fast_ssim_luma(a_u8: np.ndarray, b_u8: np.ndarray) -> float:
     bl = to_luma(b_u8)
     h, w = al.shape
     h8, w8 = (h // 8) * 8, (w // 8) * 8
-    ab = (
-        al[:h8, :w8]
-        .reshape(h8 // 8, 8, w8 // 8, 8)
-        .transpose(0, 2, 1, 3)
-        .reshape(-1, 64)
-    )
-    bb = (
-        bl[:h8, :w8]
-        .reshape(h8 // 8, 8, w8 // 8, 8)
-        .transpose(0, 2, 1, 3)
-        .reshape(-1, 64)
-    )
+    ab = al[:h8, :w8].reshape(h8 // 8, 8, w8 // 8, 8).transpose(0, 2, 1, 3).reshape(-1, 64)
+    bb = bl[:h8, :w8].reshape(h8 // 8, 8, w8 // 8, 8).transpose(0, 2, 1, 3).reshape(-1, 64)
     mu_a, mu_b = ab.mean(axis=1), bb.mean(axis=1)
     va = ((ab - mu_a[:, None]) ** 2).mean(axis=1)
     vb = ((bb - mu_b[:, None]) ** 2).mean(axis=1)
     cov = ((ab - mu_a[:, None]) * (bb - mu_b[:, None])).mean(axis=1)
     c1, c2 = (0.01 * 255.0) ** 2, (0.03 * 255.0) ** 2
-    return float(
-        np.mean(
-            ((2 * mu_a * mu_b + c1) * (2 * cov + c2))
-            / ((mu_a**2 + mu_b**2 + c1) * (va + vb + c2))
-        )
-    )
+    return float(np.mean(((2 * mu_a * mu_b + c1) * (2 * cov + c2)) / ((mu_a**2 + mu_b**2 + c1) * (va + vb + c2))))
 
 
 def measure_grain_amp(raw: np.ndarray, dn: np.ndarray) -> float:
@@ -248,9 +228,7 @@ def encode_visual_tile_ecv32(
         # Only prune if alpha (if present) also matches parent cleanly
         can_prune = allow_prune and (eff_rms < 2.4 and eff_p95 < 6.5)
         if can_prune and mode == "RGBA":
-            adiff = np.abs(
-                t_in[:, :, 3].astype(np.float32) - up_in[:, :, 3].astype(np.float32)
-            )
+            adiff = np.abs(t_in[:, :, 3].astype(np.float32) - up_in[:, :, 3].astype(np.float32))
             if float(adiff.max()) > 12.0:
                 can_prune = False
         if can_prune:
@@ -261,9 +239,7 @@ def encode_visual_tile_ecv32(
 
     def enc_once(qv: int) -> tuple[bytes, np.ndarray]:
         buf = io.BytesIO()
-        Image.fromarray(tile, mode=mode).save(
-            buf, format="AVIF", quality=qv, speed=speed
-        )
+        Image.fromarray(tile, mode=mode).save(buf, format="AVIF", quality=qv, speed=speed)
         b = buf.getvalue()
         dec = np.asarray(Image.open(io.BytesIO(b)).convert(mode), dtype=np.uint8)
         return b, dec
@@ -299,16 +275,10 @@ def encode_height10_tile(
     Returns (avif_bytes, aux_u32_bounds, used_q) or None if pruned."""
     if allow_prune and up_parent_m is not None:
         # Slope-aware pruning: scale elevation residual threshold to pixel spacing (~0.85° RMS / 2.5° p95 slope)
-        diff = np.abs(
-            dem_m[GUTTER:-GUTTER, GUTTER:-GUTTER]
-            - up_parent_m[GUTTER:-GUTTER, GUTTER:-GUTTER]
-        )
+        diff = np.abs(dem_m[GUTTER:-GUTTER, GUTTER:-GUTTER] - up_parent_m[GUTTER:-GUTTER, GUTTER:-GUTTER])
         rms_thr = max(0.5, 0.015 * px_m)
         p95_thr = max(1.5, 0.045 * px_m)
-        if (
-            float(np.sqrt(np.mean(diff * diff))) < rms_thr
-            and float(np.percentile(diff, 95)) < p95_thr
-        ):
+        if float(np.sqrt(np.mean(diff * diff))) < rms_thr and float(np.percentile(diff, 95)) < p95_thr:
             return None
 
     lo = float(dem_m.min())
@@ -389,12 +359,7 @@ def write_ecv3_pack(
     index_buf = bytearray()
     cur_off = data_offset
     for r in records:
-        meta = (
-            ((r.tpl_id & 0xFF) << 24)
-            | ((r.grain_u8 & 0xFF) << 16)
-            | ((r.quality & 0xFF) << 8)
-            | (r.flags & 0xFF)
-        )
+        meta = ((r.tpl_id & 0xFF) << 24) | ((r.grain_u8 & 0xFF) << 16) | ((r.quality & 0xFF) << 8) | (r.flags & 0xFF)
         index_buf += struct.pack("<IIIII", r.key, cur_off, len(r.obu), meta, r.aux)
         cur_off += len(r.obu)
 
@@ -429,8 +394,8 @@ def write_ecv3_pack(
 def verify_ecv3_pack(path: Path, sample_n: int = 8) -> dict:
     """Verify binary structure and decode sample tiles via template reassembly."""
     data = path.read_bytes()
-    magic, ver, body_id, pack_id, ts, gut, bc, br, lc, tpl_cnt, tile_cnt, _ = (
-        struct.unpack_from("<4sIHHHHHHHHII", data, 0)
+    magic, ver, body_id, pack_id, ts, gut, bc, br, lc, tpl_cnt, tile_cnt, _ = struct.unpack_from(
+        "<4sIHHHHHHHHII", data, 0
     )
     assert magic == ECV3_MAGIC and ver == ECV3_VERSION, f"Bad header {magic!r} v{ver}"
     pos = 32
@@ -451,7 +416,7 @@ def verify_ecv3_pack(path: Path, sample_n: int = 8) -> dict:
     # Decode up to sample_n evenly-spaced tiles across all templates present
     step = max(1, len(entries) // max(sample_n, 1))
     decoded_ok = 0
-    for key, off, ln, meta, aux in entries[::step][:sample_n]:
+    for _key, off, ln, meta, _aux in entries[::step][:sample_n]:
         tid = (meta >> 24) & 0xFF
         tbytes, ioff, moff = tpls[tid]
         obu = data[off : off + ln]
