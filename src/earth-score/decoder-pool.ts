@@ -97,8 +97,9 @@ export function createDecoderPool(count: number, signal: AbortSignal) {
       if (!idle) break
       start(idle)
     }
-    if (!slots.length && !fallbackJob && pending.length) {
-      const job = pending.shift()!
+    if (!slots.length && !fallbackJob) {
+      const job = pending.shift()
+      if (!job) return
       fallbackJob = job
       // Let the browser update the UI between chunks when workers cannot start.
       setTimeout(() => {

@@ -65,8 +65,9 @@ test('Earth quadtree culls back hemisphere and refines mountain regions more tha
   const cam = { yaw: 0, pitch: 0, distance: 3.0, aspect: 1.6 }
   const mat = cameraMatrix(cam)
   const eye = cameraBasis(cam).eye
-  const oceanCount = oceanTree.selectPatches(out, mat, eye, 1440, 900, 1, 22)
-  const mountainCount = mountainTree.selectPatches(out, mat, eye, 1440, 900, 1, 22)
+  const view = { matrix: mat, eye, width: 1440, height: 900, morph: 1, activeRelief: 22 }
+  const oceanCount = oceanTree.selectPatches(out, view)
+  const mountainCount = mountainTree.selectPatches(out, view)
 
   assert.ok(oceanCount > 0 && oceanCount < 64, `expected coarse ocean patches, got ${oceanCount}`)
   assert.ok(
@@ -85,9 +86,23 @@ test('Cube-sphere quadtree culls far side and subdivides closer views', () => {
   const out = new Float32Array(MAX_PATCH_INSTANCES * CUBE_INSTANCE_FLOATS)
 
   const camFar = { yaw: 0, pitch: 0, distance: radiusKm * 6, aspect: 1.6, near: 100 }
-  const farCount = tree.selectPatches(out, cameraMatrix(camFar), cameraBasis(camFar).eye, 1440, 900, 3, 1)
+  const farCount = tree.selectPatches(out, {
+    matrix: cameraMatrix(camFar),
+    eyeKm: cameraBasis(camFar).eye,
+    width: 1440,
+    height: 900,
+    relief: 3,
+    reliefFade: 1,
+  })
   const camNear = { yaw: 0, pitch: 0, distance: radiusKm * 1.6, aspect: 1.6, near: 10 }
-  const nearCount = tree.selectPatches(out, cameraMatrix(camNear), cameraBasis(camNear).eye, 1440, 900, 3, 1)
+  const nearCount = tree.selectPatches(out, {
+    matrix: cameraMatrix(camNear),
+    eyeKm: cameraBasis(camNear).eye,
+    width: 1440,
+    height: 900,
+    relief: 3,
+    reliefFade: 1,
+  })
 
   assert.ok(farCount > 0 && farCount <= 32, `expected few patches far away, got ${farCount}`)
   assert.ok(nearCount > farCount, `expected near view (${nearCount}) to refine more than far view (${farCount})`)
@@ -98,7 +113,14 @@ test('Earth quadtree covers 100% of UV area even when hitting MAX_PATCH_INSTANCE
   const tree = EarthQuadtree.fromTerrain(rough)
   const out = new Float32Array(MAX_PATCH_INSTANCES * EARTH_INSTANCE_FLOATS)
   const cam = { yaw: 0, pitch: 0, distance: 3.6, aspect: 2.0 }
-  const count = tree.selectPatches(out, cameraMatrix(cam), cameraBasis(cam).eye, 8192, 4096, 0, 14)
+  const count = tree.selectPatches(out, {
+    matrix: cameraMatrix(cam),
+    eye: cameraBasis(cam).eye,
+    width: 8192,
+    height: 4096,
+    morph: 0,
+    activeRelief: 14,
+  })
 
   assert.ok(
     count >= MAX_PATCH_INSTANCES - 4 && count <= MAX_PATCH_INSTANCES,

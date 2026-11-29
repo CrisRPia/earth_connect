@@ -13,6 +13,8 @@ export type SavedEditorLayout = {
   activeGroup: number
 }
 
+type StoredGroup = { tabs?: (LayoutTab | null)[]; active?: LayoutTab | null; files?: string[] }
+
 function isLayoutTab(tab: unknown): tab is LayoutTab {
   return (
     typeof tab === 'string' ||
@@ -25,9 +27,7 @@ export function loadSavedEditorLayout(
 ): { snapshot: SavedEditorLayout; addPreview: boolean } | undefined {
   try {
     const saved = JSON.parse(localStorage.getItem(EDITOR_LAYOUT_KEY) ?? 'null') as
-      | (Omit<SavedEditorLayout, 'groups'> & {
-          groups: { tabs?: (LayoutTab | null)[]; active?: LayoutTab | null; files?: string[] }[]
-        })
+      | (Omit<SavedEditorLayout, 'groups'> & { groups: StoredGroup[] })
       | null
     if (
       saved &&
@@ -39,28 +39,31 @@ export function loadSavedEditorLayout(
     ) {
       if (
         saved.groups.every(
-          group => Array.isArray(group?.tabs) && group.tabs.every(tab => tab === null || isLayoutTab(tab)),
+          (group): group is StoredGroup & { tabs: (LayoutTab | null)[] } =>
+            Array.isArray(group?.tabs) && group.tabs.every(tab => tab === null || isLayoutTab(tab)),
         )
       ) {
-        const migrate = (tab: LayoutTab | null | undefined) => (tab === null ? { previewFileId: activeFileId } : tab)
         return {
           snapshot: {
             ...saved,
             groups: saved.groups.map(group => ({
-              tabs: group.tabs!.map(tab => migrate(tab)!),
-              active: migrate(group.active),
+              tabs: group.tabs.map(tab => tab ?? { previewFileId: activeFileId }),
+              active: group.active === null ? { previewFileId: activeFileId } : group.active,
             })),
           },
           addPreview: false,
         }
       }
       if (
-        saved.groups.every(group => Array.isArray(group?.files) && group.files.every(file => typeof file === 'string'))
+        saved.groups.every(
+          (group): group is StoredGroup & { files: string[] } =>
+            Array.isArray(group?.files) && group.files.every(file => typeof file === 'string'),
+        )
       ) {
         return {
           snapshot: {
             ...saved,
-            groups: saved.groups.map(group => ({ tabs: group.files!, active: group.active ?? undefined })),
+            groups: saved.groups.map(group => ({ tabs: group.files, active: group.active ?? undefined })),
           },
           addPreview: true,
         }

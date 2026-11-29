@@ -277,21 +277,23 @@ export type BayerAnchor = {
   z: number
 }
 
+function hasBayerLabel(star: ConstellationStar): star is ConstellationStar & { label: string } {
+  return Boolean(star.label)
+}
+
 export const BAYER_ANCHORS: readonly BayerAnchor[] = [
   ...CONSTELLATION_LETTERS.flatMap(letter =>
-    letter.stars
-      .filter(star => Boolean(star.label))
-      .map((star, idx) => ({
-        id: `${letter.id}-bayer-${idx}`,
-        label: star.label!,
-        x: star.x,
-        y: star.y,
-        z: star.z,
-      })),
+    letter.stars.filter(hasBayerLabel).map((star, idx) => ({
+      id: `${letter.id}-bayer-${idx}`,
+      label: star.label,
+      x: star.x,
+      y: star.y,
+      z: star.z,
+    })),
   ),
-  ...COMPANION_STARS.filter(star => Boolean(star.label)).map((star, idx) => ({
+  ...COMPANION_STARS.filter(hasBayerLabel).map((star, idx) => ({
     id: `comp-bayer-${idx}`,
-    label: star.label!,
+    label: star.label,
     x: star.x,
     y: star.y,
     z: star.z,

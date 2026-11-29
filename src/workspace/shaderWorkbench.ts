@@ -6,47 +6,25 @@ import {
   ICodeEditorService,
   IEditorGroupsService,
   IEditorService,
-  IExtensionService,
-  initialize,
   type EditorGroupLayout,
   type IEditorGroup,
 } from '@codingame/monaco-vscode-api'
 import { isCodeEditor } from '@codingame/monaco-vscode-api/vscode/vs/editor/browser/editorBrowser'
-import {
-  isIMenuItem,
-  MenuId,
-  MenuRegistry,
-} from '@codingame/monaco-vscode-api/vscode/vs/platform/actions/common/actions'
-import { ContextKeyExpr } from '@codingame/monaco-vscode-api/vscode/vs/platform/contextkey/common/contextkey'
-import { ConfigureEditorAction } from '@codingame/monaco-vscode-api/vscode/vs/workbench/browser/actions/layoutActions'
-import {
-  COPY_EDITOR_INTO_NEW_WINDOW_COMMAND_ID,
-  MOVE_EDITOR_INTO_NEW_WINDOW_COMMAND_ID,
-  REOPEN_WITH_COMMAND_ID,
-} from '@codingame/monaco-vscode-api/vscode/vs/workbench/browser/parts/editor/editorCommands'
 import { EditorCloseContext } from '@codingame/monaco-vscode-api/vscode/vs/workbench/common/editor'
-import getConfigurationServiceOverride from '@codingame/monaco-vscode-configuration-service-override'
-import getFilesServiceOverride, {
-  RegisteredFileSystemProvider,
-  RegisteredMemoryFile,
-  registerFileSystemOverlay,
-} from '@codingame/monaco-vscode-files-service-override'
-import getLanguagesServiceOverride from '@codingame/monaco-vscode-languages-service-override'
-import getModelServiceOverride from '@codingame/monaco-vscode-model-service-override'
-import getTextMateServiceOverride from '@codingame/monaco-vscode-textmate-service-override'
-import TextMateWorker from '@codingame/monaco-vscode-textmate-service-override/worker?worker'
-import getThemeServiceOverride from '@codingame/monaco-vscode-theme-service-override'
-import getViewsServiceOverride, { renderEditorPart } from '@codingame/monaco-vscode-views-service-override'
+import { RegisteredMemoryFile } from '@codingame/monaco-vscode-files-service-override'
+import { renderEditorPart } from '@codingame/monaco-vscode-views-service-override'
 import { editor, Uri } from 'monaco-editor'
-import EditorWorker from 'monaco-editor/esm/vs/editor/editor.worker.js?worker'
+import { settleBestEffort } from '../bestEffort.ts'
 import {
-  movePreviewHost,
-  registerShaderPreviewPane,
-  ShaderPreviewInput,
-  ShaderPreviewPane,
-} from './shaderPreviewEditor'
+  EDITOR_LAYOUT_KEY as layoutKey,
+  loadSavedEditorLayout,
+  type LayoutTab,
+  type SavedEditorLayout,
+} from './shaderLayout'
+import { movePreviewHost, ShaderPreviewInput, ShaderPreviewPane } from './shaderPreviewEditor'
 import type { ShaderFile } from './shaderProject'
-import { registerWgslTheme, wgslLanguageId, wgslThemeName } from './wgslTheme'
+import { initializeWorkbench, shaderFileProvider } from './shaderWorkbenchSetup.ts'
+import { wgslLanguageId } from './wgslTheme'
 import './shaderWorkbench.css'
 
 type WorkbenchCallbacks = {
@@ -69,86 +47,11 @@ type FileEntry = {
   model: editor.ITextModel
 }
 
-import {
-  EDITOR_LAYOUT_KEY as layoutKey,
-  loadSavedEditorLayout,
-  type LayoutTab,
-  type SavedEditorLayout,
-} from './shaderLayout'
-const provider = new RegisteredFileSystemProvider(false)
 const filesById = new Map<string, FileEntry>()
 const filesByResource = new Map<string, FileEntry>()
-let initialization: Promise<void> | undefined
 let currentMount: (() => void) | undefined
-let syncQueue = Promise.resolve()
+let syncQueue: Promise<void | undefined> = Promise.resolve()
 let layoutRestored = false
-
-function configureEditorMenus() {
-  // The embedded workbench has one text editor type and no Settings or auxiliary window UI.
-  const unsupported = new Set([
-    ConfigureEditorAction.ID,
-    REOPEN_WITH_COMMAND_ID,
-    MOVE_EDITOR_INTO_NEW_WINDOW_COMMAND_ID,
-    COPY_EDITOR_INTO_NEW_WINDOW_COMMAND_ID,
-  ])
-  for (const menu of [MenuId.EditorTitle, MenuId.EditorTitleContext]) {
-    for (const item of MenuRegistry.getMenuItems(menu)) {
-      if (isIMenuItem(item) && unsupported.has(item.command.id)) item.when = ContextKeyExpr.false()
-    }
-  }
-}
-
-function initializeWorkbench() {
-  if (initialization) return initialization
-  registerFileSystemOverlay(1, provider)
-  configureEditorMenus()
-  registerShaderPreviewPane()
-  const themeReady = registerWgslTheme()
-  window.MonacoEnvironment = {
-    getWorker: (_moduleId, label) => (label === 'TextMateWorker' ? new TextMateWorker() : new EditorWorker()),
-  }
-  initialization = initialize(
-    {
-      ...getFilesServiceOverride(),
-      ...getModelServiceOverride(),
-      ...getConfigurationServiceOverride(),
-      ...getLanguagesServiceOverride(),
-      ...getThemeServiceOverride(),
-      ...getTextMateServiceOverride(),
-      ...getViewsServiceOverride(undefined, undefined, false),
-    },
-    document.body,
-    {
-      configurationDefaults: {
-        'workbench.colorTheme': wgslThemeName,
-        'workbench.startupEditor': 'none',
-        'workbench.editor.enablePreview': false,
-        'workbench.editor.closeEmptyGroups': true,
-        'workbench.editor.restoreViewState': true,
-        'workbench.editor.tabSizing': 'shrink',
-        'workbench.editor.alwaysShowEditorActions': true,
-        'workbench.editor.dragToOpenWindow': false,
-        'workbench.editor.showIcons': false,
-        'workbench.tips.enabled': false,
-        'breadcrumbs.enabled': false,
-        'files.autoSave': 'onFocusChange',
-        'editor.minimap.enabled': false,
-        'editor.fontSize': 13,
-        'editor.wordWrap': 'on',
-        'editor.scrollBeyondLastLine': false,
-        'editor.lineNumbersMinChars': 3,
-        'editor.renderValidationDecorations': 'on',
-        'editor.tabSize': 2,
-        'editor.insertSpaces': true,
-      },
-    },
-  ).then(async () => {
-    await themeReady
-    const extensionService = await getService(IExtensionService)
-    await extensionService.whenInstalledExtensionsRegistered()
-  })
-  return initialization
-}
 
 type EditorLayout = Omit<SavedEditorLayout, 'layout'> & { layout: EditorGroupLayout }
 
@@ -167,7 +70,7 @@ export function getFileId(resource: Uri | undefined) {
 
 async function addFile(file: ShaderFile) {
   const resource = Uri.file(`/shader-project/${encodeURIComponent(file.id)}/${file.name}`)
-  const registration = provider.registerFile(new RegisteredMemoryFile(resource, file.source))
+  const registration = shaderFileProvider.registerFile(new RegisteredMemoryFile(resource, file.source))
   try {
     const reference = await editor.createModelReference(resource)
     if (!reference.object.isResolved()) {
@@ -457,7 +360,7 @@ class ShaderWorkbenchSession {
 
   private async sync(files: readonly ShaderFile[], openFileIds: readonly string[], activeFileId: string) {
     const pending = syncQueue.then(() => this.applyProject(files, openFileIds, activeFileId))
-    syncQueue = pending.catch(() => {})
+    syncQueue = settleBestEffort(pending)
     return pending
   }
 

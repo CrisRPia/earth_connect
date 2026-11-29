@@ -1,3 +1,4 @@
+import { settleBestEffort } from '../bestEffort.ts'
 import { loadEarthScore, type EarthScore, type EarthScoreOptions } from '../earth-score/index.ts'
 import { samplePoint } from '../earthIndexApi.ts'
 import { raceAbort } from '../shader-test/gpu.ts'
@@ -45,7 +46,7 @@ export function createEarthWorkspaceResources(acquireDevice = createSurfaceDevic
       void (async () => {
         while (next < items.length && !pointLifetime.aborted) {
           const point = items[next++]
-          await readPoint(point, pointLifetime).catch(() => {})
+          await settleBestEffort(readPoint(point, pointLifetime))
         }
       })()
     }
@@ -87,7 +88,7 @@ export function createEarthWorkspaceResources(acquireDevice = createSurfaceDevic
           publish(task) {
             // Dispatches share output buffers until the destination has copied them.
             const next = publication.then(task)
-            publication = next.catch(() => {})
+            publication = settleBestEffort(next)
             return next
           },
         }

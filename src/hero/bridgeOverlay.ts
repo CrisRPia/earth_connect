@@ -1,6 +1,11 @@
 import { FOV } from '../shader-test/geometry.ts'
 import { shaderModule } from '../shader-test/gpu.ts'
 import {
+  BRIDGE_TIMING_LAYOUT,
+  BRIDGE_UNIFORM_LAYOUT,
+  BRIDGE_VIEWPORT_LAYOUT,
+} from '../shader-test/wgslLayouts.generated.ts'
+import {
   add,
   dot,
   length,
@@ -114,6 +119,20 @@ export type BridgeEndpoints = {
   earthNormal: Vec3
 }
 
+export type BridgeOverlayFrame = {
+  width: number
+  height: number
+  ratio: number
+  timeSeconds: number
+  reducedMotion: boolean
+  opacity?: number
+  mirror?: boolean
+}
+
+const bridgeOffsets = BRIDGE_UNIFORM_LAYOUT.offsets
+const viewportOffsets = BRIDGE_VIEWPORT_LAYOUT.offsets
+const timingOffsets = BRIDGE_TIMING_LAYOUT.offsets
+
 const ARC_SEGMENTS = 96
 const ARC_FLOATS_PER_INSTANCE = 8
 const ANCHOR_INSTANCE_COUNT = 2
@@ -133,7 +152,7 @@ function cubicBezier(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, t: number): Vec3 {
 }
 
 export class BridgeOverlay {
-  private readonly uniformData = new Float32Array(16)
+  private readonly uniformData = new Float32Array(BRIDGE_UNIFORM_LAYOUT.floatSize)
   private readonly uniformBuffer: GPUBuffer
   private readonly arcData = new Float32Array(ARC_SEGMENTS * ARC_FLOATS_PER_INSTANCE)
   private readonly arcBuffer: GPUBuffer
@@ -172,20 +191,10 @@ export class BridgeOverlay {
     return new BridgeOverlay(device, pipelines)
   }
 
-  draw(
-    pass: GPURenderPassEncoder,
-    frame: SolarFrame,
-    endpoints: BridgeEndpoints,
-    width: number,
-    height: number,
-    ratio: number,
-    timeSeconds: number,
-    reducedMotion: boolean,
-    opacity = 1,
-    mirror = false,
-  ) {
+  draw(pass: GPURenderPassEncoder, frame: SolarFrame, endpoints: BridgeEndpoints, overlayFrame: BridgeOverlayFrame) {
+    const { ratio, opacity = 1, mirror = false } = overlayFrame
     if (this.destroyed || opacity <= 0.001) return
-    this.uploadUniforms(frame, width, height, ratio, timeSeconds, reducedMotion, opacity, mirror)
+    this.uploadUniforms(frame, overlayFrame)
     this.uploadArc(frame, endpoints, mirror)
 
     const marsAnchor = relativeToEye(frame, add(endpoints.marsPoint, scale(endpoints.marsNormal, 26)))
@@ -205,31 +214,28 @@ export class BridgeOverlay {
     pass.draw(6, ANCHOR_INSTANCE_COUNT)
   }
 
-  private uploadUniforms(
-    frame: SolarFrame,
-    width: number,
-    height: number,
-    ratio: number,
-    timeSeconds: number,
-    reducedMotion: boolean,
-    opacity: number,
-    mirror: boolean,
-  ) {
+  private uploadUniforms(frame: SolarFrame, overlayFrame: BridgeOverlayFrame) {
+    const { width, height, ratio, timeSeconds, reducedMotion, opacity = 1, mirror = false } = overlayFrame
+    const out = this.uniformData
+    const { viewport, timing, marsColor, earthColor, arcHalfWidthPx } = bridgeOffsets
     const tanY = Math.tan(FOV / 2)
-    const tanX = tanY * frame.aspect
-    const halfWidthPx = 5.5 * ratio
-    this.uniformData.set([width, height, tanX, tanY], 0)
-    this.uniformData.set([frame.near, timeSeconds, reducedMotion ? 1 : 0, opacity], 4)
-    if (mirror) {
-      // Cool lunar silver-ivory at Moon origin -> luminous Magma gold-coral at Earth peak.
-      this.uniformData.set([1.06, 1.14, 1.34, halfWidthPx], 8)
-      this.uniformData.set([1.55, 0.64, 0.36, 0], 12)
-    } else {
-      // Warm Martian amber-ivory at origin -> luminous Magma gold-coral at Earth peak.
-      this.uniformData.set([1.28, 0.72, 0.44, halfWidthPx], 8)
-      this.uniformData.set([1.55, 0.62, 0.36, 0], 12)
-    }
-    this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformData)
+    out[viewport + viewportOffsets.sizePx] = width
+    out[viewport + viewportOffsets.sizePx + 1] = height
+    out[viewport + viewportOffsets.tanFov] = tanY * frame.aspect
+    out[viewport + viewportOffsets.tanFov + 1] = tanY
+    out[timing + timingOffsets.near] = frame.near
+    out[timing + timingOffsets.timeSeconds] = timeSeconds
+    out[timing + timingOffsets.reducedMotion] = reducedMotion ? 1 : 0
+    out[timing + timingOffsets.opacity] = opacity
+    // Cool lunar silver or warm Martian amber at the origin, with gold-coral at the Earth peak.
+    out[marsColor] = mirror ? 1.06 : 1.28
+    out[marsColor + 1] = mirror ? 1.14 : 0.72
+    out[marsColor + 2] = mirror ? 1.34 : 0.44
+    out[arcHalfWidthPx] = 5.5 * ratio
+    out[earthColor] = 1.55
+    out[earthColor + 1] = mirror ? 0.64 : 0.62
+    out[earthColor + 2] = 0.36
+    this.device.queue.writeBuffer(this.uniformBuffer, 0, out)
   }
 
   private uploadArc(frame: SolarFrame, endpoints: BridgeEndpoints, mirror: boolean) {

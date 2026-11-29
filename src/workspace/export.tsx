@@ -17,7 +17,9 @@ async function openWorkspace(assets: WorkspaceAssets, onReady: () => void) {
   return <SharedSkyWorkspace assets={assets} initialProject={initialProject} onReady={onReady} />
 }
 
-createRoot(document.getElementById('root')!).render(
+const root = document.getElementById('root')
+if (!root) throw new Error('Workspace root element is missing.')
+createRoot(root).render(
   <StrictMode>
     <WorkspaceStartup open={openWorkspace} embedded={WORKSPACE_OFFLINE ? embeddedWorkspaceAssets : undefined} />
   </StrictMode>,

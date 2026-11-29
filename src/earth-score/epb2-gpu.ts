@@ -600,6 +600,18 @@ export class Epb2GpuUnpacker {
     }
 
     this.ensureScratch(payloadBytes, scratchBytes, totalBlocks, numGroups)
+    const { srcBuffer, scratchBuffer, blockConfigsBuffer, blockWordCountsBuffer, blockOffsetsBuffer, groupSumsBuffer } =
+      this
+    if (
+      !srcBuffer ||
+      !scratchBuffer ||
+      !blockConfigsBuffer ||
+      !blockWordCountsBuffer ||
+      !blockOffsetsBuffer ||
+      !groupSumsBuffer
+    ) {
+      throw new Error('EPB2 scratch buffers were not allocated.')
+    }
 
     const params = new Uint32Array(20)
     params[0] = rows
@@ -616,19 +628,19 @@ export class Epb2GpuUnpacker {
 
     const device = this.device
     device.queue.writeBuffer(this.paramsBuffer, 0, params)
-    device.queue.writeBuffer(this.srcBuffer!, 0, epb2Buffer, 0, payloadBytes)
+    device.queue.writeBuffer(srcBuffer, 0, epb2Buffer, 0, payloadBytes)
 
     const bindGroup = device.createBindGroup({
       label: 'EPB2 unpack bind group',
       layout: this.pipelines.layout,
       entries: [
         { binding: 0, resource: { buffer: this.paramsBuffer } },
-        { binding: 1, resource: { buffer: this.srcBuffer! } },
-        { binding: 2, resource: { buffer: this.scratchBuffer! } },
-        { binding: 3, resource: { buffer: this.blockConfigsBuffer! } },
-        { binding: 4, resource: { buffer: this.blockWordCountsBuffer! } },
-        { binding: 5, resource: { buffer: this.blockOffsetsBuffer! } },
-        { binding: 6, resource: { buffer: this.groupSumsBuffer! } },
+        { binding: 1, resource: { buffer: srcBuffer } },
+        { binding: 2, resource: { buffer: scratchBuffer } },
+        { binding: 3, resource: { buffer: blockConfigsBuffer } },
+        { binding: 4, resource: { buffer: blockWordCountsBuffer } },
+        { binding: 5, resource: { buffer: blockOffsetsBuffer } },
+        { binding: 6, resource: { buffer: groupSumsBuffer } },
         { binding: 7, resource: { buffer: outEpb1 } },
       ],
     })

@@ -1,5 +1,6 @@
 import type { DBSchema, IDBPDatabase } from 'idb'
 import * as v from 'valibot'
+import { settleBestEffort } from '../bestEffort.ts'
 import { raceAbort } from '../shader-test/gpu.ts'
 import { openWorkspaceDatabase } from './openWorkspaceDatabase.ts'
 import { workspaceAssets, type WorkspaceAssets } from './workspaceAssets.ts'
@@ -188,7 +189,7 @@ async function downloadBytes(asset: Asset, signal: AbortSignal, count: (bytes: n
     }
     if (received !== asset.bytes) throw new Error(`Incomplete download for ${asset.key}.`)
   } finally {
-    await reader.cancel().catch(() => undefined)
+    await settleBestEffort(reader.cancel())
     reader.releaseLock()
   }
   lifetime.throwIfAborted()
@@ -246,9 +247,9 @@ function releaseSource(release: Release, lifetime: AbortSignal) {
     let pending = localDevUrlCache.get(path)
     if (!pending) {
       const url = `${import.meta.env.BASE_URL}${path}`
-      pending = fetch(url, { method: 'HEAD', cache: 'no-store' })
-        .then(res => (res.ok ? url : undefined))
-        .catch(() => undefined)
+      pending = settleBestEffort(
+        fetch(url, { method: 'HEAD', cache: 'no-store' }).then(res => (res.ok ? url : undefined)),
+      )
       localDevUrlCache.set(path, pending)
     }
     return raceAbort(pending, signal)
@@ -265,9 +266,9 @@ function releaseSource(release: Release, lifetime: AbortSignal) {
         }
       }
       const slot = slots.get(path)
-      if (!slot) throw new Error(`Workspace data is missing ${path}.`)
-      if (slot.blob) return slot.blob
-      return raceAbort(slot.pending!, combined)
+      if (slot?.blob) return slot.blob
+      if (!slot?.pending) throw new Error(`Workspace data is missing ${path}.`)
+      return raceAbort(slot.pending, combined)
     },
     localDevUrlCache
       ? (path, signal) => resolveLocalDevTextureUrl(path, AbortSignal.any([signal, lifetime]))
@@ -286,7 +287,8 @@ function releaseSource(release: Release, lifetime: AbortSignal) {
     async publish(path: string, blob: Blob) {
       if (path === scorePath) await validateScoreManifest(blob, worldFiles)
       lifetime.throwIfAborted()
-      const slot = slots.get(path)!
+      const slot = slots.get(path)
+      if (!slot) throw new Error(`Workspace data is missing ${path}.`)
       slot.blob = blob
       slot.resolve?.(blob)
       slot.pending = undefined
@@ -461,7 +463,13 @@ async function trySavedRelease(
   onAssets?.(source.assets)
   progress({ downloaded: 0, total: 0, fallback: false })
   try {
-    await Promise.all(entries.map(([path]) => source.publish(path, existing.get(path)!)))
+    await Promise.all(
+      entries.map(async ([path]) => {
+        const blob = existing.get(path)
+        if (!blob) throw new Error(`Saved workspace data is missing ${path}.`)
+        await source.publish(path, blob)
+      }),
+    )
     signal.throwIfAborted()
     void revalidateInBackground(saved)
     return { assets: source.assets, saved: true, downloadedBytes: 0 }

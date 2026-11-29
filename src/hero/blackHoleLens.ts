@@ -1,10 +1,18 @@
 import { joinWgsl, shaderModule } from '../shader-test/gpu.ts'
 import fullscreenWgsl from '../shader-test/shaders/fullscreen.wgsl?raw'
+import {
+  BLACK_HOLE_UNIFORM_LAYOUT,
+  HOLE_GEOMETRY_LAYOUT,
+  LENS_PARAMS_LAYOUT,
+} from '../shader-test/wgslLayouts.generated.ts'
 import blackHoleWgsl from './blackHole.wgsl?raw'
 import { smoothstep } from './constellationData.ts'
 import noiseWgsl from './noise.wgsl?raw'
 
 const blackHoleShader = joinWgsl(fullscreenWgsl, noiseWgsl, blackHoleWgsl)
+const blackHoleOffsets = BLACK_HOLE_UNIFORM_LAYOUT.offsets
+const holeOffsets = HOLE_GEOMETRY_LAYOUT.offsets
+const lensOffsets = LENS_PARAMS_LAYOUT.offsets
 
 export type BlackHoleGeometry = {
   /** Horizontal center in normalized viewport UV (0..1). */
@@ -205,13 +213,10 @@ function getBlackHolePipeline(device: GPUDevice): Promise<BlackHolePipeline> {
 }
 
 export class BlackHoleLensPass {
-  private readonly uniformData = new Float32Array(12)
+  private readonly uniformData = new Float32Array(BLACK_HOLE_UNIFORM_LAYOUT.floatSize)
   private readonly uniformBuffer: GPUBuffer
   private readonly linearSampler: GPUSampler
-  private outputTexture: GPUTexture | null = null
-  private outputView: GPUTextureView | null = null
-  private outputW = 0
-  private outputH = 0
+  private output: { texture: GPUTexture; view: GPUTextureView; width: number; height: number } | null = null
   private boundSourceView: GPUTextureView | null = null
   private bindGroup: GPUBindGroup | null = null
   private destroyed = false
@@ -239,19 +244,21 @@ export class BlackHoleLensPass {
     return new BlackHoleLensPass(device, gpu)
   }
 
-  private ensureOutput(sceneView: GPUTextureView, width: number, height: number) {
-    if (!this.outputTexture || this.outputW !== width || this.outputH !== height) {
-      this.outputTexture?.destroy()
-      this.outputTexture = this.device.createTexture({
+  private ensureOutput(width: number, height: number) {
+    if (!this.output || this.output.width !== width || this.output.height !== height) {
+      this.output?.texture.destroy()
+      const texture = this.device.createTexture({
         label: 'Hero black hole lensed HDR scene',
         size: [width, height],
         format: 'rgba16float',
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
       })
-      this.outputView = this.outputTexture.createView()
-      this.outputW = width
-      this.outputH = height
+      this.output = { texture, view: texture.createView(), width, height }
     }
+    return this.output.view
+  }
+
+  private getBindGroup(sceneView: GPUTextureView) {
     if (!this.bindGroup || this.boundSourceView !== sceneView) {
       this.bindGroup = this.device.createBindGroup({
         layout: this.gpu.layout,
@@ -263,6 +270,7 @@ export class BlackHoleLensPass {
       })
       this.boundSourceView = sceneView
     }
+    return this.bindGroup
   }
 
   apply(
@@ -275,28 +283,37 @@ export class BlackHoleLensPass {
   ): GPUTextureView | null {
     if (this.destroyed || width < 2 || height < 2) return null
     if (geom.scroll <= 0.0005 && geom.lensStrength <= 0.0005 && geom.ringIntensity <= 0.0005) return null
-    this.ensureOutput(sceneView, width, height)
+    const outputView = this.ensureOutput(width, height)
+    const bindGroup = this.getBindGroup(sceneView)
 
-    this.uniformData.set([geom.cx, geom.cy, geom.rh, geom.aspect], 0)
-    this.uniformData.set([timeSeconds, geom.scroll, geom.lensStrength, geom.ringIntensity], 4)
-    this.uniformData.set([height, 0, 0, 0], 8)
-    this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformData)
+    const out = this.uniformData
+    const { hole, params, viewportHeightPx } = blackHoleOffsets
+    out[hole + holeOffsets.center] = geom.cx
+    out[hole + holeOffsets.center + 1] = geom.cy
+    out[hole + holeOffsets.rh] = geom.rh
+    out[hole + holeOffsets.aspect] = geom.aspect
+    out[params + lensOffsets.timeSeconds] = timeSeconds
+    out[params + lensOffsets.scrollProgress] = geom.scroll
+    out[params + lensOffsets.lensStrength] = geom.lensStrength
+    out[params + lensOffsets.ringIntensity] = geom.ringIntensity
+    out[viewportHeightPx] = height
+    this.device.queue.writeBuffer(this.uniformBuffer, 0, out)
 
     const pass = encoder.beginRenderPass({
       label: 'Hero black hole gravitational lens',
-      colorAttachments: [{ view: this.outputView!, loadOp: 'clear', storeOp: 'store' }],
+      colorAttachments: [{ view: outputView, loadOp: 'clear', storeOp: 'store' }],
     })
     pass.setPipeline(this.gpu.pipeline)
-    pass.setBindGroup(0, this.bindGroup!)
+    pass.setBindGroup(0, bindGroup)
     pass.draw(3)
     pass.end()
-    return this.outputView
+    return outputView
   }
 
   destroy() {
     if (this.destroyed) return
     this.destroyed = true
-    this.outputTexture?.destroy()
+    this.output?.texture.destroy()
     this.uniformBuffer.destroy()
   }
 }

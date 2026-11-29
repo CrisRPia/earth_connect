@@ -8,11 +8,22 @@ import {
   type Ecv3BodyState,
   type Ecv3TileLoupe,
 } from '../shader-test/ecv3-tile-cache.ts'
+import type { Ecv3ViewCamera } from '../shader-test/ecv3TileScheduler.ts'
 import { intersectUnitSphere, VIRTUAL_TILE_SIZE, type TileVec3 } from '../shader-test/virtual-tiles.ts'
 import { PLANET_TERRAIN_SETTINGS } from './planetTerrainMesh.ts'
 import { bodyRadius } from './solarSystem.ts'
 
 export type PlanetTileBody = 'moon' | 'mars'
+
+export type PlanetTileView = {
+  eye: TileVec3
+  right: TileVec3
+  up: TileVec3
+  back: TileVec3
+  aspect: number
+  physicalMetresPerPixel: number
+  loupe?: Ecv3TileLoupe | null
+}
 
 export const PLANET_TILE_PAIRS = 48
 const PLANET_TILE_PAIRS_BC7 = 96
@@ -29,6 +40,16 @@ const LEVEL_COUNT = 5 // L0 (24x12) .. L4 (384x192)
 export class PlanetTileCache extends Ecv3TileCacheBase<PlanetTileBody> {
   readonly pairCapacity: number
   private bc7Encoder: Bc7TileEncoder | null = null
+  private readonly viewCamera: Ecv3ViewCamera = {
+    eye: [0, 0, 0],
+    right: [1, 0, 0],
+    up: [0, 1, 0],
+    back: [0, 0, 1],
+    aspect: 1,
+    intersect: intersectUnitSphere,
+    morph: 1,
+    planetary: true,
+  }
   poolTexture: GPUTexture
 
   constructor(device: GPUDevice) {
@@ -124,28 +145,18 @@ export class PlanetTileCache extends Ecv3TileCacheBase<PlanetTileBody> {
   }
 
   protected uploadAlbedoSlot(slotIndex: number, bitmap: ImageBitmap) {
-    uploadEcv3TileLayer(
-      this.device,
-      this.bc7Encoder,
-      this.poolTexture,
-      slotIndex,
-      bitmap,
-      'ECV3 albedo mipmaps',
-      'ECV3 albedo BC7 upload',
-    )
+    uploadEcv3TileLayer(this.device, this.bc7Encoder, this.poolTexture, slotIndex, bitmap, {
+      mipLabel: 'ECV3 albedo mipmaps',
+      bc7Label: 'ECV3 albedo BC7 upload',
+    })
   }
 
   protected uploadNormalSlot(slotIndex: number, encoder: GPUCommandEncoder, normalSrc: GPUTexture) {
-    uploadEcv3TileLayer(
-      this.device,
-      this.bc7Encoder,
-      this.poolTexture,
-      slotIndex + this.pairCapacity,
-      normalSrc,
-      'ECV3 normal mipmaps',
-      'ECV3 normal BC7 upload',
+    uploadEcv3TileLayer(this.device, this.bc7Encoder, this.poolTexture, slotIndex + this.pairCapacity, normalSrc, {
+      mipLabel: 'ECV3 normal mipmaps',
+      bc7Label: 'ECV3 normal BC7 upload',
       encoder,
-    )
+    })
   }
 
   /**
@@ -154,25 +165,15 @@ export class PlanetTileCache extends Ecv3TileCacheBase<PlanetTileBody> {
    * AVIF albedo + 10-bit height-derived normal tiles across L0..L4 with full-depth
    * settled zoom-cone prefetching.
    */
-  updateView(
-    body: PlanetTileBody,
-    eyeUnit: TileVec3,
-    right: TileVec3,
-    up: TileVec3,
-    back: TileVec3,
-    aspect: number,
-    radiusMetres: number,
-    physicalMetresPerPixel: number,
-    loupe?: Ecv3TileLoupe | null,
-  ) {
+  updateView(body: PlanetTileBody, view: PlanetTileView, radiusMetres: number) {
     if (!this.packsAttached || this.destroyed) return
-    this.updateTileView(
-      body,
-      { eye: eyeUnit, right, up, back, aspect, intersect: intersectUnitSphere, morph: 1, planetary: true },
-      radiusMetres,
-      physicalMetresPerPixel,
-      loupe,
-    )
+    const camera = this.viewCamera
+    camera.eye = view.eye
+    camera.right = view.right
+    camera.up = view.up
+    camera.back = view.back
+    camera.aspect = view.aspect
+    this.updateTileView(body, camera, radiusMetres, view.physicalMetresPerPixel, view.loupe)
   }
 
   destroy() {

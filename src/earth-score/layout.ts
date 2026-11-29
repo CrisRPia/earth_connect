@@ -106,7 +106,8 @@ export function createLayout(manifest: ScoreManifest) {
   function locate(address: number): ScoreAddress | null {
     if (!Number.isInteger(address) || address < 0 || address >= manifest.rows) return null
     // Chunks are in address order even if they were uploaded out of order.
-    const chunk = chunks.find(c => address < c.firstAddress + c.rows)!
+    const chunk = chunks.find(c => address < c.firstAddress + c.rows)
+    if (!chunk) return null
     const siteKey = manifest.sites[Math.floor(address / PIXELS_PER_SITE)]
     const pixel = address % PIXELS_PER_SITE
     const x = pixel % TILE_SIZE

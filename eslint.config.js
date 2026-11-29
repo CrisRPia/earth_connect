@@ -9,6 +9,9 @@ const structuralRules = {
   complexity: ['error', 18],
   'max-lines-per-function': ['error', { max: 110, skipBlankLines: true, skipComments: true }],
   'max-depth': ['error', 4],
+  'max-params': ['error', 6],
+  'no-empty': ['error', { allowEmptyCatch: false }],
+  'max-lines': ['error', { max: 650, skipBlankLines: true, skipComments: true }],
 }
 
 export default defineConfig([
@@ -27,7 +30,16 @@ export default defineConfig([
   },
   {
     files: ['src/**/*.{ts,tsx}'],
-    rules: structuralRules,
+    rules: {
+      ...structuralRules,
+      '@typescript-eslint/no-non-null-assertion': 'error',
+    },
+  },
+  {
+    files: ['src/**/*.generated.ts'],
+    rules: {
+      'max-lines': 'off',
+    },
   },
   {
     files: ['cdn/public/_worker.js'],

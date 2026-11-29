@@ -6,7 +6,7 @@ import { SolarScene } from '../workspace/solarScene.ts'
 import { scoreManifestUrl, type WorkspaceAssets } from '../workspace/workspaceAssets.ts'
 import { BlackHoleLensPass, computeBlackHoleGeometry, computeExitBlackHoleGeometry } from './blackHoleLens.ts'
 import type { BridgeHeroState } from './bridgeHeroScroll.ts'
-import { BridgeOverlay } from './bridgeOverlay.ts'
+import { BridgeOverlay, type BridgeOverlayFrame } from './bridgeOverlay.ts'
 import {
   bridgeEndpoints,
   buildBridgeBodies,
@@ -20,7 +20,12 @@ import {
   moonBridgeEndpoints,
   projectSkyBox,
 } from './bridgeScene.ts'
-import { ConstellationTitleOverlay, StardustCtaOverlay } from './constellationTitle.ts'
+import {
+  ConstellationTitleOverlay,
+  StardustCtaOverlay,
+  type TitleFrame,
+  type TitleStageRect,
+} from './constellationTitle.ts'
 
 type Coordinates = { latitude: number; longitude: number }
 
@@ -60,22 +65,16 @@ async function createOverlays(device: GPUDevice, devSignal: AbortSignal): Promis
   const title = results[1].status === 'fulfilled' ? results[1].value : undefined
   const cta = results[2].status === 'fulfilled' ? results[2].value : undefined
   const lens = results[3].status === 'fulfilled' ? results[3].value : undefined
+  if (bridge && title && cta && lens && !devSignal.aborted) return { bridge, title, cta, lens }
+
+  bridge?.destroy()
+  title?.destroy()
+  cta?.destroy()
+  lens?.destroy()
   const firstRejected = results.find(r => r.status === 'rejected')
-  if (firstRejected && firstRejected.status === 'rejected') {
-    bridge?.destroy()
-    title?.destroy()
-    cta?.destroy()
-    lens?.destroy()
-    throw firstRejected.reason
-  }
-  if (devSignal.aborted) {
-    bridge?.destroy()
-    title?.destroy()
-    cta?.destroy()
-    lens?.destroy()
-    devSignal.throwIfAborted()
-  }
-  return { bridge: bridge!, title: title!, cta: cta!, lens: lens! }
+  if (firstRejected) throw firstRejected.reason
+  devSignal.throwIfAborted()
+  throw new Error('Hero overlays unavailable')
 }
 
 type HeroLayout = {
@@ -84,6 +83,19 @@ type HeroLayout = {
   titleStageRef: { current: HTMLElement | null }
   ctaStageRef: { current: HTMLElement | null }
   exitCtaStageRef: { current: HTMLElement | null }
+}
+
+type HeroSceneCallbacks = {
+  onReady: () => void
+  setError: (error: string) => void
+}
+
+type HeroSceneOptions = HeroSceneCallbacks & {
+  canvas: HTMLCanvasElement
+  layout: HeroLayout
+  state: BridgeHeroState
+  assets: WorkspaceAssets
+  resources: EarthWorkspaceResources
 }
 
 type ExistingRenderer = { instance: SurfaceRenderer; device: GPUDevice }
@@ -123,7 +135,22 @@ class BridgeHeroScene {
   private restTitleBox: ReturnType<typeof layoutOffsetInSticky> = null
   private restCtaBox: ReturnType<typeof layoutOffsetInSticky> = null
   private restExitCtaBox: ReturnType<typeof layoutOffsetInSticky> = null
-  private cachedCanvasRect!: DOMRect
+  private readonly titleFrame: TitleFrame = {
+    canvasRect: { left: 0, top: 0, width: 0, height: 0 },
+    width: 0,
+    height: 0,
+    ratio: 1,
+    timeSeconds: 0,
+    reducedMotion: false,
+  }
+  private readonly titleStageRect: TitleStageRect = { leftPx: 0, topPx: 0, widthPx: 0, heightPx: 0 }
+  private readonly bridgeFrame: BridgeOverlayFrame = {
+    width: 0,
+    height: 0,
+    ratio: 1,
+    timeSeconds: 0,
+    reducedMotion: false,
+  }
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -131,8 +158,7 @@ class BridgeHeroScene {
     private readonly state: BridgeHeroState,
     private readonly assets: WorkspaceAssets,
     private readonly resources: EarthWorkspaceResources,
-    private readonly onReady: () => void,
-    private readonly setError: (error: string) => void,
+    private readonly callbacks: HeroSceneCallbacks,
   ) {
     this.currentAspect = Math.max(0.55, canvas.clientWidth / Math.max(1, canvas.clientHeight))
     this.currentBodies = buildBridgeBodies(this.currentAspect, this.earthTarget)
@@ -163,7 +189,7 @@ class BridgeHeroScene {
   private signalReady() {
     if (this.notifiedReady || this.signal.aborted) return
     this.notifiedReady = true
-    this.onReady()
+    this.callbacks.onReady()
   }
 
   private readonly onPointerMove = (event: PointerEvent) => {
@@ -186,7 +212,7 @@ class BridgeHeroScene {
     this.restTitleBox = layoutOffsetInSticky(this.layout.titleStageRef.current, this.layout.stickyRef.current)
     this.restCtaBox = layoutOffsetInSticky(this.layout.ctaStageRef.current, this.layout.stickyRef.current)
     this.restExitCtaBox = layoutOffsetInSticky(this.layout.exitCtaStageRef.current, this.layout.exitStickyRef.current)
-    this.cachedCanvasRect = this.canvas.getBoundingClientRect()
+    this.titleFrame.canvasRect = this.canvas.getBoundingClientRect()
   }
 
   private releaseHeroDeviceResources() {
@@ -215,7 +241,7 @@ class BridgeHeroScene {
       () => undefined,
       err => {
         if (!this.signal.aborted) {
-          this.setError(err.message)
+          this.callbacks.setError(err.message)
           this.signalReady()
         }
       },
@@ -302,13 +328,19 @@ class BridgeHeroScene {
     ratio: number,
     timeSeconds: number,
   ) {
-    const canvasRect = this.cachedCanvasRect
+    const titleFrame = this.titleFrame
+    const { canvasRect } = titleFrame
     if (canvasRect.width <= 1 || canvasRect.height <= 1) return
     const inExit = this.state.exitProgressRef.current > 0.001
     if (this.state.scrollProgressRef.current >= 0.96 && !inExit) return
     const scaleX = width / canvasRect.width
     const scaleY = height / canvasRect.height
-    const lensGeom = inExit
+    titleFrame.width = width
+    titleFrame.height = height
+    titleFrame.ratio = ratio
+    titleFrame.timeSeconds = timeSeconds
+    titleFrame.reducedMotion = this.reducedMotion.matches
+    titleFrame.blackHole = inExit
       ? computeExitBlackHoleGeometry(this.state.exitProgressRef.current, width / Math.max(1, height))
       : computeBlackHoleGeometry(this.state.scrollProgressRef.current, width / Math.max(1, height))
     const prepareSkyOverlay = (
@@ -320,23 +352,12 @@ class BridgeHeroScene {
       const skyBox = projectSkyBox(restBox, canvasRect.width, canvasRect.height, frame)
       if (!skyBox) return
       if (domEl) domEl.style.transform = `translate3d(${skyBox.dx.toFixed(2)}px, ${skyBox.dy.toFixed(2)}px, 0)`
-      target.prepare(
-        encoder,
-        {
-          leftPx: skyBox.left * scaleX,
-          topPx: skyBox.top * scaleY,
-          widthPx: skyBox.width * scaleX,
-          heightPx: skyBox.height * scaleY,
-        },
-        canvasRect,
-        width,
-        height,
-        ratio,
-        timeSeconds,
-        this.reducedMotion.matches,
-        1,
-        lensGeom,
-      )
+      const stageRect = this.titleStageRect
+      stageRect.leftPx = skyBox.left * scaleX
+      stageRect.topPx = skyBox.top * scaleY
+      stageRect.widthPx = skyBox.width * scaleX
+      stageRect.heightPx = skyBox.height * scaleY
+      target.prepare(encoder, stageRect, titleFrame)
     }
     if (inExit) {
       prepareSkyOverlay(this.ctaOverlay, this.restExitCtaBox, this.layout.exitCtaStageRef.current)
@@ -356,32 +377,25 @@ class BridgeHeroScene {
   ) {
     const inExit = this.state.exitProgressRef.current > 0.001
     if (this.state.scrollProgressRef.current >= 0.96 && !inExit) return
-    if (inExit) {
-      if (this.overlay && this.moonScoreReady) {
-        const moonLocal = this.renderer?.solarScene?.sourcePosition('moon', HERO_MOON_SITE)
-        const endpoints = moonBridgeEndpoints(this.currentExitBodies, this.moonEarthTarget, moonLocal)
-        this.overlay.draw(
-          pass,
-          frame,
-          endpoints,
-          width,
-          height,
-          ratio,
-          timeSeconds,
-          this.reducedMotion.matches,
-          1,
-          true,
-        )
-      }
-      this.ctaOverlay?.draw(pass)
-      return
+    if (this.overlay && (inExit ? this.moonScoreReady : this.scoreReady)) {
+      const solarScene = this.renderer?.solarScene
+      const endpoints = inExit
+        ? moonBridgeEndpoints(
+            this.currentExitBodies,
+            this.moonEarthTarget,
+            solarScene?.sourcePosition('moon', HERO_MOON_SITE),
+          )
+        : bridgeEndpoints(this.currentBodies, this.earthTarget, solarScene?.sourcePosition('mars', HERO_MARS_SITE))
+      const overlayFrame = this.bridgeFrame
+      overlayFrame.width = width
+      overlayFrame.height = height
+      overlayFrame.ratio = ratio
+      overlayFrame.timeSeconds = timeSeconds
+      overlayFrame.reducedMotion = this.reducedMotion.matches
+      overlayFrame.mirror = inExit
+      this.overlay.draw(pass, frame, endpoints, overlayFrame)
     }
-    if (this.overlay && this.scoreReady) {
-      const marsLocal = this.renderer?.solarScene?.sourcePosition('mars', HERO_MARS_SITE)
-      const endpoints = bridgeEndpoints(this.currentBodies, this.earthTarget, marsLocal)
-      this.overlay.draw(pass, frame, endpoints, width, height, ratio, timeSeconds, this.reducedMotion.matches, 1)
-    }
-    this.titleOverlay?.draw(pass)
+    if (!inExit) this.titleOverlay?.draw(pass)
     this.ctaOverlay?.draw(pass)
   }
 
@@ -611,7 +625,7 @@ class BridgeHeroScene {
       this.releaseBootResources(attempt)
       if (!devSignal.aborted) {
         console.error('Could not initialize hero scene:', cause)
-        this.setError(cause instanceof Error ? cause.message : String(cause))
+        this.callbacks.setError(cause instanceof Error ? cause.message : String(cause))
         this.renderer?.setPhase('live')
         this.signalReady()
       }
@@ -645,16 +659,8 @@ class BridgeHeroScene {
   }
 }
 
-export function bindBridgeHeroScene(
-  canvas: HTMLCanvasElement,
-  layout: HeroLayout,
-  state: BridgeHeroState,
-  assets: WorkspaceAssets,
-  resources: EarthWorkspaceResources,
-  onReady: () => void,
-  setError: (error: string) => void,
-) {
-  const scene = new BridgeHeroScene(canvas, layout, state, assets, resources, onReady, setError)
+export function bindBridgeHeroScene({ canvas, layout, state, assets, resources, onReady, setError }: HeroSceneOptions) {
+  const scene = new BridgeHeroScene(canvas, layout, state, assets, resources, { onReady, setError })
   scene.start()
   return () => scene.destroy()
 }

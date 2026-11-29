@@ -1,3 +1,4 @@
+import { ignoreRejection } from '../bestEffort.ts'
 import { endStartupSpan, type StartupPhase, startStartupSpan } from './startupTiming.ts'
 
 export type BootTier = 'critical' | 'background'
@@ -46,18 +47,19 @@ export class BootGraph {
     const tier: BootTier = spec.tier ?? 'critical'
     const phase: StartupPhase = spec.phase ?? this.defaultPhase
     const recordTiming = spec.recordTiming ?? tier === 'critical'
-    const deps = spec.after ?? []
-    for (const dep of deps) {
-      if (!this.tasks.has(dep)) {
+    const deps = (spec.after ?? []).map(dep => {
+      const task = this.tasks.get(dep)
+      if (!task) {
         throw new Error(`Boot task "${name}" depends on unregistered task "${dep}".`)
       }
-    }
+      return task.promise
+    })
 
     const promise = (async (): Promise<T> => {
       if (tier === 'background') await this.backgroundGate
       this.signal.throwIfAborted()
       if (deps.length > 0) {
-        await Promise.all(deps.map(dep => this.tasks.get(dep)!.promise))
+        await Promise.all(deps)
       }
       this.signal.throwIfAborted()
       const ctx: BootContext = {
@@ -86,7 +88,7 @@ export class BootGraph {
     })()
 
     // Avoid unhandled rejection noise when callers await `ready()` instead of individual tasks.
-    void promise.catch(() => undefined)
+    ignoreRejection(promise)
     this.tasks.set(name, { tier, promise })
     return promise
   }

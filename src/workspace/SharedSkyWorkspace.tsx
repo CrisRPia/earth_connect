@@ -15,6 +15,7 @@ import {
   type SetStateAction,
 } from 'react'
 import { createPortal } from 'react-dom'
+import { ignoreRejection } from '../bestEffort.ts'
 import { DEFAULT_SCORE_SHADER, SCORE_SHADER_PRELUDE } from '../earth-score/custom-shader.ts'
 import type { WgslDiagnostic } from './WgslEditor'
 import { helloWorldExample, helloWorldInitialView } from './helloWorldExample.ts'
@@ -475,8 +476,8 @@ function useWorkbenchReadiness(
       ...shaderFiles.filter(file => priority.has(file.id)),
       ...shaderFiles.filter(file => !file.closed && !priority.has(file.id)),
     ]
-    void import('./planetaryShaderAnalysis.ts')
-      .then(async ({ analyzePlanetaryShader, mentionsPlanetaryName }) => {
+    ignoreRejection(
+      import('./planetaryShaderAnalysis.ts').then(async ({ analyzePlanetaryShader, mentionsPlanetaryName }) => {
         for (const file of ordered) {
           if (signal.aborted) return
           const assembled = assembleShaderProject(selectShaderModule(shaderFiles, file.id)).source
@@ -489,8 +490,8 @@ function useWorkbenchReadiness(
             // Ignore incomplete edits or analysis errors during background prefetch.
           }
         }
-      })
-      .catch(() => {})
+      }),
+    )
     return () => controller.abort()
   }, [shaderFiles, activeFile, openPreviews, analyzerReady, resources])
   return { analyzerEnabled, onAnalyzerReady, onFallbackReady }

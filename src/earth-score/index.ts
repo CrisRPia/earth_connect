@@ -163,9 +163,7 @@ async function loadScoreChunks(
   chunks: readonly ChunkLayout[],
   resources: ScoreGpuResources,
   buffer: AllocateBuffer,
-  base: string,
-  loading: AbortSignal,
-  fetchAsset: (url: URL) => Promise<Response>,
+  { base, loading, fetchAsset }: { base: string; loading: AbortSignal; fetchAsset: (url: URL) => Promise<Response> },
 ) {
   const residents: ResidentChunk[] = []
   const queue = device.queue
@@ -308,8 +306,7 @@ function createShaderDispatcher(
   resources: ScoreGpuResources,
   residents: readonly ResidentChunk[],
   lifetime: ReturnType<typeof deviceLifetime>['state'],
-  buffer: AllocateBuffer,
-  releaseBuffer: (gpuBuffer: GPUBuffer) => void,
+  { buffer, releaseBuffer }: { buffer: AllocateBuffer; releaseBuffer: (gpuBuffer: GPUBuffer) => void },
 ) {
   const queue = device.queue
   let work: readonly ResidentChunk[] | undefined = residents
@@ -326,15 +323,12 @@ function createShaderDispatcher(
     signal?.throwIfAborted()
     const active = activeWork()
     const limits = device.limits
-    const hasPoints = Boolean(points?.samples.length)
-    if (
-      planetShaderBytes(points?.samples.length ?? 0) >
-      Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize)
-    ) {
+    const samples = points?.samples
+    if (planetShaderBytes(samples?.length ?? 0) > Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize)) {
       throw new Error('The planetary point data exceeds the device’s storage binding limit.')
     }
     const shader = prepareScoreShader(source, manifest, points)
-    const pointData = hasPoints ? packPlanetaryShaderPoints(points!.samples) : undefined
+    const pointData = samples?.length ? packPlanetaryShaderPoints(samples) : undefined
     const revision = ++shaderRevision
     function current() {
       signal?.throwIfAborted()
@@ -435,19 +429,17 @@ export async function loadEarthScore(
       checkedGpu(device, () => createScoreGpuResources(device, manifest, layout, buffer), 'Earth Score GPU setup'),
       loading,
     )
-    const residents = await loadScoreChunks(
-      device,
-      manifest,
-      layout.chunks,
-      resources,
-      buffer,
+    const residents = await loadScoreChunks(device, manifest, layout.chunks, resources, buffer, {
       base,
       loading,
       fetchAsset,
-    )
+    })
     loading.throwIfAborted()
 
-    const dispatcher = createShaderDispatcher(device, manifest, resources, residents, lifetime, buffer, releaseBuffer)
+    const dispatcher = createShaderDispatcher(device, manifest, resources, residents, lifetime, {
+      buffer,
+      releaseBuffer,
+    })
     return Object.freeze({
       fields,
       baseline: manifest.features,

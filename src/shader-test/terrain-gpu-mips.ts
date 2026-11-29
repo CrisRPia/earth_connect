@@ -2,17 +2,20 @@ import { joinWgsl, writeTextureChunkedAsync } from './gpu.ts'
 import fullscreenWgsl from './shaders/fullscreen.wgsl?raw'
 import terrainMipsWgsl from './shaders/terrain-mips.wgsl?raw'
 import type { Terrain } from './terrain.ts'
+import { MIP_PARAMS_LAYOUT, POLE_REDUCE_PARAMS_LAYOUT, UNPACK_PARAMS_LAYOUT } from './wgslLayouts.generated.ts'
 
 const terrainMipShader = joinWgsl(fullscreenWgsl, terrainMipsWgsl)
 
 type TerrainMipPipelines = {
   unpackRg32: GPURenderPipeline
-  downsampleRg32: GPURenderPipeline
-  downsampleRg8: GPURenderPipeline
-  reducePolesRg32: GPUComputePipeline
-  reducePolesRg8: GPUComputePipeline
-  closePolesRg32: GPURenderPipeline
-  closePolesRg8: GPURenderPipeline
+  rg32float: MipChainPipelines
+  rg8unorm: MipChainPipelines
+}
+
+type MipChainPipelines = {
+  downsample: GPURenderPipeline
+  reducePoles: GPUComputePipeline
+  closePoles: GPURenderPipeline
 }
 
 const pipelineCache = new WeakMap<GPUDevice, TerrainMipPipelines>()
@@ -30,20 +33,24 @@ function getTerrainMipPipelines(device: GPUDevice): TerrainMipPipelines {
       })
     cached = {
       unpackRg32: makeRender('Unpack terrain rg32float', 'unpackRg32Float', 'rg32float'),
-      downsampleRg32: makeRender('Downsample terrain rg32float', 'downsampleRg32Float', 'rg32float'),
-      downsampleRg8: makeRender('Downsample terrain rg8unorm', 'downsampleRg8Unorm', 'rg8unorm'),
-      reducePolesRg32: device.createComputePipeline({
-        label: 'Reduce terrain poles rg32float',
-        layout: 'auto',
-        compute: { module, entryPoint: 'reducePolesRg32Float' },
-      }),
-      reducePolesRg8: device.createComputePipeline({
-        label: 'Reduce terrain poles rg8unorm',
-        layout: 'auto',
-        compute: { module, entryPoint: 'reducePolesRg8Unorm' },
-      }),
-      closePolesRg32: makeRender('Close terrain poles rg32float', 'closePoleRow', 'rg32float'),
-      closePolesRg8: makeRender('Close terrain poles rg8unorm', 'closePoleRow', 'rg8unorm'),
+      rg32float: {
+        downsample: makeRender('Downsample terrain rg32float', 'downsampleRg32Float', 'rg32float'),
+        reducePoles: device.createComputePipeline({
+          label: 'Reduce terrain poles rg32float',
+          layout: 'auto',
+          compute: { module, entryPoint: 'reducePolesRg32Float' },
+        }),
+        closePoles: makeRender('Close terrain poles rg32float', 'closePoleRow', 'rg32float'),
+      },
+      rg8unorm: {
+        downsample: makeRender('Downsample terrain rg8unorm', 'downsampleRg8Unorm', 'rg8unorm'),
+        reducePoles: device.createComputePipeline({
+          label: 'Reduce terrain poles rg8unorm',
+          layout: 'auto',
+          compute: { module, entryPoint: 'reducePolesRg8Unorm' },
+        }),
+        closePoles: makeRender('Close terrain poles rg8unorm', 'closePoleRow', 'rg8unorm'),
+      },
     }
     pipelineCache.set(device, cached)
   }
@@ -79,13 +86,9 @@ function encodeMipChain(
   device: GPUDevice,
   encoder: GPUCommandEncoder,
   texture: GPUTexture,
-  width: number,
-  height: number,
-  mipLevelCount: number,
-  downsamplePipeline: GPURenderPipeline,
-  reducePolesPipeline: GPUComputePipeline,
-  closePolesPipeline: GPURenderPipeline,
+  { downsample, reducePoles, closePoles }: MipChainPipelines,
 ): GPUBuffer[] {
+  const { width, height, mipLevelCount } = texture
   const align = Math.max(256, device.limits.minUniformBufferOffsetAlignment)
   const mipSteps = Math.max(0, mipLevelCount - 1)
   const uniformBuf = device.createBuffer({
@@ -109,13 +112,13 @@ function encodeMipChain(
     const nextH = Math.max(1, h >> 1)
     dims.push({ srcW: w, srcH: h, dstW: nextW, dstH: nextH })
     const mipOff = ((mip - 1) * 2 * align) >> 2
-    uniformU32[mipOff] = w
-    uniformU32[mipOff + 1] = h
-    uniformU32[mipOff + 2] = nextW
-    uniformU32[mipOff + 3] = nextH
+    uniformU32[mipOff + MIP_PARAMS_LAYOUT.offsets.srcW] = w
+    uniformU32[mipOff + MIP_PARAMS_LAYOUT.offsets.srcH] = h
+    uniformU32[mipOff + MIP_PARAMS_LAYOUT.offsets.dstW] = nextW
+    uniformU32[mipOff + MIP_PARAMS_LAYOUT.offsets.dstH] = nextH
     const poleOff = (((mip - 1) * 2 + 1) * align) >> 2
-    uniformU32[poleOff] = nextW
-    uniformU32[poleOff + 1] = nextH
+    uniformU32[poleOff + POLE_REDUCE_PARAMS_LAYOUT.offsets.width] = nextW
+    uniformU32[poleOff + POLE_REDUCE_PARAMS_LAYOUT.offsets.height] = nextH
     w = nextW
     h = nextH
   }
@@ -129,43 +132,46 @@ function encodeMipChain(
     const dstView = texture.createView({ baseMipLevel: mip, mipLevelCount: 1 })
 
     const dsGroup = device.createBindGroup({
-      layout: downsamplePipeline.getBindGroupLayout(0),
+      layout: downsample.getBindGroupLayout(0),
       entries: [
         { binding: 2, resource: srcView },
-        { binding: 3, resource: { buffer: uniformBuf, offset: mipOffset, size: 16 } },
+        { binding: 3, resource: { buffer: uniformBuf, offset: mipOffset, size: MIP_PARAMS_LAYOUT.byteSize } },
       ],
     })
     const dsPass = encoder.beginRenderPass({
       colorAttachments: [{ view: dstView, loadOp: 'clear', storeOp: 'store' }],
     })
-    dsPass.setPipeline(downsamplePipeline)
+    dsPass.setPipeline(downsample)
     dsPass.setBindGroup(0, dsGroup)
     dsPass.draw(3)
     dsPass.end()
 
     if (dstW > 1) {
       const reduceGroup = device.createBindGroup({
-        layout: reducePolesPipeline.getBindGroupLayout(0),
+        layout: reducePoles.getBindGroupLayout(0),
         entries: [
           { binding: 2, resource: dstView },
-          { binding: 4, resource: { buffer: uniformBuf, offset: poleOffset, size: 16 } },
+          {
+            binding: 4,
+            resource: { buffer: uniformBuf, offset: poleOffset, size: POLE_REDUCE_PARAMS_LAYOUT.byteSize },
+          },
           { binding: 5, resource: { buffer: poleBuf } },
         ],
       })
       const cPass = encoder.beginComputePass()
-      cPass.setPipeline(reducePolesPipeline)
+      cPass.setPipeline(reducePoles)
       cPass.setBindGroup(0, reduceGroup)
       cPass.dispatchWorkgroups(dstH > 1 ? 2 : 1)
       cPass.end()
 
       const closeGroup = device.createBindGroup({
-        layout: closePolesPipeline.getBindGroupLayout(0),
+        layout: closePoles.getBindGroupLayout(0),
         entries: [{ binding: 6, resource: { buffer: poleBuf } }],
       })
       const pPass = encoder.beginRenderPass({
         colorAttachments: [{ view: dstView, loadOp: 'load', storeOp: 'store' }],
       })
-      pPass.setPipeline(closePolesPipeline)
+      pPass.setPipeline(closePoles)
       pPass.setBindGroup(0, closeGroup)
       pPass.setScissorRect(0, 0, dstW, 1)
       pPass.draw(3)
@@ -213,25 +219,31 @@ export async function buildRg32FloatTerrainTextureGpu(
       terrain.pixels.byteOffset,
       terrain.pixels.byteLength,
     )
-    await writeTextureChunkedAsync(device.queue, packedTex, 0, level0Bytes, width, height, 4, signal)
+    await writeTextureChunkedAsync(
+      device.queue,
+      { texture: packedTex, mipLevel: 0, width, height, bytesPerPixel: 4 },
+      level0Bytes,
+      { signal },
+    )
     signal?.throwIfAborted()
 
     const { northElev, northCoast, southElev, southCoast } = poleAverages(terrain)
     const unpackBuf = device.createBuffer({
       label: 'Terrain unpack params',
-      size: 32,
+      size: UNPACK_PARAMS_LAYOUT.byteSize,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     })
     tempBuffers.push(unpackBuf)
-    const unpackData = new ArrayBuffer(32)
+    const unpackData = new ArrayBuffer(UNPACK_PARAMS_LAYOUT.byteSize)
     const u32 = new Uint32Array(unpackData)
     const f32 = new Float32Array(unpackData)
-    u32[0] = width
-    u32[1] = height
-    f32[2] = northElev
-    f32[3] = northCoast
-    f32[4] = southElev
-    f32[5] = southCoast
+    const fields = UNPACK_PARAMS_LAYOUT.offsets
+    u32[fields.width] = width
+    u32[fields.height] = height
+    f32[fields.northElev] = northElev
+    f32[fields.northCoast] = northCoast
+    f32[fields.southElev] = southElev
+    f32[fields.southCoast] = southCoast
     device.queue.writeBuffer(unpackBuf, 0, unpackData)
 
     const encoder = device.createCommandEncoder({ label: 'Build rg32float terrain pyramid' })
@@ -252,19 +264,7 @@ export async function buildRg32FloatTerrainTextureGpu(
     unpackPass.draw(3)
     unpackPass.end()
 
-    tempBuffers.push(
-      ...encodeMipChain(
-        device,
-        encoder,
-        texture,
-        width,
-        height,
-        mipLevelCount,
-        pipelines.downsampleRg32,
-        pipelines.reducePolesRg32,
-        pipelines.closePolesRg32,
-      ),
-    )
+    tempBuffers.push(...encodeMipChain(device, encoder, texture, pipelines.rg32float))
     device.queue.submit([encoder.finish()])
     void device.queue.onSubmittedWorkDone().then(
       () => {
@@ -313,23 +313,16 @@ export async function buildRg8UnormTerrainTextureGpu(
       terrain.pixels.byteOffset,
       terrain.pixels.byteLength,
     )
-    await writeTextureChunkedAsync(device.queue, texture, 0, level0Bytes, width, height, 2, signal)
+    await writeTextureChunkedAsync(
+      device.queue,
+      { texture, mipLevel: 0, width, height, bytesPerPixel: 2 },
+      level0Bytes,
+      { signal },
+    )
     signal?.throwIfAborted()
 
     const encoder = device.createCommandEncoder({ label: `Build ${label} pyramid` })
-    tempBuffers.push(
-      ...encodeMipChain(
-        device,
-        encoder,
-        texture,
-        width,
-        height,
-        mipLevelCount,
-        pipelines.downsampleRg8,
-        pipelines.reducePolesRg8,
-        pipelines.closePolesRg8,
-      ),
-    )
+    tempBuffers.push(...encodeMipChain(device, encoder, texture, pipelines.rg8unorm))
     device.queue.submit([encoder.finish()])
     void device.queue.onSubmittedWorkDone().then(
       () => {

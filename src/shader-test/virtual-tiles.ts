@@ -85,28 +85,29 @@ export function paintTilePageTable<S extends { level: number; tx: number; ty: nu
   matches: (slot: S) => boolean = () => true,
 ) {
   data.fill(TILE_PAGE_EMPTY)
+  const rowBytes = pageWidth * 4
   // Paint coarser levels first so (r,g) holds finest resident tile and (b,a) holds coarser fallback.
   for (let level = 0; level < levelCount; level++) {
     const span = 1 << (levelCount - 1 - level)
     for (let slotIndex = 0; slotIndex < slots.length; slotIndex++) {
       const slot = slots[slotIndex]
       if (!slot || slot.level !== level || !matches(slot)) continue
-      paintTileSpan(data, pageWidth, slot.tx * span, slot.ty * span, span, slotIndex, level)
+      const start = slot.ty * span * rowBytes + slot.tx * span * 4
+      paintTileSpan(data, start, rowBytes, span, slotIndex, level)
     }
   }
 }
 
 function paintTileSpan(
   data: Uint8Array,
-  pageWidth: number,
-  x0: number,
-  y0: number,
+  start: number,
+  rowBytes: number,
   span: number,
   slotIndex: number,
   level: number,
 ) {
   for (let dy = 0; dy < span; dy++) {
-    const rowOff = ((y0 + dy) * pageWidth + x0) * 4
+    const rowOff = start + dy * rowBytes
     for (let dx = 0; dx < span; dx++) {
       const idx = rowOff + dx * 4
       if (data[idx + PAGE_FINEST_SLOT_OFFSET] < TILE_PAGE_EMPTY) {

@@ -1,3 +1,4 @@
+import { ignoreRejection } from './gpu.ts'
 import { GRID_WIDTH, PIXELS_PER_SITE } from './layout.ts'
 import {
   PLANET_NO_DATA,
@@ -467,7 +468,7 @@ export async function makeScorePipeline(
     module = device.createShaderModule({ label: 'Custom Earth score function', code: shader.code })
   } finally {
     validation = device.popErrorScope()
-    void validation.catch(() => {})
+    ignoreRejection(validation)
   }
   const info = module.getCompilationInfo()
   const pipeline = device

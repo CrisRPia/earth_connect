@@ -59,7 +59,9 @@ export function mentionsPlanetaryName(source: string) {
       if (first >= 0) break
       while (index < source.length && !lineBreak.test(source[index])) index++
     } else {
-      const char = String.fromCodePoint(source.codePointAt(index)!)
+      const codePoint = source.codePointAt(index)
+      if (codePoint === undefined) break
+      const char = String.fromCodePoint(codePoint)
       if ((identifier ? continueIdentifier : startIdentifier).test(char)) {
         identifier += char
       } else {

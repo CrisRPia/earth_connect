@@ -1,3 +1,4 @@
+import { ignoreRejection } from '../bestEffort.ts'
 import type { EarthScore } from '../earth-score/index.ts'
 import { checkedGpu } from '../earth-score/gpu.ts'
 import {
@@ -9,6 +10,7 @@ import {
 } from './computed-score-layout.ts'
 import { uploadBuffer } from './gpu.ts'
 import computedScoresWgsl from './shaders/computed-scores.wgsl?raw'
+import { BATCH_PARAMS_LAYOUT } from './wgslLayouts.generated.ts'
 import { MISSING, SIZE } from './world-grid.ts'
 
 export { computedScoreLayout, scoreMipCount }
@@ -85,14 +87,13 @@ function destroyScratch(scratch: Scratch) {
 }
 
 function getScratchPool(device: GPUDevice) {
-  let pool = scratchPools.get(device)
-  if (!pool) {
-    pool = []
-    scratchPools.set(device, pool)
-    void device.lost.then(() => {
-      for (const item of pool!.splice(0)) destroyScratch(item)
-    })
-  }
+  const cached = scratchPools.get(device)
+  if (cached) return cached
+  const pool: Scratch[] = []
+  scratchPools.set(device, pool)
+  void device.lost.then(() => {
+    for (const item of pool.splice(0)) destroyScratch(item)
+  })
   return pool
 }
 
@@ -167,7 +168,7 @@ function scorePipelines(device: GPUDevice) {
 }
 
 export function warmComputedScorePipelines(device: GPUDevice) {
-  void scorePipelines(device).catch(() => {})
+  ignoreRejection(scorePipelines(device))
 }
 
 function rowBytes(width: number) {
@@ -204,8 +205,10 @@ const lod0LayerBytes = lod0RowBytes * SIZE
 type ScoreBatchPlacement = { index: number; batch: Batch; packLayer: number }
 
 function prepareScoreBatches(device: GPUDevice, batches: Batch[], lod0Capacity: number) {
-  const stride = device.limits.minUniformBufferOffsetAlignment / 4
-  const offsets = new Uint32Array(stride * batches.length)
+  const alignment = device.limits.minUniformBufferOffsetAlignment
+  const stride = Math.ceil(BATCH_PARAMS_LAYOUT.byteSize / alignment) * alignment
+  const offsets = new Uint32Array((stride * batches.length) / Uint32Array.BYTES_PER_ELEMENT)
+  const fields = BATCH_PARAMS_LAYOUT.offsets
   // Group base-level batches into super-batches that share non-overlapping
   // slices of `pack`, so multiple chunks run concurrently in one pass.
   const superBatches: ScoreBatchPlacement[][] = []
@@ -217,7 +220,10 @@ function prepareScoreBatches(device: GPUDevice, batches: Batch[], lod0Capacity: 
       group = []
       usedLayers = 0
     }
-    offsets.set([batch.firstSite, batch.chunkTile, usedLayers], index * stride)
+    const offset = (index * stride) / Uint32Array.BYTES_PER_ELEMENT
+    offsets[offset + fields.firstSite] = batch.firstSite
+    offsets[offset + fields.firstChunkTile] = batch.chunkTile
+    offsets[offset + fields.packLayerOffset] = usedLayers
     group.push({ index, batch, packLayer: usedLayers })
     usedLayers += batch.layers
   }
@@ -250,7 +256,7 @@ function encodeBaseScores(
             { binding: 1, resource: { buffer: pack } },
             { binding: 2, resource: { buffer: histogram } },
             { binding: 3, resource: { buffer: peaks } },
-            { binding: 4, resource: { buffer: params, offset: index * stride * 4, size: 16 } },
+            { binding: 4, resource: { buffer: params, offset: index * stride, size: BATCH_PARAMS_LAYOUT.byteSize } },
           ],
         }),
       )
@@ -272,10 +278,8 @@ function encodeScoreMips(
   encoder: GPUCommandEncoder,
   mip: GPUComputePipeline,
   banks: readonly GPUTexture[],
-  pack: GPUBuffer,
-  packBytes: number,
-  bankSize: number,
-  sites: number,
+  { pack, packBytes }: Scratch,
+  { bankSize, sites }: { bankSize: number; sites: number },
 ) {
   const mipLayout = mip.getBindGroupLayout(0)
   // Build higher mip levels bank-wide instead of per chunk batch.
@@ -361,6 +365,7 @@ export async function prepareComputedScores(
     const errorFilters = ['internal', 'out-of-memory', 'validation'] as const
     for (const filter of errorFilters) device.pushErrorScope(filter)
     let staging: GPUBuffer
+    let map: ScoreTextures
     let gpuErrors: Promise<(GPUError | null)[]>
     try {
       const sites = earth.layout.sites.length
@@ -373,7 +378,7 @@ export async function prepareComputedScores(
       )
       const lod0Capacity = Math.max(1, Math.floor(packBytes / lod0LayerBytes))
       const reusable = target && scoreTexturesMatch(target, bankSize, bankCount, sites)
-      const map = (textures = reusable ? target : createScoreTextures(device, bankSize, bankCount, sites))
+      map = textures = reusable ? target : createScoreTextures(device, bankSize, bankCount, sites)
       ownedTextures = !reusable
       scratch = acquireScratch(device, packBytes, peakBytes)
       const { histogram, peaks, summary } = scratch
@@ -389,7 +394,7 @@ export async function prepareComputedScores(
       encoder.clearBuffer(histogram, 0, histogramBytes * histogramShards)
       encoder.clearBuffer(peaks, 0, peakBytes)
       encodeBaseScores(device, encoder, base, map.banks, scratch, preparedBatches)
-      encodeScoreMips(device, encoder, mip, map.banks, scratch.pack, packBytes, bankSize, sites)
+      encodeScoreMips(device, encoder, mip, map.banks, scratch, { bankSize, sites })
       const summarizePass = encoder.beginComputePass()
       summarizePass.setPipeline(summarize)
       summarizePass.setBindGroup(
@@ -411,9 +416,9 @@ export async function prepareComputedScores(
       staging = readback
     } finally {
       gpuErrors = Promise.all(errorFilters.map(() => device.popErrorScope()))
-      void gpuErrors.catch(() => {})
+      ignoreRejection(gpuErrors)
     }
-    const readback = readBuffer(staging, data => readScoreStatistics(data, textures!, bytes), signal)
+    const readback = readBuffer(staging, data => readScoreStatistics(data, map, bytes), signal)
     const [errors, result] = await Promise.all([gpuErrors, readback])
     const gpuError = errors.find(Boolean)
     if (gpuError) throw new Error(`Building the GPU score map: ${gpuError.message}`)

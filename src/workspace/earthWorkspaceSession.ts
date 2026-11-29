@@ -173,12 +173,11 @@ export class EarthWorkspaceSession implements Commands {
       )
       return {
         samples,
-        calls: calls.map(call => ({
-          body: call.body,
-          offset: call.offset,
-          length: call.endOffset - call.offset,
-          slot: slots.get(pointKey(canonicalPoint(call)))!,
-        })),
+        calls: calls.map(call => {
+          const slot = slots.get(pointKey(canonicalPoint(call)))
+          if (slot === undefined) throw new Error('Could not find the planetary point sample for this call.')
+          return { body: call.body, offset: call.offset, length: call.endOffset - call.offset, slot }
+        }),
       }
     } finally {
       batch.abort()

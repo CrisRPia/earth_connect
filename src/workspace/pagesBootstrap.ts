@@ -105,6 +105,7 @@ if (!navigator.gpu) {
     .catch(() => {
       releaseUnclaimedDevice()
       document.querySelector('#initial')?.setAttribute('data-visible', 'true')
-      document.querySelector('#initial-status')!.textContent = 'Could not open Earth Connect. Reload to retry.'
+      const status = document.querySelector('#initial-status')
+      if (status) status.textContent = 'Could not open Earth Connect. Reload to retry.'
     })
 }

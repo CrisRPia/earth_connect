@@ -37,24 +37,25 @@ export function wgs84UnitPoint(longitude: number, latitude: number, heightRatio 
 }
 
 export function intersectsAabb(
-  minBound: ReadonlyVec3,
-  maxBound: ReadonlyVec3,
-  eye: ReadonlyVec3,
-  ray: ReadonlyVec3,
+  bounds: { min: ReadonlyVec3; max: ReadonlyVec3 },
+  ray: { eye: ReadonlyVec3; direction: ReadonlyVec3 },
   nearest: number,
-  pad = 0,
-  dirEps = 1e-15,
+  tolerances?: { pad?: number; dirEps?: number },
 ) {
+  const { min: minBound, max: maxBound } = bounds
+  const { eye, direction } = ray
+  const pad = tolerances?.pad ?? 0
+  const dirEps = tolerances?.dirEps ?? 1e-15
   let near = 0,
     far = nearest
   for (let axis = 0; axis < 3; axis++) {
     const min = minBound[axis] - pad,
       max = maxBound[axis] + pad
-    if (Math.abs(ray[axis]) < dirEps) {
+    if (Math.abs(direction[axis]) < dirEps) {
       if (eye[axis] < min || eye[axis] > max) return false
     } else {
-      const a = (min - eye[axis]) / ray[axis],
-        b = (max - eye[axis]) / ray[axis]
+      const a = (min - eye[axis]) / direction[axis],
+        b = (max - eye[axis]) / direction[axis]
       near = Math.max(near, Math.min(a, b))
       far = Math.min(far, Math.max(a, b))
       if (near > far) return false
@@ -352,21 +353,19 @@ function pickBlockBounds(vertices: Vec3[], columns: number, rows: number, x: num
   return { x, y, endX, endY, min, max }
 }
 
-function intersectsBlock(block: PickBlock, eye: Vec3, direction: Vec3, nearest: number) {
-  return intersectsAabb(block.min, block.max, eye, direction, nearest, 1e-9, 1e-15)
-}
+const pickBoundsTolerances = { pad: 1e-9, dirEps: 1e-15 }
 
 // Geometry is invariant during camera motion. Rebuild only when the surface
 // changes; reject whole 8x8-cell blocks before testing their exact triangles.
 export class SurfacePicker {
   private mesh: ReturnType<typeof createMesh>
-  private geometry: PickGeometry
   private morph = 1
   private terrain?: TerrainSurface
+  private readonly surface: { prepared: PickGeometry }
 
   constructor(mesh: ReturnType<typeof createMesh>) {
     this.mesh = mesh
-    this.geometry = preparePickGeometry(mesh, 1)
+    this.surface = { prepared: preparePickGeometry(mesh, 1) }
   }
 
   setSurface(morph: number, terrain?: TerrainSurface) {
@@ -376,13 +375,13 @@ export class SurfacePicker {
       this.terrain?.exaggeration === terrain?.exaggeration
     )
       return
-    this.geometry = preparePickGeometry(this.mesh, morph, terrain)
+    this.surface.prepared = preparePickGeometry(this.mesh, morph, terrain)
     this.morph = morph
     this.terrain = terrain
   }
 
   pick(ndcX: number, ndcY: number, camera: Camera) {
-    return pickSurface(ndcX, ndcY, camera, this.morph, this.mesh, this.terrain, this.geometry)
+    return pickSurface(ndcX, ndcY, camera, this.morph, this.mesh, this.surface)
   }
 }
 
@@ -403,17 +402,20 @@ export function pickSurface(
   camera: Camera,
   morph: number,
   mesh: ReturnType<typeof createMesh>,
-  terrain?: TerrainSurface,
-  prepared?: PickGeometry,
+  surface?: TerrainSurface | { terrain?: TerrainSurface; prepared?: PickGeometry },
 ): Selection | null {
   const { right, up, back, eye } = cameraBasis(camera)
   const t = Math.tan(FOV / 2)
   const direction = back.map((value, i) => -value + right[i] * ndcX * t * camera.aspect + up[i] * ndcY * t) as Vec3
-  const { vertices, blocks } = prepared ?? preparePickGeometry(mesh, morph, terrain)
+  const ray = { eye, direction }
+  const { vertices, blocks } =
+    surface && 'heightAt' in surface
+      ? preparePickGeometry(mesh, morph, surface)
+      : (surface?.prepared ?? preparePickGeometry(mesh, morph, surface?.terrain))
   let nearest = Infinity
   let result: Selection | null = null
   for (const block of blocks) {
-    if (!intersectsBlock(block, eye, direction, nearest)) continue
+    if (!intersectsAabb(block, ray, nearest, pickBoundsTolerances)) continue
     for (let row = block.y; row < block.endY; row++) {
       const offset = row * mesh.columns
       const end = (offset + block.endX) * 6

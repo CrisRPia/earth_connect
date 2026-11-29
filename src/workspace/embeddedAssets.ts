@@ -7,9 +7,11 @@ export function embeddedWorkspaceAssets() {
   }
   const parts = new Map<string, HTMLScriptElement[]>()
   for (const script of document.querySelectorAll<HTMLScriptElement>('script[data-workspace-asset]')) {
-    const path = script.dataset.workspaceAsset!
-    if (!parts.has(path)) parts.set(path, [])
-    parts.get(path)!.push(script)
+    const path = script.dataset.workspaceAsset
+    if (path === undefined) continue
+    const scripts = parts.get(path)
+    if (scripts) scripts.push(script)
+    else parts.set(path, [script])
   }
   return workspaceAssets(path => {
     const scripts = parts.get(path)

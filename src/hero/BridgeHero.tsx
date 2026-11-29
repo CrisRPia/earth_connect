@@ -76,15 +76,23 @@ function useBridgeHero({
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
-    return bindBridgeHeroScene(
+    return bindBridgeHeroScene({
       canvas,
-      { stickyRef, exitStickyRef, titleStageRef, ctaStageRef, exitCtaStageRef },
-      { rendererRef, ctaOverlayRef, scrollProgressRef, exitProgressRef, scrollPausedRef, leavingRef, openingRef },
+      layout: { stickyRef, exitStickyRef, titleStageRef, ctaStageRef, exitCtaStageRef },
+      state: {
+        rendererRef,
+        ctaOverlayRef,
+        scrollProgressRef,
+        exitProgressRef,
+        scrollPausedRef,
+        leavingRef,
+        openingRef,
+      },
       assets,
       resources,
-      () => onReadyRef.current(),
+      onReady: () => onReadyRef.current(),
       setError,
-    )
+    })
   }, [assets, resources])
 
   return {

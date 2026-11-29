@@ -140,28 +140,18 @@ export class EarthTileCache extends Ecv3TileCacheBase<'earth'> {
   }
 
   protected uploadAlbedoSlot(slotIndex: number, bitmap: ImageBitmap) {
-    uploadEcv3TileLayer(
-      this.device,
-      this.bc7SrgbEncoder,
-      this.poolTexture,
-      slotIndex,
-      bitmap,
-      'Earth ECV3 albedo mipmaps',
-      'Earth ECV3 albedo BC7 upload',
-    )
+    uploadEcv3TileLayer(this.device, this.bc7SrgbEncoder, this.poolTexture, slotIndex, bitmap, {
+      mipLabel: 'Earth ECV3 albedo mipmaps',
+      bc7Label: 'Earth ECV3 albedo BC7 upload',
+    })
   }
 
   protected uploadNormalSlot(slotIndex: number, encoder: GPUCommandEncoder, normalSrc: GPUTexture) {
-    uploadEcv3TileLayer(
-      this.device,
-      this.bc7LinearEncoder,
-      this.normalPoolTexture,
-      slotIndex,
-      normalSrc,
-      'Earth ECV3 normal mipmaps',
-      'Earth ECV3 normal BC7 upload',
+    uploadEcv3TileLayer(this.device, this.bc7LinearEncoder, this.normalPoolTexture, slotIndex, normalSrc, {
+      mipLabel: 'Earth ECV3 normal mipmaps',
+      bc7Label: 'Earth ECV3 normal BC7 upload',
       encoder,
-    )
+    })
   }
 
   /**
@@ -174,7 +164,16 @@ export class EarthTileCache extends Ecv3TileCacheBase<'earth'> {
     const { right, up, back, eye } = cameraBasis(camera)
     this.updateTileView(
       'earth',
-      { eye, right, up, back, aspect: camera.aspect, intersect: intersectEarth, morph, planetary: false },
+      {
+        eye,
+        right,
+        up,
+        back,
+        aspect: camera.aspect,
+        intersect: morph >= 0.5 ? intersectUnitSphere : intersectEarthPlane,
+        morph,
+        planetary: false,
+      },
       EARTH_RADIUS_M,
       metresPerPixel,
       loupe,
@@ -194,16 +193,14 @@ export class EarthTileCache extends Ecv3TileCacheBase<'earth'> {
   }
 }
 
-function intersectEarth(
+function intersectEarthPlane(
   eye: TileVec3,
   right: TileVec3,
   up: TileVec3,
   back: TileVec3,
   sx: number,
   sy: number,
-  morph: number,
 ): { lon: number; lat: number; cosIncidence: number } | null {
-  if (morph >= 0.5) return intersectUnitSphere(eye, right, up, back, sx, sy)
   const rx = right[0] * sx + up[0] * sy - back[0]
   const ry = right[1] * sx + up[1] * sy - back[1]
   const rz = right[2] * sx + up[2] * sy - back[2]

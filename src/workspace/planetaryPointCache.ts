@@ -1,4 +1,5 @@
 import type { DBSchema, IDBPDatabase } from 'idb'
+import { ignoreRejection, settleBestEffort } from '../bestEffort.ts'
 import type { PlanetaryShaderMeasurement } from '../earth-score/planetShaderSchema.ts'
 import type { BodyId } from '../explorerData.ts'
 import { openWorkspaceDatabase } from './openWorkspaceDatabase.ts'
@@ -146,11 +147,11 @@ function createIndexedDbStorage(): PlanetaryPointStorage | null {
     },
     async put(record) {
       const db = await openDb()
-      await db?.put(STORE_NAME, record).catch(() => {})
+      if (db) await settleBestEffort(db.put(STORE_NAME, record))
     },
     async delete(key) {
       const db = await openDb()
-      await db?.delete(STORE_NAME, key).catch(() => {})
+      if (db) await settleBestEffort(db.delete(STORE_NAME, key))
     },
   }
 }
@@ -206,12 +207,12 @@ function createCompletedCache(maxBytes: number, storage: PlanetaryPointStorage |
       }
       if (!victim) break
       remove(victim)
-      if (victim.persistent) void storage?.delete(victim.key).catch(() => {})
+      if (victim.persistent) ignoreRejection(storage?.delete(victim.key))
     }
   }
 
   function persist({ key, sample, bytes, score, lastUsed, persistent }: CacheEntry) {
-    if (persistent) void storage?.put({ key, sample, bytes, score, lastUsed }).catch(() => {})
+    if (persistent) ignoreRejection(storage?.put({ key, sample, bytes, score, lastUsed }))
   }
 
   return {
@@ -287,12 +288,10 @@ export function createPlanetaryPointCache(
   const pending = new Map<string, Pending>()
 
   let hydration = storage
-    ?.loadAll()
-    .then(completed.hydrate)
-    .catch(() => {})
-    .finally(() => {
-      hydration = undefined
-    })
+    ? settleBestEffort(storage.loadAll().then(completed.hydrate)).finally(() => {
+        hydration = undefined
+      })
+    : undefined
 
   function startPoint(key: string, point: PlanetaryCoordinates): Pending {
     const controller = new AbortController()

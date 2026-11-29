@@ -52,15 +52,12 @@ function waitForQueue(queue: GPUQueue, signal?: AbortSignal) {
 // of growing its MappedMemoryManager pool to tens/hundreds of MiB.
 export async function writeTextureChunkedAsync(
   queue: GPUQueue,
-  texture: GPUTexture,
-  mipLevel: number,
+  target: { texture: GPUTexture; mipLevel: number; width: number; height: number; bytesPerPixel: number },
   data: ArrayBufferView<ArrayBuffer>,
-  width: number,
-  height: number,
-  bytesPerPixel: number,
-  signal?: AbortSignal,
-  maxChunkBytes = 32 * 1024 * 1024,
+  options?: { signal?: AbortSignal; maxChunkBytes?: number },
 ) {
+  const { texture, mipLevel, width, height, bytesPerPixel } = target
+  const { signal, maxChunkBytes = 32 * 1024 * 1024 } = options ?? {}
   const bytesPerRow = width * bytesPerPixel
   const rowsPerChunk = Math.max(1, Math.floor(maxChunkBytes / bytesPerRow))
   if (height <= rowsPerChunk) {

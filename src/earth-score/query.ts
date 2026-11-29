@@ -171,7 +171,8 @@ export function resolveEarthQuery(manifest: ScoreManifest, query: EarthQuery, ma
     const minCode = min == null ? firstCode : codeBound(encoding, min)
     const maxCode = max == null ? lastCode : codeBound(encoding, max, true) - 1
     if (!soft) return { fieldIndex: index, field, min, max, minCode, maxCode }
-    const family = families.get(soft.group)!
+    const family = families.get(soft.group)
+    if (!family) throw new Error(`Earth Score query is missing weights for group ${soft.group}`)
     // Apply the square root of the normalized weight before squaring the loss.
     // This retains the effect of small weights on large distances in float32.
     const factor = (Math.sqrt(soft.weight) / Math.sqrt(family.sum)) * (Math.sqrt(family.max) / Math.sqrt(totalWeight))

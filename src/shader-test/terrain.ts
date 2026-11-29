@@ -230,17 +230,20 @@ function closePoles(data: Float32Array, columns: number, rows: number) {
   }
 }
 
-function downsampleTerrainLevel(
-  values: Float32Array,
-  coast: Float32Array,
-  width: number,
-  height: number,
-  hasCoast: boolean,
-) {
+type TerrainLevel = {
+  values: Float32Array<ArrayBuffer>
+  coast: Float32Array<ArrayBuffer>
+  width: number
+  height: number
+}
+
+function downsampleTerrainLevel(level: TerrainLevel, hasCoast: boolean): TerrainLevel {
+  const { values, coast, width, height } = level
   const w = Math.max(1, width >> 1)
   const h = Math.max(1, height >> 1)
   const next = new Float32Array(w * h)
   const nextCoast = hasCoast ? new Float32Array(w * h) : new Float32Array(0)
+  const nextLevel = { values: next, coast: nextCoast, width: w, height: h }
   if (width === w * 2 && height === h * 2) {
     for (let y = 0; y < h; y++) {
       const r0 = y * 2 * width
@@ -264,20 +267,14 @@ function downsampleTerrainLevel(
       }
     }
   } else {
-    downsamplePartialBlocks(values, coast, width, height, next, nextCoast, w, h, hasCoast)
+    downsamplePartialBlocks(level, nextLevel, hasCoast)
   }
-  return { values: next, coast: nextCoast, width: w, height: h }
+  return nextLevel
 }
 
 function downsamplePartialBlocks(
-  values: Float32Array,
-  coast: Float32Array,
-  width: number,
-  height: number,
-  next: Float32Array,
-  nextCoast: Float32Array,
-  columns: number,
-  rows: number,
+  { values, coast, width, height }: TerrainLevel,
+  { values: next, coast: nextCoast, width: columns, height: rows }: TerrainLevel,
   hasCoast: boolean,
 ) {
   for (let y = 0; y < rows; y++) {
@@ -326,19 +323,16 @@ function initTerrainBaseLevel(terrain: Terrain, isotropicPoles: boolean) {
 // these levels also avoids requiring float render-target extensions for mipmaps.
 export function elevationPyramid(terrain: Terrain, isotropicPoles = false) {
   const base = initTerrainBaseLevel(terrain, isotropicPoles)
-  const { hasCoast, smoothRuntime } = base
-  let { values, coast, width, height } = base
-  const levels = [{ values, coast, width, height }]
-  while (width > 1 || height > 1) {
-    const next = downsampleTerrainLevel(values, coast, width, height, hasCoast)
+  const { hasCoast, smoothRuntime, values, coast, width, height } = base
+  let level = { values, coast, width, height }
+  const levels = [level]
+  while (level.width > 1 || level.height > 1) {
+    const next = downsampleTerrainLevel(level, hasCoast)
     if (smoothRuntime) smoothPolarLongitudes(next.values, next.width, next.height)
     closePoles(next.values, next.width, next.height)
     closePoles(next.coast, next.width, next.height)
     levels.push(next)
-    values = next.values
-    coast = next.coast
-    width = next.width
-    height = next.height
+    level = next
   }
   return levels
 }

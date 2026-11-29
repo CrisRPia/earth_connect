@@ -1,0 +1,161 @@
+.editorial-root {
+  --ed-gutter: clamp(1.25rem, 5vw, 5.5rem);
+  --ed-gap: clamp(0.85rem, 1.7vw, 1.75rem);
+  --ed-col: 6.25rem;
+  --ed-ivory: #f6f0e6;
+  --ed-gold: #e6c28b;
+  --ed-gold-hi: #f2cf94;
+  --ed-steel: rgba(210, 218, 232, 0.84);
+  --ed-quiet: rgba(186, 196, 214, 0.74);
+  --ed-hair: rgba(244, 226, 200, 0.16);
+  --ed-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --ed-serif: Georgia, "Times New Roman", serif;
+  display: grid;
+  gap: clamp(6.5rem, 17svh, 11.5rem);
+  -webkit-font-smoothing: antialiased;
+}
+
+/*
+ * Shared monograph grid: [full] bleed gutters around a 12-column measure.
+ * Line map: 1 = full-start, 2 = content-start (col 1), n + 1 = start of col n, 14 = content-end, 15 = full-end.
+ */
+.ed-grid {
+  display: grid;
+  grid-template-columns:
+    [full-start] minmax(calc(var(--ed-gutter) - var(--ed-gap)), 1fr)
+    [content-start] repeat(12, minmax(0, var(--ed-col)))
+    [content-end] minmax(calc(var(--ed-gutter) - var(--ed-gap)), 1fr)
+    [full-end];
+  column-gap: var(--ed-gap);
+}
+
+.ed-icon {
+  flex: none;
+  color: var(--ed-gold);
+}
+
+.ed-coord-flow {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.42em;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Base UI vertical rail indicator shared by Atlas sites & Copilot prompt switches. */
+.ed-tab-rail-indicator {
+  position: absolute;
+  left: -1px;
+  top: var(--active-tab-top);
+  width: 2px;
+  height: var(--active-tab-height);
+  background: var(--ed-gold-hi);
+  box-shadow: 0 0 12px rgba(242, 207, 148, 0.55);
+  pointer-events: none;
+  transition:
+    top 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Base UI Tooltip portaled above .bridge-hero (z-index: 5000). */
+.ed-tooltip-positioner {
+  z-index: 6000;
+  pointer-events: none;
+}
+
+.ed-tooltip-popup {
+  padding: 0.36rem 0.65rem;
+  border-radius: 6px;
+  border: 1px solid rgba(244, 226, 200, 0.22);
+  background: rgba(12, 13, 18, 0.94);
+  backdrop-filter: blur(8px);
+  font-family: "DM Sans", system-ui, sans-serif;
+  font-size: 0.76rem;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  color: #f6f0e6;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+  transform-origin: var(--transform-origin);
+  transition:
+    opacity 150ms ease,
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ed-tooltip-popup[data-starting-style],
+.ed-tooltip-popup[data-ending-style] {
+  opacity: 0;
+  transform: scale(0.95) translateY(2px);
+}
+
+.ed-folio {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-family: "DM Sans", system-ui, sans-serif;
+  font-weight: 500;
+  font-size: 0.78rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: rgba(210, 218, 232, 0.8);
+}
+
+/* ---------- Opening Statement ---------- */
+
+.intro-section {
+  position: relative;
+  row-gap: clamp(1.8rem, 4.5svh, 3rem);
+  align-items: end;
+}
+
+/* Oversized, deliberately cropped topographic contour basin (Hero Patterns) emerging on the right. */
+.intro-topo {
+  position: absolute;
+  inset: -5.5rem 0 -6.5rem 34%;
+  z-index: 0;
+  pointer-events: none;
+  background-image: url("./assets/topography.svg");
+  background-repeat: no-repeat;
+  background-size: 980px 980px;
+  background-position: right -6rem top -4rem;
+  opacity: 0.22;
+  mask-image: radial-gradient(ellipse 72% 76% at 80% 48%, #000 12%, rgba(0, 0, 0, 0.48) 52%, transparent 82%);
+  -webkit-mask-image: radial-gradient(ellipse 72% 76% at 80% 48%, #000 12%, rgba(0, 0, 0, 0.48) 52%, transparent 82%);
+}
+
+.intro-headline {
+  grid-column: content-start / span 8;
+  grid-row: 1;
+  position: relative;
+  z-index: 1;
+  margin: 0;
+  font-family: "DM Sans", system-ui, sans-serif;
+  font-weight: 500;
+  font-size: clamp(2.7rem, 6.2vw, 6.2rem);
+  line-height: 1;
+  letter-spacing: -0.036em;
+  color: var(--ed-ivory);
+  text-wrap: balance;
+}
+
+.intro-accent {
+  font-family: "Cinzel Decorative", var(--ed-serif);
+  font-style: normal;
+  font-weight: 400;
+  font-size: 0.92em;
+  letter-spacing: 0.015em;
+  color: var(--ed-gold-hi);
+}
+
+.intro-body {
+  grid-column: 3 / span 6;
+  grid-row: 2;
+  position: relative;
+  z-index: 1;
+  margin: 0;
+  max-width: 39rem;
+  font-family: "DM Sans", system-ui, sans-serif;
+  font-weight: 400;
+  font-size: clamp(1.05rem, 1.3vw, 1.2rem);
+  line-height: 1.68;
+  color: rgba(214, 220, 234, 0.86);
+}

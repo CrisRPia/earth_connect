@@ -64,7 +64,9 @@ export function mount(
   getPrewarm?: () => Promise<WorkspacePrewarm> | undefined,
 ) {
   const open = createOpener(devicePool, releaseUnclaimedDevice, getPrewarm)
-  createRoot(document.getElementById('root')!).render(
+  const root = document.getElementById('root')
+  if (!root) throw new Error('Workspace root element is missing.')
+  createRoot(root).render(
     <StrictMode>
       <WorkspaceStartup open={open} loadInitialRelease={loadInitialRelease} />
     </StrictMode>,

@@ -1,7 +1,12 @@
 import { joinWgsl, shaderModule } from '../shader-test/gpu.ts'
 import colorWgsl from '../shader-test/shaders/color.wgsl?raw'
 import fullscreenWgsl from '../shader-test/shaders/fullscreen.wgsl?raw'
-import { ConstellationTitleOverlay, type TitleDustAssets, type TitleStageRect } from './constellationTitle.ts'
+import {
+  ConstellationTitleOverlay,
+  type TitleDustAssets,
+  type TitleFrame,
+  type TitleStageRect,
+} from './constellationTitle.ts'
 
 export type LogoLayoutRect = {
   canvasRect: { left: number; top: number; width: number; height: number }
@@ -38,6 +43,14 @@ export class StandaloneLogoRenderer {
   private hdrH = 0
   private readonly startMs = performance.now()
   private destroyed = false
+  private readonly titleFrame: TitleFrame = {
+    canvasRect: { left: 0, top: 0, width: 0, height: 0 },
+    width: 0,
+    height: 0,
+    ratio: 1,
+    timeSeconds: 0,
+    reducedMotion: false,
+  }
 
   private constructor(
     private readonly canvas: HTMLCanvasElement | OffscreenCanvas,
@@ -175,9 +188,14 @@ export class StandaloneLogoRenderer {
       return false
     }
 
-    const timeSeconds = (performance.now() - this.startMs) * 0.001
+    const frame = this.titleFrame
+    frame.canvasRect = canvasRect
+    frame.width = w
+    frame.height = h
+    frame.timeSeconds = (performance.now() - this.startMs) * 0.001
+    frame.reducedMotion = reducedMotion
     const encoder = this.device.createCommandEncoder({ label: 'Standalone constellation logo frame' })
-    this.overlay.prepare(encoder, stageRect, canvasRect, w, h, 1, timeSeconds, reducedMotion, 1)
+    this.overlay.prepare(encoder, stageRect, frame)
 
     const hdrPass = encoder.beginRenderPass({
       label: 'Standalone constellation logo HDR pass',

@@ -125,6 +125,7 @@ function look(basis: Basis, back: Vec3): Basis {
 }
 
 type PathPiece = { a: Vec3; b: Vec3; bend?: Vec3 }
+type RoutePoints = [Vec3, Vec3, ...Vec3[]]
 type PathSample = { piece: PathPiece; at: number; distance: number; travel: number; basis: Basis }
 type FlightPlan = {
   samples: PathSample[]
@@ -177,7 +178,7 @@ function tangentDetour(a: Vec3, b: Vec3, body: BodyState, radius: number) {
 }
 
 function routePastBodies(a: Vec3, b: Vec3, bodies: SolarBodies, focus: SolarFocus) {
-  const points = [a, b]
+  const points: RoutePoints = [a, b]
   const obstacles = Object.entries(bodies) as [BodyId, BodyState][]
   // A short tangent arc is needed only for a genuine line-of-travel blocker.
   // Recheck its edges against the other bodies as well.
@@ -194,7 +195,7 @@ function routePastBodies(a: Vec3, b: Vec3, bodies: SolarBodies, focus: SolarFocu
   return points
 }
 
-function roundedPath(points: Vec3[]): PathPiece[] {
+function roundedPath(points: RoutePoints): PathPiece[] {
   const pieces: PathPiece[] = []
   let prior = points[0]
   for (let i = 1; i < points.length - 1; i++) {
@@ -207,7 +208,7 @@ function roundedPath(points: Vec3[]): PathPiece[] {
     pieces.push({ a: prior, b: entry }, { a: entry, b: exit, bend: point })
     prior = exit
   }
-  pieces.push({ a: prior, b: points.at(-1)! })
+  pieces.push({ a: prior, b: points[points.length - 1] })
   return pieces
 }
 
@@ -282,7 +283,7 @@ function planFlight(
   // Plan through the destination center, then stop at the saved zoom along
   // the final ray. No saved bearing participates in a body-to-body flight.
   const points = routePastBodies(from.eye, directionTarget, bodies, focus)
-  const entrance = normalized(subtract(points.at(-2)!, directionTarget))
+  const entrance = normalized(subtract(points[points.length - 2], directionTarget))
   const back = target && length(entrance) > 0 ? entrance : to.back
   const eye = target ? add(target.center, scale(back, distance)) : to.eye
   points[points.length - 1] = eye
@@ -377,9 +378,9 @@ function planFlight(
 
 function fly(from: SolarFrame, plan: FlightPlan, progress: number, aspect: number, distance: number) {
   const samples = plan.samples
-  const traveled = samples.at(-1)!.travel * progress
   let low = 0,
     high = samples.length - 1
+  const traveled = samples[high].travel * progress
   while (low + 1 < high) {
     const middle = (low + high) >>> 1
     if (samples[middle].travel <= traveled) low = middle

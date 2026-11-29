@@ -1,6 +1,10 @@
 import { WORKGROUP_SIZE, type ScoreManifest } from './manifest.ts'
 import { lookupBytes } from './scoring.ts'
 
+export function ignoreRejection(promise: PromiseLike<unknown> | undefined | null): void {
+  void promise?.then(undefined, () => undefined)
+}
+
 const filters = ['internal', 'out-of-memory', 'validation'] as const
 
 // Pop every scope in the same turn it was pushed, including synchronous errors.
@@ -14,7 +18,7 @@ export async function checkedGpu<T>(device: GPUDevice, operation: () => T, label
   } finally {
     errors = Promise.all(filters.map(() => device.popErrorScope()))
     // A thrown operation skips the await below.
-    void errors.catch(() => {})
+    ignoreRejection(errors)
   }
   const error = (await errors).find(Boolean)
   if (error) throw new Error(`${label}: ${error.message}`)

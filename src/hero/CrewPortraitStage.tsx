@@ -141,8 +141,9 @@ function compileShader(gl: WebGL2RenderingContext, type: number, src: string): W
   return sh
 }
 
-function createPlaceholderTexture(gl: WebGL2RenderingContext): WebGLTexture {
-  const tex = gl.createTexture()!
+function createPlaceholderTexture(gl: WebGL2RenderingContext) {
+  const tex = gl.createTexture()
+  if (!tex) return null
   gl.bindTexture(gl.TEXTURE_2D, tex)
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
@@ -187,15 +188,16 @@ type CrewPortraitState = {
 function createPortraitProgram(gl: WebGL2RenderingContext) {
   let prog: WebGLProgram | null = null
   let vao: WebGLVertexArrayObject | null
+  let vs: WebGLShader | null = null
+  let fs: WebGLShader | null = null
   try {
-    const vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC)
-    const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC)
-    prog = gl.createProgram()!
+    vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC)
+    fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC)
+    prog = gl.createProgram()
+    if (!prog) return null
     gl.attachShader(prog, vs)
     gl.attachShader(prog, fs)
     gl.linkProgram(prog)
-    gl.deleteShader(vs)
-    gl.deleteShader(fs)
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
       throw new Error(gl.getProgramInfoLog(prog) || 'WebGL2 program link failed')
     }
@@ -203,6 +205,9 @@ function createPortraitProgram(gl: WebGL2RenderingContext) {
   } catch {
     if (prog) gl.deleteProgram(prog)
     return null
+  } finally {
+    gl.deleteShader(vs)
+    gl.deleteShader(fs)
   }
   const loc = {
     currTex: gl.getUniformLocation(prog, 'uCurrTex'),
@@ -342,6 +347,29 @@ function createPortraitAnimation(
   }
 }
 
+function deletePortraitSlots(gl: WebGL2RenderingContext, slots: LoadedSlot[]) {
+  for (const slot of slots) {
+    gl.deleteTexture(slot.colorTex)
+    gl.deleteTexture(slot.maskTex)
+  }
+}
+
+function createPortraitSlots(gl: WebGL2RenderingContext, count: number) {
+  const slots: LoadedSlot[] = []
+  for (let i = 0; i < count; i++) {
+    const colorTex = createPlaceholderTexture(gl)
+    const maskTex = createPlaceholderTexture(gl)
+    if (!colorTex || !maskTex) {
+      gl.deleteTexture(colorTex)
+      gl.deleteTexture(maskTex)
+      deletePortraitSlots(gl, slots)
+      return null
+    }
+    slots.push({ colorTex, maskTex, ready: false })
+  }
+  return slots
+}
+
 function preloadPortraitTextures(
   gl: WebGL2RenderingContext,
   members: readonly TeamMember[],
@@ -376,13 +404,6 @@ function preloadPortraitTextures(
       })
   }
 
-  for (let i = 0; i < members.length; i++) {
-    slots.push({
-      colorTex: createPlaceholderTexture(gl),
-      maskTex: createPlaceholderTexture(gl),
-      ready: false,
-    })
-  }
   // Load the initially selected crew member at high priority first, then the remaining 5.
   const initialIdx = state.currIdx
   uploadSlot(initialIdx, 'high')
@@ -450,7 +471,16 @@ function useCrewPortrait(members: readonly TeamMember[], activeIndex: number, vi
       return
     }
 
-    const slots: LoadedSlot[] = []
+    const deleteProgram = () => {
+      if (program.vao) gl.deleteVertexArray(program.vao)
+      gl.deleteProgram(program.prog)
+    }
+    const slots = createPortraitSlots(gl, members.length)
+    if (!slots) {
+      deleteProgram()
+      setFallbackMode(true)
+      return
+    }
     const state = stateRef.current
     const animation = createPortraitAnimation(gl, canvas, state, program, slots)
     preloadPortraitTextures(gl, members, slots, state, animation.syncVisibility, animation.isDisposed)
@@ -458,12 +488,8 @@ function useCrewPortrait(members: readonly TeamMember[], activeIndex: number, vi
 
     return () => {
       animation.stop()
-      for (const slot of slots) {
-        gl.deleteTexture(slot.colorTex)
-        gl.deleteTexture(slot.maskTex)
-      }
-      if (program.vao) gl.deleteVertexArray(program.vao)
-      gl.deleteProgram(program.prog)
+      deletePortraitSlots(gl, slots)
+      deleteProgram()
     }
   }, [members])
 
