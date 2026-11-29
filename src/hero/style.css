@@ -62,8 +62,89 @@
 .bridge-exit-scroll-track {
   position: relative;
   z-index: 1;
-  height: 155svh;
+  height: 185svh;
+  min-height: 54rem;
   pointer-events: none;
+}
+
+.bridge-exit-sticky {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  height: 100svh;
+  min-height: 29rem;
+  overflow: hidden;
+  pointer-events: none;
+  --exit-scroll-cue-opacity: 0;
+}
+
+.bridge-exit-cta {
+  position: absolute;
+  z-index: 1;
+  left: clamp(2rem, 5vw, 6.2rem);
+  bottom: clamp(2.4rem, 6svh, 4.4rem);
+  display: block;
+  width: clamp(11.5rem, 16vw, 15.5rem);
+  aspect-ratio: 248 / 62;
+  color: transparent;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.bridge-exit-cta:focus-visible {
+  outline: 1px solid rgba(255, 224, 178, 0.55);
+  outline-offset: 8px;
+}
+
+.bridge-exit-scroll-cue {
+  position: absolute;
+  z-index: 2;
+  left: 50%;
+  top: clamp(6px, 1.1svh, 14px);
+  display: grid;
+  place-items: center;
+  padding: 6px 14px;
+  border: 0;
+  background: transparent;
+  color: rgba(242, 238, 232, 0.56);
+  cursor: pointer;
+  opacity: var(--exit-scroll-cue-opacity);
+  transform: translateX(-50%);
+  transition:
+    color 220ms ease-out,
+    opacity 220ms ease-out;
+}
+
+.bridge-exit-scroll-cue svg {
+  display: block;
+  animation: exit-scroll-cue-drift 3.4s ease-in-out infinite;
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.bridge-exit-scroll-cue:hover,
+.bridge-exit-scroll-cue:focus-visible {
+  color: rgba(255, 250, 244, 0.94);
+}
+
+.bridge-exit-scroll-cue:hover svg,
+.bridge-exit-scroll-cue:focus-visible svg {
+  transform: translateY(-2.5px);
+}
+
+.bridge-exit-scroll-cue:focus-visible {
+  outline: 1px solid rgba(255, 224, 178, 0.55);
+  outline-offset: 2px;
+  border-radius: 999px;
+}
+
+@keyframes exit-scroll-cue-drift {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-2.5px);
+  }
 }
 
 .bridge-hero-copy {
@@ -207,7 +288,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .bridge-hero-scroll-cue svg {
+  .bridge-hero-scroll-cue svg,
+  .bridge-exit-scroll-cue svg {
     animation: none;
   }
 }
@@ -997,7 +1079,8 @@
 }
 
 @media (max-aspect-ratio: 1 / 1) {
-  .bridge-hero-sticky {
+  .bridge-hero-sticky,
+  .bridge-exit-sticky {
     min-height: 33rem;
   }
   .bridge-hero-copy {

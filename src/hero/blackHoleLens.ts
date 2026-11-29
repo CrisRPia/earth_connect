@@ -124,9 +124,10 @@ export function computeBlackHoleGeometry(scrollRaw: number, aspectRaw: number): 
 /**
  * Mirror exit horizon geometry at the bottom of the landing page:
  * - `exit = 0`: pitch-black event horizon swallows all 4 corners (seamless #000000 throat).
- * - `exit ~ 0.15..0.55`: curved golden horizon sweeps upward from the bottom, framing the
- *   Crew section above while pure starry Milky Way sky opens below.
- * - `exit = 1`: horizon recedes completely above the top edge, leaving pure sky as the last page.
+ * - `exit ~ 0.15..0.85`: curved golden horizon sweeps upward from the bottom, revealing the
+ *   Moon -> Earth mirror bridge and closing Explore CTA below.
+ * - `exit = 1`: horizon settles cresting ~5.4% down from the top edge — exact upside-down
+ *   mirror of the opening hero's bottom black-hole crest.
  */
 export function computeExitBlackHoleGeometry(exitRaw: number, aspectRaw: number): BlackHoleGeometry {
   const exit = clamp01(exitRaw)
@@ -135,20 +136,21 @@ export function computeExitBlackHoleGeometry(exitRaw: number, aspectRaw: number)
   const rhMin = Math.max(1.12, aspect * 0.7)
   const rhFull = Math.max(rhMin, Math.hypot(aspect * 0.5, 0.5) + 0.28)
 
-  const shrink = clamp01(exit / 0.85)
-  const rh = rhFull + (rhMin - rhFull) * (1 - (1 - shrink) * (1 - shrink))
+  const settle = clamp01(exit / 0.92)
+  const rh = rhFull + (rhMin - rhFull) * (1 - (1 - settle) * (1 - settle))
 
-  // Start just past full 4-corner coverage so there is zero scroll dead-zone before the sky enters.
+  // Start just past full 4-corner coverage (zero scroll dead-zone) and settle cresting ~5.4%
+  // down from the top edge, mirroring computeBlackHoleGeometry's resting bottom crest.
   const halfSpan = aspect * 0.5
   const cornerVert = Math.sqrt(Math.max(0.01, rhFull * rhFull - halfSpan * halfSpan))
   const cyStart = 1 - cornerVert + 0.06
-  const cyEnd = -(rhMin + 0.36)
-  const ease = exit * 0.56 + exit * exit * (3 - 2 * exit) * 0.44
+  const cyEnd = -(rhMin - 0.054)
+  const ease = settle * 0.58 + settle * settle * (3 - 2 * settle) * 0.42
   const cy = cyStart + (cyEnd - cyStart) * ease
 
-  const fadeOut = 1 - smoothstep(0.84, 0.99, exit)
-  const lensStrength = (0.95 + smoothstep(0.02, 0.35, exit) * 0.4) * fadeOut
-  const ringIntensity = (0.72 + smoothstep(0.02, 0.22, exit) * 0.42) * fadeOut
+  // Match the top hero's resting lens warp (0.90) and photon-ring intensity (0.68) at exit = 1.
+  const lensStrength = 0.9 + smoothstep(0.96, 0.45, exit) * 0.42
+  const ringIntensity = 0.68 + smoothstep(0.98, 0.55, exit) * 0.45
 
   return {
     cx: 0.5,

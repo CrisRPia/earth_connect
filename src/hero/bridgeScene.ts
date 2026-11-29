@@ -11,9 +11,9 @@ import {
 } from '../workspace/solarCamera.ts'
 import { bodyRadius, type BodyId, type BodyRotation, type BodyState, type Vec3 } from '../workspace/solarSystem.ts'
 import type { BridgeEndpoints } from './bridgeOverlay.ts'
-import { HERO_BRIDGE_SCORE_SHADER, HERO_MARS_SITE } from './editorialData.ts'
+import { HERO_BRIDGE_SCORE_SHADER, HERO_MARS_SITE, HERO_MOON_SCORE_SHADER, HERO_MOON_SITE } from './editorialData.ts'
 
-export { HERO_BRIDGE_SCORE_SHADER, HERO_MARS_SITE }
+export { HERO_BRIDGE_SCORE_SHADER, HERO_MARS_SITE, HERO_MOON_SCORE_SHADER, HERO_MOON_SITE }
 
 const DEG = Math.PI / 180
 const EARTH_EQUATORIAL_KM = EARTH_AXIS / 1000
@@ -81,7 +81,7 @@ function camDirToWorld(cx: number, cy: number, cz: number): Vec3 {
  */
 export function buildBridgeBodies(
   aspect: number,
-  earthTarget: { latitude: number; longitude: number } = { latitude: 30, longitude: 88 },
+  earthTarget: { latitude: number; longitude: number } = { latitude: -26.28, longitude: 15.55 },
 ): SolarBodies {
   const narrow = aspect < 0.95
   const clampedAspect = Math.max(0.55, Math.min(2.2, aspect))
@@ -118,7 +118,12 @@ export function buildBridgeBodies(
   const moonNdcX = narrow ? 0.68 : 0.79
   const moonNdcY = narrow ? 0.54 : 0.62
   const moonCenter = camToWorld(moonNdcX * moonDepth * tanX, moonNdcY * moonDepth * tanY, -moonDepth)
-  const moonRotation = orientBodyPoint(-41.9, -11.2, camDirToWorld(-0.15, -0.1, 0.98), camDirToWorld(0.12, 0.99, 0))
+  const moonRotation = orientBodyPoint(
+    HERO_MOON_SITE.latitude,
+    HERO_MOON_SITE.longitude,
+    camDirToWorld(-0.15, -0.1, 0.98),
+    camDirToWorld(0.12, 0.99, 0),
+  )
 
   // Curated grazing-terminator Sun far off-frame to the right-back.
   const sunDir = camDirToWorld(0.79, 0.16, -0.59)
@@ -151,26 +156,79 @@ export function buildBridgeBodies(
   }
 }
 
-/** Park all solar bodies behind the camera for the pure Milky Way sky exit page. */
-export function buildSkyOnlyBodies(): SolarBodies {
+/**
+ * Mirror "other side of the wormhole" SolarBodies staging at the bottom of the landing page:
+ * - Moon looms large along the lower-right/bottom horizon with Tranquility Base on the
+ *   sunlit-to-twilight upper-left shoulder facing Earth and the camera.
+ * - Earth floats across the dark starfield on the mid-left, oriented so the live GPU #1
+ *   Apollo 11 peak analogue glows vividly on its opposite (Americas) twilight/night hemisphere.
+ * - Mars sits quietly as a small amber crescent further out in the upper-left.
+ * - A mirrored Sun off-frame to the left-back carves crisp grazing terminators across all three.
+ */
+export function buildExitMoonBodies(
+  aspect: number,
+  earthTarget: { latitude: number; longitude: number } = { latitude: 32.93, longitude: -114.67 },
+): SolarBodies {
+  const narrow = aspect < 0.95
+  const clampedAspect = Math.max(0.55, Math.min(2.2, aspect))
+  const tanY = Math.tan(FOV / 2)
+  const tanX = tanY * clampedAspect
+
+  // Place Moon in the foreground lower-right with the same monumental apparent scale as Mars at top.
+  const moonDepth = narrow ? 6_450 : 5_080
+  const moonNdcX = narrow ? 0.34 : 0.36
+  const moonNdcY = narrow ? -0.84 : -0.85
+  const moonCenter = camToWorld(moonNdcX * moonDepth * tanX, moonNdcY * moonDepth * tanY, -moonDepth)
+
+  const moonSiteWorldDir = camDirToWorld(narrow ? -0.32 : -0.46, narrow ? 0.56 : 0.6, narrow ? 0.76 : 0.65)
+  const moonUpHint = camDirToWorld(0.18, 0.97, 0.12)
+  const moonRotation = orientBodyPoint(HERO_MOON_SITE.latitude, HERO_MOON_SITE.longitude, moonSiteWorldDir, moonUpHint)
+
+  // Place Earth in the mid-left background, clearing the top black-hole crest comfortably.
+  const earthDepth = narrow ? 58_000 : 45_500
+  const earthNdcX = narrow ? -0.28 : -0.44
+  const earthNdcY = narrow ? 0.1 : 0.15
+  const earthCenter = camToWorld(earthNdcX * earthDepth * tanX, earthNdcY * earthDepth * tanY, -earthDepth)
+
+  const earthPeakWorldDir = camDirToWorld(0.22, -0.06, 0.973)
+  const earthUpHint = camDirToWorld(0.14, 0.988, 0.04)
+  const earthRotation = orientBodyPoint(earthTarget.latitude, earthTarget.longitude, earthPeakWorldDir, earthUpHint)
+
+  // Place Mars quietly behind/above Earth in the upper-left to complete the mirrored triad.
+  const marsDepth = narrow ? 138_000 : 108_000
+  const marsNdcX = narrow ? -0.68 : -0.78
+  const marsNdcY = narrow ? 0.44 : 0.48
+  const marsCenter = camToWorld(marsNdcX * marsDepth * tanX, marsNdcY * marsDepth * tanY, -marsDepth)
+  const marsRotation = orientBodyPoint(
+    HERO_MARS_SITE.latitude,
+    HERO_MARS_SITE.longitude,
+    camDirToWorld(0.18, -0.1, 0.98),
+    camDirToWorld(-0.12, 0.99, 0),
+  )
+
+  // Mirrored grazing-terminator Sun far off-frame to the left-back.
+  const sunDir = camDirToWorld(-0.79, 0.16, -0.59)
+  const sunCenter = scale(sunDir, 150_000_000)
+
   const parked: Vec3 = camToWorld(0, 0, 500_000_000)
   const identity: BodyRotation = [
     [1, 0, 0],
     [0, 1, 0],
     [0, 0, 1],
   ]
-  const body = (id: BodyId): BodyState => ({
-    center: parked,
+  const body = (id: BodyId, center: Vec3 = parked, rotation: BodyRotation = identity): BodyState => ({
+    center,
     radius: bodyRadius(id),
-    rotation: identity,
+    rotation,
   })
+
   return {
-    sun: body('sun'),
+    sun: body('sun', sunCenter),
     mercury: body('mercury'),
     venus: body('venus'),
-    earth: body('earth'),
-    moon: body('moon'),
-    mars: body('mars'),
+    earth: body('earth', earthCenter, earthRotation),
+    moon: body('moon', moonCenter, moonRotation),
+    mars: body('mars', marsCenter, marsRotation),
     jupiter: body('jupiter'),
     saturn: body('saturn'),
     uranus: body('uranus'),
@@ -178,27 +236,31 @@ export function buildSkyOnlyBodies(): SolarBodies {
   }
 }
 
-/** Calm deep-space Milky Way camera for the bottom exit sky page. */
-export function buildExitSkyFrame(
+/** Mirrored camera frame for the bottom Moon -> Earth exit, settling cleanly onto BASE_BASIS at exit = 1. */
+export function buildExitMoonFrame(
   aspect: number,
   timeSeconds: number,
   pointer: { x: number; y: number },
   reducedMotion: boolean,
   exitProgress: number,
 ): SolarFrame {
-  const driftX = reducedMotion ? 0 : Math.sin(timeSeconds * 0.14) * 90
-  const driftY = reducedMotion ? 0 : Math.cos(timeSeconds * 0.11) * 50
-  const px = reducedMotion ? 0 : pointer.x * 140
-  const py = reducedMotion ? 0 : pointer.y * 90
-  const ease = exitProgress * exitProgress * (3 - 2 * exitProgress)
-  // Gently tilt to a fresh slice of the Milky Way galactic plane on the far side of the black hole.
-  const yaw = 0.55 + (reducedMotion ? 0 : (driftX + px) * -0.000018)
-  const pitch = 0.22 - (1 - ease) * 0.18 + (reducedMotion ? 0 : (driftY + py) * 0.000018)
+  const driftX = reducedMotion ? 0 : Math.sin(timeSeconds * 0.16) * 110
+  const driftY = reducedMotion ? 0 : Math.cos(timeSeconds * 0.12) * 55
+  const px = reducedMotion ? 0 : pointer.x * 180
+  const py = reducedMotion ? 0 : pointer.y * 110
+  const remain = Math.max(0, Math.min(1, 1 - exitProgress))
+  const exitEase = remain * remain * (3 - 2 * remain)
+  const exitPitch = exitEase * 0.24
+  const eye = camToWorld(driftX + px, driftY + py + exitEase * 720, 0)
+
+  const yaw = reducedMotion ? 0 : (driftX + px) * -0.000018
+  const pitch = (reducedMotion ? 0 : (driftY + py) * 0.000018) + exitPitch
   const back = normalized(add(add(BASE_BASIS.back, scale(BASE_BASIS.right, yaw)), scale(BASE_BASIS.up, -pitch)))
   const right = normalized(cross(BASE_BASIS.up, back))
   const up = cross(back, right)
+
   return {
-    eye: [0, 0, 0],
+    eye,
     right,
     up,
     back,
@@ -302,6 +364,28 @@ export function bridgeEndpoints(
   const marsLocal = marsDisplacedLocal ?? scale(marsUnit, bodies.mars.radius)
   const marsPoint = add(bodies.mars.center, geographicToWorld(bodies.mars, marsLocal))
   const marsNormal = normalized(geographicToWorld(bodies.mars, marsUnit))
+
+  const earthLocal = scale(earthSurfaceUnit(earthTarget.latitude, earthTarget.longitude), EARTH_EQUATORIAL_KM)
+  const earthUnit = geoDirection(earthTarget.latitude, earthTarget.longitude)
+  const earthPoint = add(bodies.earth.center, geographicToWorld(bodies.earth, earthLocal))
+  const earthNormal = normalized(geographicToWorld(bodies.earth, earthUnit))
+
+  return { marsPoint, marsNormal, earthPoint, earthNormal }
+}
+
+/**
+ * Compute exact 3D world-space endpoints for the mirrored Moon -> Earth filament
+ * from Tranquility Base on the Moon to the live peak Apollo 11 Earth analogue coordinate.
+ */
+export function moonBridgeEndpoints(
+  bodies: SolarBodies,
+  earthTarget: { latitude: number; longitude: number },
+  moonDisplacedLocal?: Vec3 | null,
+): BridgeEndpoints {
+  const moonUnit = geoDirection(HERO_MOON_SITE.latitude, HERO_MOON_SITE.longitude)
+  const moonLocal = moonDisplacedLocal ?? scale(moonUnit, bodies.moon.radius)
+  const marsPoint = add(bodies.moon.center, geographicToWorld(bodies.moon, moonLocal))
+  const marsNormal = normalized(geographicToWorld(bodies.moon, moonUnit))
 
   const earthLocal = scale(earthSurfaceUnit(earthTarget.latitude, earthTarget.longitude), EARTH_EQUATORIAL_KM)
   const earthUnit = geoDirection(earthTarget.latitude, earthTarget.longitude)

@@ -182,6 +182,7 @@ export class BridgeOverlay {
     timeSeconds: number,
     reducedMotion: boolean,
     opacity = 1,
+    mirror = false,
   ) {
     if (this.destroyed || opacity <= 0.001) return
     const tanY = Math.tan(FOV / 2)
@@ -189,25 +190,31 @@ export class BridgeOverlay {
     const halfWidthPx = 5.5 * ratio
     this.uniformData.set([width, height, tanX, tanY], 0)
     this.uniformData.set([frame.near, timeSeconds, reducedMotion ? 1 : 0, opacity], 4)
-    // Warm Martian amber-ivory at origin -> luminous Magma gold-coral at Earth peak.
-    this.uniformData.set([1.28, 0.72, 0.44, halfWidthPx], 8)
-    this.uniformData.set([1.55, 0.62, 0.36, 0], 12)
+    if (mirror) {
+      // Cool lunar silver-ivory at Moon origin -> luminous Magma gold-coral at Earth peak.
+      this.uniformData.set([1.06, 1.14, 1.34, halfWidthPx], 8)
+      this.uniformData.set([1.55, 0.64, 0.36, 0], 12)
+    } else {
+      // Warm Martian amber-ivory at origin -> luminous Magma gold-coral at Earth peak.
+      this.uniformData.set([1.28, 0.72, 0.44, halfWidthPx], 8)
+      this.uniformData.set([1.55, 0.62, 0.36, 0], 12)
+    }
     this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformData)
 
     // Compute a single graceful, non-hooking 3D cubic Bezier arch sweeping across
-    // space from Mars (p0) into Earth's glowing analogue peak (p3).
-    const p0 = add(endpoints.marsPoint, scale(endpoints.marsNormal, 22))
+    // space from Mars/Moon (p0) into Earth's glowing analogue peak (p3).
+    const p0 = add(endpoints.marsPoint, scale(endpoints.marsNormal, mirror ? 14 : 22))
     const p3 = add(endpoints.earthPoint, scale(endpoints.earthNormal, 40))
     const chord = subtract(p3, p0)
     const span = length(chord)
     const chordDir = normalized(chord)
-    // On wide desktop, bow gently up-and-left across the Milky Way; on portrait mobile,
-    // use a tighter gentle upward-right bow staying inside the narrow viewport while
-    // lifting cleanly off Mars's foreground surface.
+    // On wide desktop, bow gently up-and-outward across the Milky Way (up-left for Mars->Earth,
+    // up-right for Moon->Earth); on portrait mobile, keep a tighter arch inside the narrow viewport.
     const narrow = frame.aspect < 0.95
+    const dirSign = mirror ? -1 : 1
     const rawLift = narrow
-      ? add(scale(frame.right, 0.48), scale(frame.up, 0.32))
-      : add(scale(frame.up, 0.88), scale(frame.right, -0.34))
+      ? add(scale(frame.right, 0.48 * dirSign), scale(frame.up, 0.32))
+      : add(scale(frame.up, 0.88), scale(frame.right, -0.34 * dirSign))
     const liftDir = normalized(subtract(rawLift, scale(chordDir, dot(rawLift, chordDir))))
     const archHeight = span * (narrow ? 0.048 : 0.125)
     const p1 = add(

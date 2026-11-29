@@ -19,6 +19,33 @@ export const HERO_MARS_SITE = {
   longitude: 77.4508,
 } as const
 
+/** Apollo 11 landing site at Tranquility Base, Moon. */
+export const HERO_MOON_SITE = {
+  name: 'Tranquility Base',
+  latitude: 0.674,
+  longitude: 23.473,
+} as const
+
+/**
+ * Self-contained Apollo 11 Tranquility Base analogue shader for the bottom
+ * Moon -> Earth mirror vista (and the Atlas Tranquility Base preset).
+ * Peaks in the Sonoran/Mojave Desert (~32.9°N, 114.7°W), ~137° across Earth
+ * from Jezero Crater's Namib peak so the closing vista naturally faces the
+ * opposite hemisphere of Earth.
+ */
+export const HERO_MOON_SCORE_SHADER = /* wgsl */ `// Apollo 11 · Tranquility Base (exposed bare plains)
+fn score(cell: EarthCell) -> f32 {
+  if (cell.terrain_valid_fraction < 0.9 || cell.landcover_valid_fraction < 0.9 ||
+      !has_data(cell.slope_mean_deg) || !has_data(cell.relief_5km_m) ||
+      !has_data(cell.bare_fraction)) {
+    return NO_SCORE;
+  }
+  let slope_err = (cell.slope_mean_deg - 1.4) / 1.5;
+  let relief_err = (cell.relief_5km_m - 65.0) / 85.0;
+  let terrain = exp(-0.5 * (slope_err * slope_err + relief_err * relief_err));
+  return terrain * smoothstep(0.2, 0.8, cell.bare_fraction);
+}`
+
 /**
  * Self-contained Jezero Crater terrain analogue shader that runs directly on
  * the resident WebGPU EarthScore dataset without needing an external API call.
@@ -178,18 +205,7 @@ fn score(cell: EarthCell) -> f32 {
         name: 'Tranquility Base · Exposed plains',
         description: 'Flat 1 km slope and gentle 5 km relief on bare exposed ground',
         filename: 'apollo-11.wgsl',
-        source: `// Apollo 11 · Tranquility Base (exposed bare plains)
-fn score(cell: EarthCell) -> f32 {
-  if (cell.terrain_valid_fraction < 0.9 || cell.landcover_valid_fraction < 0.9 ||
-      !has_data(cell.slope_mean_deg) || !has_data(cell.relief_5km_m) ||
-      !has_data(cell.bare_fraction)) {
-    return NO_SCORE;
-  }
-  let slope_err = (cell.slope_mean_deg - 1.4) / 1.5;
-  let relief_err = (cell.relief_5km_m - 65.0) / 85.0;
-  let terrain = exp(-0.5 * (slope_err * slope_err + relief_err * relief_err));
-  return terrain * smoothstep(0.2, 0.8, cell.bare_fraction);
-}`,
+        source: HERO_MOON_SCORE_SHADER,
       }
     }
     return {

@@ -213,6 +213,14 @@ function writeSurfaceUniforms(out: Float32Array, p: SurfaceUniformParams) {
 }
 
 type ComputedSource = { layout: ScoreLayout; bestAddress: number | null }
+type SavedScoreSlot = {
+  textures: ScoreTextures
+  computed: ComputedSource
+  distribution: ScoreDistribution
+  score: ScoreDescription
+  entries: number
+  bytes: number
+}
 type OrbitView = { rotation: Rotation; zoom: number; center: Vec3 }
 type SurfacePipelines = {
   layout: GPUBindGroupLayout
@@ -615,6 +623,8 @@ export class SurfaceRenderer {
   private cursor: { x: number; y: number } | null = null
   private scoreMap: ScoreTextures | null = null
   private spareScoreMap: ScoreTextures | null = null
+  private readonly scoreSlots = new Map<string, SavedScoreSlot>()
+  private activeScoreSlot: string | null = null
   private bankSize = 256
   private earthTexture!: GPUTexture
   private earthOwned = true
@@ -1010,7 +1020,7 @@ export class SurfaceRenderer {
             this.solarSettings.assetUrl,
             this.solarSettings.loadTerrain,
             this.heroStage
-              ? { bodies: this.heroStage.bodies, eagerTerrain: true, albedoMaxWidths: { moon: 512, mars: 4096 } }
+              ? { bodies: this.heroStage.bodies, eagerTerrain: true, albedoMaxWidths: { moon: 4096, mars: 4096 } }
               : undefined,
           )
         : Promise.resolve(undefined),
@@ -1217,6 +1227,102 @@ export class SurfaceRenderer {
       })
   }
 
+  private isSlotOwned(textures: ScoreTextures | null): boolean {
+    if (!textures) return false
+    for (const slot of this.scoreSlots.values()) {
+      if (slot.textures === textures) return true
+    }
+    return false
+  }
+
+  /**
+   * Prepare and retain a computed score texture set under a named slot without
+   * interrupting the currently displayed score map (unless that slot is active).
+   */
+  async cacheComputedScores(
+    slot: string,
+    earth: EarthScore,
+    { name, description }: ScoreDescription,
+    signal?: AbortSignal,
+  ): Promise<{ latitude: number; longitude: number; score: number } | null> {
+    signal?.throwIfAborted()
+    const device = this.computeDevice
+    if (!device) throw new Error('WebGPU is still initializing. Try again shortly.')
+    const bankCount = this.scoreMap!.banks.length
+    const sites = earth.layout.sites.length
+    const existing = this.scoreSlots.get(slot)
+    const canReuseExisting =
+      existing &&
+      existing.textures !== this.scoreMap &&
+      scoreTexturesMatch(existing.textures, this.bankSize, bankCount, sites)
+    const { textures, histogram, bestAddress, bytes } = await prepareComputedScores(
+      device,
+      earth,
+      this.bankSize,
+      bankCount,
+      signal,
+      canReuseExisting ? existing.textures : undefined,
+    )
+    if (signal?.aborted || this.computeDevice !== device) {
+      if (!canReuseExisting) destroyScoreTextures(textures)
+      signal?.throwIfAborted()
+      throw new Error('The WebGPU device changed while preparing scores.')
+    }
+    const previous = this.scoreSlots.get(slot)
+    if (previous && previous.textures !== textures && previous.textures !== this.scoreMap) {
+      destroyScoreTextures(previous.textures)
+    }
+    const distribution = new ScoreDistribution(histogram)
+    const entry: SavedScoreSlot = {
+      textures,
+      computed: { layout: earth.layout, bestAddress },
+      distribution,
+      score: { name, description },
+      entries: earth.layout.rows,
+      bytes,
+    }
+    this.scoreSlots.set(slot, entry)
+    if (this.activeScoreSlot === slot) {
+      const oldMap = this.scoreMap
+      this.scoreMap = entry.textures
+      this.computed = entry.computed
+      this.bindResources()
+      if (oldMap && oldMap !== entry.textures && !this.isSlotOwned(oldMap)) {
+        destroyScoreTextures(oldMap)
+      }
+      this.publishScoreInfo(entry.score, entry.distribution, entry.entries, entry.bytes)
+      this.invalidate()
+    }
+    if (!distribution.valid || bestAddress === null) return null
+    const center = earth.layout.locate(bestAddress)?.center
+    return center ? { latitude: center.latitude, longitude: center.longitude, score: distribution.best } : null
+  }
+
+  /** Instant O(1) swap to a previously cached score slot (no GPU recompute). */
+  activateScoreSlot(slot: string): boolean {
+    if (this.activeScoreSlot === slot) return true
+    const entry = this.scoreSlots.get(slot)
+    if (!entry) return false
+    const previous = this.scoreMap
+    this.scoreMap = entry.textures
+    this.computed = entry.computed
+    this.activeScoreSlot = slot
+    this.bindResources()
+    if (previous && previous !== entry.textures && !this.isSlotOwned(previous)) {
+      if (
+        !this.spareScoreMap &&
+        scoreTexturesMatch(previous, this.bankSize, entry.textures.banks.length, entry.computed.layout.sites.length)
+      ) {
+        this.spareScoreMap = previous
+      } else {
+        destroyScoreTextures(previous)
+      }
+    }
+    this.publishScoreInfo(entry.score, entry.distribution, entry.entries, entry.bytes)
+    this.invalidate()
+    return true
+  }
+
   /**
    * Publish previously dispatched scores from this device. The caller owns
    * EarthScore and serializes dispatches that share its output buffers.
@@ -1266,11 +1372,14 @@ export class SurfaceRenderer {
       const previous = this.scoreMap!
       this.scoreMap = textures
       this.computed = { layout: earth.layout, bestAddress }
+      this.activeScoreSlot = null
       this.bindResources()
-      if (!this.spareScoreMap && scoreTexturesMatch(previous, this.bankSize, bankCount, sites)) {
-        this.spareScoreMap = previous
-      } else {
-        destroyScoreTextures(previous)
+      if (!this.isSlotOwned(previous)) {
+        if (!this.spareScoreMap && scoreTexturesMatch(previous, this.bankSize, bankCount, sites)) {
+          this.spareScoreMap = previous
+        } else {
+          destroyScoreTextures(previous)
+        }
       }
       const entries = earth.layout.rows
       const distribution = new ScoreDistribution(histogram)
@@ -2691,9 +2800,14 @@ export class SurfaceRenderer {
     this.earthOwned = this.terrainOwned = this.terrainNormalsOwned = false
     this.earthReady = false
     this.terrainGpuReady = false
-    if (this.scoreMap) destroyScoreTextures(this.scoreMap)
+    const uniqueScoreMaps = new Set<ScoreTextures>()
+    if (this.scoreMap) uniqueScoreMaps.add(this.scoreMap)
+    if (this.spareScoreMap) uniqueScoreMaps.add(this.spareScoreMap)
+    for (const slot of this.scoreSlots.values()) uniqueScoreMaps.add(slot.textures)
+    for (const map of uniqueScoreMaps) destroyScoreTextures(map)
+    this.scoreSlots.clear()
+    this.activeScoreSlot = null
     this.scoreMap = null
-    if (this.spareScoreMap) destroyScoreTextures(this.spareScoreMap)
     this.spareScoreMap = null
     this.uniformBuffer?.destroy()
     this.loupeUniform?.destroy()

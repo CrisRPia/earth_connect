@@ -11,10 +11,13 @@ import {
   bridgeEndpoints,
   buildBridgeBodies,
   buildBridgeFrame,
-  buildExitSkyFrame,
-  buildSkyOnlyBodies,
+  buildExitMoonBodies,
+  buildExitMoonFrame,
   HERO_BRIDGE_SCORE_SHADER,
   HERO_MARS_SITE,
+  HERO_MOON_SCORE_SHADER,
+  HERO_MOON_SITE,
+  moonBridgeEndpoints,
   projectSkyBox,
 } from './bridgeScene.ts'
 import { ConstellationTitleOverlay, StardustCtaOverlay } from './constellationTitle.ts'
@@ -50,12 +53,15 @@ export function BridgeHero({
   const scrollerRef = useRef<HTMLElement>(null)
   const trackRef = useRef<HTMLDivElement>(null)
   const exitTrackRef = useRef<HTMLDivElement>(null)
+  const exitStickyRef = useRef<HTMLDivElement>(null)
   const stickyRef = useRef<HTMLDivElement>(null)
   const siteShellRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const titleStageRef = useRef<HTMLDivElement>(null)
   const ctaStageRef = useRef<HTMLAnchorElement>(null)
+  const exitCtaStageRef = useRef<HTMLAnchorElement>(null)
   const scrollCueRef = useRef<HTMLButtonElement>(null)
+  const exitScrollCueRef = useRef<HTMLButtonElement>(null)
   const cancelScrollAnimRef = useRef<(() => void) | null>(null)
   const rendererRef = useRef<SurfaceRenderer | null>(null)
   const ctaOverlayRef = useRef<StardustCtaOverlay | null>(null)
@@ -95,8 +101,8 @@ export function BridgeHero({
       scrollProgressRef.current = progress
 
       const siteRect = siteShell.getBoundingClientRect()
-      const exitStartBottom = vh * 1.18
-      const exitEndBottom = -vh * 0.45
+      const exitStartBottom = vh * 1.12
+      const exitEndBottom = Math.min(-vh * 0.5, vh - exitTrack.offsetHeight + 4)
       const exitProgress =
         progress >= 0.96
           ? Math.max(0, Math.min(1, (exitStartBottom - siteRect.bottom) / Math.max(1, exitStartBottom - exitEndBottom)))
@@ -169,6 +175,26 @@ export function BridgeHero({
         ctaStageRef.current.tabIndex = ctaHidden ? -1 : 0
         ctaStageRef.current.ariaHidden = ctaHidden ? 'true' : null
       }
+      if (exitCtaStageRef.current) {
+        const exitCtaHidden = exitProgress < 0.62
+        exitCtaStageRef.current.style.pointerEvents = exitCtaHidden ? 'none' : 'auto'
+        exitCtaStageRef.current.tabIndex = exitCtaHidden ? -1 : 0
+        exitCtaStageRef.current.ariaHidden = exitCtaHidden ? 'true' : null
+      }
+      if (progress > 0.36 && exitProgress < 0.62) {
+        ctaOverlayRef.current?.setHovered(false)
+        ctaOverlayRef.current?.setPressed(false)
+      }
+      if (exitStickyRef.current) {
+        const exitCueOpacity = Math.max(0, Math.min(1, (exitProgress - 0.88) / 0.1))
+        exitStickyRef.current.style.setProperty('--exit-scroll-cue-opacity', exitCueOpacity.toFixed(3))
+      }
+      if (exitScrollCueRef.current) {
+        const exitCueHidden = exitProgress < 0.9
+        exitScrollCueRef.current.style.pointerEvents = exitCueHidden ? 'none' : 'auto'
+        exitScrollCueRef.current.tabIndex = exitCueHidden ? -1 : 0
+        exitScrollCueRef.current.ariaHidden = exitCueHidden ? 'true' : null
+      }
 
       // Pause the hero WebGPU renderer when reading inside the pitch-black event horizon (0% GPU),
       // and wake it seamlessly for the hero entry and the bottom starry-sky exit.
@@ -207,11 +233,12 @@ export function BridgeHero({
     const pointerTarget = { x: 0, y: 0 }
     const pointerSmooth = { x: 0, y: 0 }
 
-    let earthTarget: Coordinates = { latitude: 30, longitude: 88 }
+    let earthTarget: Coordinates = { latitude: -26.28, longitude: 15.55 }
+    let moonEarthTarget: Coordinates = { latitude: 32.93, longitude: -114.67 }
     let currentAspect = Math.max(0.55, canvas.clientWidth / Math.max(1, canvas.clientHeight))
     let currentBodies: SolarBodies = buildBridgeBodies(currentAspect, earthTarget)
-    const skyOnlyBodies: SolarBodies = buildSkyOnlyBodies()
-    let showingSkyOnly = false
+    let currentExitBodies: SolarBodies = buildExitMoonBodies(currentAspect, moonEarthTarget)
+    let showingExit = false
     let renderer: SurfaceRenderer | undefined
     let overlay: BridgeOverlay | undefined
     let titleOverlay: ConstellationTitleOverlay | undefined
@@ -221,6 +248,7 @@ export function BridgeHero({
     let worldReleaseTimer: number | undefined
     let notifiedReady = false
     let scoreReady = false
+    let moonScoreReady = false
     let deviceController: AbortController | null = null
 
     const signalReady = () => {
@@ -262,16 +290,20 @@ export function BridgeHero({
 
     let restTitleBox = layoutOffsetInSticky(titleStageRef.current, stickyRef.current)
     let restCtaBox = layoutOffsetInSticky(ctaStageRef.current, stickyRef.current)
+    let restExitCtaBox = layoutOffsetInSticky(exitCtaStageRef.current, exitStickyRef.current)
     let cachedCanvasRect = canvas.getBoundingClientRect()
     const syncRestLayout = () => {
       restTitleBox = layoutOffsetInSticky(titleStageRef.current, stickyRef.current)
       restCtaBox = layoutOffsetInSticky(ctaStageRef.current, stickyRef.current)
+      restExitCtaBox = layoutOffsetInSticky(exitCtaStageRef.current, exitStickyRef.current)
       cachedCanvasRect = canvas.getBoundingClientRect()
     }
     const layoutObserver = new ResizeObserver(syncRestLayout)
     if (stickyRef.current) layoutObserver.observe(stickyRef.current)
     if (titleStageRef.current) layoutObserver.observe(titleStageRef.current)
     if (ctaStageRef.current) layoutObserver.observe(ctaStageRef.current)
+    if (exitStickyRef.current) layoutObserver.observe(exitStickyRef.current)
+    if (exitCtaStageRef.current) layoutObserver.observe(exitCtaStageRef.current)
     window.addEventListener('resize', syncRestLayout, { passive: true, signal })
 
     const releaseHeroDeviceResources = () => {
@@ -291,6 +323,7 @@ export function BridgeHero({
       world?.release()
       world = undefined
       scoreReady = false
+      moonScoreReady = false
     }
 
     type HeroOverlayBundle = {
@@ -372,18 +405,20 @@ export function BridgeHero({
               if (Math.abs(aspect - currentAspect) > 0.004) {
                 currentAspect = aspect
                 currentBodies = buildBridgeBodies(aspect, earthTarget)
+                currentExitBodies = buildExitMoonBodies(aspect, moonEarthTarget)
                 const solar = renderer?.solarScene
-                if (solar && !inExit) solar.bodies = currentBodies
+                if (solar) solar.bodies = inExit ? currentExitBodies : currentBodies
               }
-              if (inExit !== showingSkyOnly) {
-                showingSkyOnly = inExit
+              if (inExit !== showingExit) {
+                showingExit = inExit
                 const solar = renderer?.solarScene
-                if (solar) solar.bodies = inExit ? skyOnlyBodies : currentBodies
+                if (solar) solar.bodies = inExit ? currentExitBodies : currentBodies
+                renderer?.activateScoreSlot(inExit ? 'moon' : 'mars')
               }
               pointerSmooth.x += (pointerTarget.x - pointerSmooth.x) * 0.06
               pointerSmooth.y += (pointerTarget.y - pointerSmooth.y) * 0.06
               if (inExit) {
-                return buildExitSkyFrame(
+                return buildExitMoonFrame(
                   aspect,
                   timeSeconds,
                   pointerSmooth,
@@ -402,10 +437,13 @@ export function BridgeHero({
             prepareOverlay: (encoder, frame, width, height, ratio, timeSeconds) => {
               const canvasRect = cachedCanvasRect
               if (canvasRect.width <= 1 || canvasRect.height <= 1) return
-              if (scrollProgressRef.current >= 0.96 || exitProgressRef.current > 0.001) return
+              const inExit = exitProgressRef.current > 0.001
+              if (scrollProgressRef.current >= 0.96 && !inExit) return
               const scaleX = width / canvasRect.width
               const scaleY = height / canvasRect.height
-              const bhGeom = computeBlackHoleGeometry(scrollProgressRef.current, width / Math.max(1, height))
+              const lensGeom = inExit
+                ? computeExitBlackHoleGeometry(exitProgressRef.current, width / Math.max(1, height))
+                : computeBlackHoleGeometry(scrollProgressRef.current, width / Math.max(1, height))
               const prepareSkyOverlay = (
                 target: ConstellationTitleOverlay | StardustCtaOverlay | undefined,
                 restBox: { left: number; top: number; width: number; height: number } | null,
@@ -431,14 +469,39 @@ export function BridgeHero({
                   timeSeconds,
                   reducedMotion.matches,
                   1,
-                  bhGeom,
+                  lensGeom,
                 )
               }
-              prepareSkyOverlay(titleOverlay, restTitleBox, titleStageRef.current)
-              prepareSkyOverlay(ctaOverlay, restCtaBox, ctaStageRef.current)
+              if (inExit) {
+                prepareSkyOverlay(ctaOverlay, restExitCtaBox, exitCtaStageRef.current)
+              } else {
+                prepareSkyOverlay(titleOverlay, restTitleBox, titleStageRef.current)
+                prepareSkyOverlay(ctaOverlay, restCtaBox, ctaStageRef.current)
+              }
             },
             drawOverlay: (pass, frame, width, height, ratio, timeSeconds) => {
-              if (scrollProgressRef.current >= 0.96 || exitProgressRef.current > 0.001) return
+              const inExit = exitProgressRef.current > 0.001
+              if (scrollProgressRef.current >= 0.96 && !inExit) return
+              if (inExit) {
+                if (overlay && moonScoreReady) {
+                  const moonLocal = renderer?.solarScene?.sourcePosition('moon', HERO_MOON_SITE)
+                  const endpoints = moonBridgeEndpoints(currentExitBodies, moonEarthTarget, moonLocal)
+                  overlay.draw(
+                    pass,
+                    frame,
+                    endpoints,
+                    width,
+                    height,
+                    ratio,
+                    timeSeconds,
+                    reducedMotion.matches,
+                    1,
+                    true,
+                  )
+                }
+                ctaOverlay?.draw(pass)
+                return
+              }
               if (overlay && scoreReady) {
                 const marsLocal = renderer?.solarScene?.sourcePosition('mars', HERO_MARS_SITE)
                 const endpoints = bridgeEndpoints(currentBodies, earthTarget, marsLocal)
@@ -547,7 +610,8 @@ export function BridgeHero({
               s.throwIfAborted()
               await earth.dispatchShader(HERO_BRIDGE_SCORE_SHADER, s)
               s.throwIfAborted()
-              await instance.setComputedScores(
+              await instance.cacheComputedScores(
+                'mars',
                 earth,
                 {
                   name: 'Jezero Crater analogue',
@@ -555,7 +619,47 @@ export function BridgeHero({
                 },
                 s,
               )
+              instance.activateScoreSlot('mars')
             })
+          },
+        })
+
+        // Compute the bottom Moon -> Earth Apollo 11 analogue in the background right after hero reveal
+        // while the EarthScore compute buffers are still warm, adding zero startup latency.
+        boot.task('hero-exit-score', {
+          tier: 'background',
+          after: ['hero-score'],
+          recordTiming: false,
+          run: async ({ get, signal: s }) => {
+            const instance = get<SurfaceRenderer>('hero-renderer')
+            const { lease, earth } = get<{
+              lease: ReturnType<EarthWorkspaceResources['acquireWorld']>
+              earth: Awaited<ReturnType<EarthWorkspaceResources['acquireWorld']>['loading']>
+            }>('hero-world')
+            await lease.publish(async () => {
+              s.throwIfAborted()
+              await earth.dispatchShader(HERO_MOON_SCORE_SHADER, s)
+              s.throwIfAborted()
+              const bestMoon = await instance.cacheComputedScores(
+                'moon',
+                earth,
+                {
+                  name: 'Tranquility Base analogue',
+                  description: 'Flat exposed plains matching the Apollo 11 landing ellipse',
+                },
+                s,
+              )
+              if (bestMoon && !s.aborted) {
+                moonEarthTarget = { latitude: bestMoon.latitude, longitude: bestMoon.longitude }
+                currentExitBodies = buildExitMoonBodies(currentAspect, moonEarthTarget)
+              }
+            })
+            if (s.aborted) return
+            moonScoreReady = true
+            if (exitProgressRef.current > 0.001) {
+              instance.setHeroBodies(currentExitBodies)
+              instance.activateScoreSlot('moon')
+            }
           },
         })
 
@@ -593,7 +697,7 @@ export function BridgeHero({
         if (best) {
           earthTarget = { latitude: best.latitude, longitude: best.longitude }
           currentBodies = buildBridgeBodies(currentAspect, earthTarget)
-          instance.setHeroBodies(currentBodies)
+          if (exitProgressRef.current <= 0.001) instance.setHeroBodies(currentBodies)
         }
         scoreReady = true
 
@@ -666,6 +770,48 @@ export function BridgeHero({
     }
   }, [assets, resources])
 
+  const smoothScrollTo = (targetTop: number, durationMs = HERO_SCROLL_CUE_MS) => {
+    const scroller = scrollerRef.current
+    if (!scroller) return
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    if (reduced) {
+      scroller.scrollTop = targetTop
+      return
+    }
+    cancelScrollAnimRef.current?.()
+    const startTop = scroller.scrollTop
+    const delta = targetTop - startTop
+    if (Math.abs(delta) < 1) return
+    const startMs = performance.now()
+    let rafId = 0
+    const cancel = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId)
+        rafId = 0
+      }
+      scroller.removeEventListener('wheel', cancel)
+      scroller.removeEventListener('touchstart', cancel)
+      window.removeEventListener('keydown', cancel)
+      if (cancelScrollAnimRef.current === cancel) cancelScrollAnimRef.current = null
+    }
+    cancelScrollAnimRef.current = cancel
+    scroller.addEventListener('wheel', cancel, { passive: true, once: true })
+    scroller.addEventListener('touchstart', cancel, { passive: true, once: true })
+    window.addEventListener('keydown', cancel, { once: true })
+    const step = (now: number) => {
+      const t = Math.min(1, (now - startMs) / durationMs)
+      // Smooth cubic ease-in-out so the black hole swells gently, sweeps cleanly across the planets, and settles softly.
+      const eased = t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2
+      scroller.scrollTop = startTop + delta * eased
+      if (t < 1) {
+        rafId = requestAnimationFrame(step)
+      } else {
+        cancel()
+      }
+    }
+    rafId = requestAnimationFrame(step)
+  }
+
   return (
     <section
       ref={scrollerRef}
@@ -710,48 +856,10 @@ export function BridgeHero({
             className="bridge-hero-scroll-cue"
             aria-label="Scroll down into Earth Connect"
             onClick={() => {
-              const scroller = scrollerRef.current
               const track = trackRef.current
               const sticky = stickyRef.current
-              if (!scroller || !track || !sticky) return
-              const targetTop = Math.max(0, Math.round(track.offsetHeight - sticky.offsetHeight))
-              const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-              if (reduced) {
-                scroller.scrollTop = targetTop
-                return
-              }
-              cancelScrollAnimRef.current?.()
-              const startTop = scroller.scrollTop
-              const delta = targetTop - startTop
-              if (Math.abs(delta) < 1) return
-              const startMs = performance.now()
-              let rafId = 0
-              const cancel = () => {
-                if (rafId) {
-                  cancelAnimationFrame(rafId)
-                  rafId = 0
-                }
-                scroller.removeEventListener('wheel', cancel)
-                scroller.removeEventListener('touchstart', cancel)
-                window.removeEventListener('keydown', cancel)
-                if (cancelScrollAnimRef.current === cancel) cancelScrollAnimRef.current = null
-              }
-              cancelScrollAnimRef.current = cancel
-              scroller.addEventListener('wheel', cancel, { passive: true, once: true })
-              scroller.addEventListener('touchstart', cancel, { passive: true, once: true })
-              window.addEventListener('keydown', cancel, { once: true })
-              const step = (now: number) => {
-                const t = Math.min(1, (now - startMs) / HERO_SCROLL_CUE_MS)
-                // Smooth cubic ease-in-out so the black hole swells gently, sweeps cleanly across the planets, and settles softly.
-                const eased = t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2
-                scroller.scrollTop = startTop + delta * eased
-                if (t < 1) {
-                  rafId = requestAnimationFrame(step)
-                } else {
-                  cancel()
-                }
-              }
-              rafId = requestAnimationFrame(step)
+              if (!track || !sticky) return
+              smoothScrollTo(Math.max(0, Math.round(track.offsetHeight - sticky.offsetHeight)))
             }}
           >
             <svg viewBox="0 0 28 14" width="28" height="14" aria-hidden="true">
@@ -783,8 +891,78 @@ export function BridgeHero({
         />
       </main>
 
-      {/* Bottom runway where the black hole recedes upward, leaving just the Milky Way sky */}
-      <div ref={exitTrackRef} className="bridge-exit-scroll-track" aria-hidden="true" />
+      {/* Bottom mirror vista: black hole crests at top as Moon -> Earth and Explore emerge */}
+      <div ref={exitTrackRef} className="bridge-exit-scroll-track">
+        <div ref={exitStickyRef} className="bridge-exit-sticky">
+          <button
+            ref={exitScrollCueRef}
+            type="button"
+            className="bridge-exit-scroll-cue"
+            aria-label="Scroll back to top"
+            onClick={() => smoothScrollTo(0, 2200)}
+          >
+            <svg viewBox="0 0 28 14" width="28" height="14" aria-hidden="true">
+              <path
+                d="M4.5 10.5L14 3L23.5 10.5"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.35"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
+          <a
+            ref={exitCtaStageRef}
+            className="bridge-exit-cta"
+            href="/find"
+            aria-label="Explore workspace"
+            aria-busy={opening || undefined}
+            aria-disabled={opening || undefined}
+            onPointerEnter={() => {
+              onPrefetchWorkspace?.()
+              ctaOverlayRef.current?.setHovered(true)
+              rendererRef.current?.invalidateHeroFrame()
+            }}
+            onPointerLeave={() => {
+              ctaOverlayRef.current?.setHovered(false)
+              ctaOverlayRef.current?.setPressed(false)
+              rendererRef.current?.invalidateHeroFrame()
+            }}
+            onPointerDown={() => {
+              if (!opening) {
+                ctaOverlayRef.current?.setPressed(true)
+                rendererRef.current?.invalidateHeroFrame()
+              }
+            }}
+            onPointerUp={() => {
+              ctaOverlayRef.current?.setPressed(false)
+              rendererRef.current?.invalidateHeroFrame()
+            }}
+            onFocus={() => {
+              onPrefetchWorkspace?.()
+              ctaOverlayRef.current?.setFocused(true)
+              rendererRef.current?.invalidateHeroFrame()
+            }}
+            onBlur={() => {
+              ctaOverlayRef.current?.setFocused(false)
+              ctaOverlayRef.current?.setPressed(false)
+              rendererRef.current?.invalidateHeroFrame()
+            }}
+            onClick={event => {
+              if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return
+              event.preventDefault()
+              if (opening) return
+              if (event.detail > 0 && !(ctaOverlayRef.current?.hitTestClient(event.clientX, event.clientY) ?? true))
+                return
+              event.currentTarget.blur()
+              onOpenWorkspace()
+            }}
+          >
+            <span className="bridge-hero-cta-a11y">Explore</span>
+          </a>
+        </div>
+      </div>
     </section>
   )
 }
