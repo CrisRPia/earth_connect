@@ -6,17 +6,23 @@ Welcome to **Earth Connect**. This guide explains how the codebase is structured
 
 ## 1. What Earth Connect Does & The Core Mental Model
 
-Earth Connect helps users explore planetary analogues: pick a site on the **Moon** or **Mars** (or define custom geophysical criteria), write or generate a scoring function in **WGSL** (`fn score(cell: EarthCell) -> f32`), and evaluate it across **~31.88 million 4 km Earth land cells** in roughly **14 ms** on the user's GPU, painted live onto an interactive 3D Earth/Moon/Mars sky.
+Earth Connect helps users explore planetary analogues: pick a site on the **Moon** or **Mars** (or define custom geophysical criteria), write or generate a scoring function in **WGSL** (`fn score(cell: EarthCell) -> f32`), and evaluate it across **~31.88 million valid 4 km Earth cells** (out of 35.55 million stored MODIS sinusoidal addresses) in roughly **14 ms** on the user's GPU, painted live onto an interactive 3D Earth/Moon/Mars sky.
+
+The app serves two routes from a single bundle:
+
+- **`/` — Landing Page & Editorial (`src/hero/`):** Opens with a WebGPU Mars-to-Earth bridge and stardust constellation title, transitions through a gravitational black-hole lens into an editorial showcase (live rotatable Equal Earth analogue map, assistant trace preview, and crew stage), and closes on a mirrored Moon-to-Earth vista. The heavy Monaco/WGSL workbench is **not** loaded here; it is lazily imported only when entering `/find` (or prefetched on CTA hover).
+- **`/find` — Shared Sky Workspace (`src/workspace/`):** The full interactive 3D Earth/Moon/Mars explorer paired with a dockable Monaco/VS Code WGSL editor, live language server, and point-sampling tools.
 
 ### The Crucial Architectural Shift ("Where is the database?")
 
 If you are coming from a traditional web app (React frontend → REST/GraphQL API → SQL/DuckDB database → server cache), Earth Connect works differently:
 
 - **There is no database or backend query engine for Earth scoring.**
-- All frozen 4 km Earth measurements live as **36 Zstandard-compressed chunks** (alongside terrain and texture assets, ~395 MB total across 60 files) hosted on a static Cloudflare CDN (`https://earth-connect-assets.pages.dev`, pinned in [`cdn/pinned-release.json`](../cdn/pinned-release.json)).
-- On first load, the browser downloads the pinned release, verifies every file's SHA-256 hash, and persists it locally in **IndexedDB** (`earth-connect-release-data`). Subsequent loads read directly from IndexedDB with zero network transfer.
-- Four Web Workers decompress the chunks using a Rust-compiled `zstd.wasm` module and upload the unpacked dataset (~534 MB) straight into **WebGPU storage buffers** in GPU memory.
-- Every query compiles the user's WGSL `score(cell)` function into a **WebGPU compute shader** and executes it locally on the user's GPU. Because queries run locally in ~14 ms, **no server-side L2 query cache is needed for Earth scoring**.
+- Core runtime assets — **36 Zstandard-compressed Earth data chunks**, base terrain heightfields (`ECT2`), starfield, and planetary albedo maps (**43 active files, ~172.5 MB** in [`cdn/pinned-release.json`](../cdn/pinned-release.json)) — are hosted on a static Cloudflare CDN (`https://earth-connect-assets.pages.dev`).
+- On first visit, the browser downloads the active release, verifies every file's SHA-256 hash, and caches it in **IndexedDB** (`earth-connect-release-data`). Subsequent loads read directly from IndexedDB with zero network transfer.
+- A pool of **3–6 Web Workers** (scaled to `navigator.hardwareConcurrency`) decompresses the `.zst` chunks via a Rust-compiled `zstd.wasm` module into compact **EPB2** payloads and uploads them to WebGPU, where a compute shader losslessly unpacks **EPB2 → EPB1** straight into **~534 MB of GPU storage buffers** with zero CPU readback.
+- Every query compiles the user's WGSL `score(cell)` function into a **WebGPU compute shader** and executes it locally on the user's GPU. Because queries run locally in ~14 ms, **no server-side query cache is needed for Earth scoring**.
+- High-resolution zoom imagery and terrain tiles (**ECV3** Hilbert-ordered AV1/AVIF packs) are **streamed on demand** over HTTP range requests from R2 as you zoom in, rather than downloaded upfront.
 
 ### What the External Backend (`Earth Index API`) Is Used For
 
@@ -24,7 +30,7 @@ The external service ([`src/earthIndexApi.ts`](../src/earthIndexApi.ts), default
 
 - When a user clicks a spot on the Moon or Mars — or writes `moon_point(lat, lon)` / `mars_point(lat, lon)` in a WGSL shader — the client calls `samplePoint(body, latitude, longitude)` to retrieve terrain, temperature, composition, illumination, and radar measurements for that exact coordinate.
 - Results are cached in memory by [`src/workspace/planetaryPointCache.ts`](../src/workspace/planetaryPointCache.ts).
-- Everything else — Earth scoring, contrast calibration, 3D rendering, terrain virtual tiles, and WGSL language analysis — runs **100% locally in the browser**.
+- Everything else — Earth scoring, contrast calibration, 3D rendering, on-demand tile decoding, and WGSL language analysis — runs **100% locally in the browser**.
 
 ---
 
@@ -32,8 +38,9 @@ The external service ([`src/earthIndexApi.ts`](../src/earthIndexApi.ts), default
 
 ```mermaid
 flowchart LR
-  subgraph CDN["Static Assets (Cloudflare Pages/R2)"]
-    Release["Pinned Release Manifest\n36 .zst Earth Chunks + Terrain/Tiles"]
+  subgraph CDN["Static Assets (Cloudflare Pages & R2)"]
+    Release["Pinned Core Release\n36 .zst EPB2 Chunks + Base Terrain/Maps\n(~172.5 MB active)"]
+    ECV3["On-Demand ECV3 Packs\nHilbert AV1/AVIF Zoom Tiles\n(HTTP Range Requests)"]
   end
 
   subgraph Backend["External API (ConnectRPC)"]
@@ -42,16 +49,20 @@ flowchart LR
 
   subgraph Browser["Browser (COOP/COEP Isolated + WebGPU)"]
     IDB["IndexedDB Cache\n(workspaceRelease.ts)"]
-    Workers["4× Zstd WASM Workers\n(decoder-pool.ts)"]
-    IDE["Monaco / VS Code Workbench\n+ wgsl-analyzer-web WASM LSP\n(WgslEditor.tsx, shaderWorkbench.ts)"]
-    WS["Workspace State & Orchestration\n(SharedSkyWorkspace.tsx, useEarthWorkspace.ts)"]
-    Score["EarthScore GPU Compute\n35.55M cells → u32 score buffers\n(src/earth-score/)"]
-    Render["SurfaceRenderer + SolarScene\nVirtual Tiles + Computed Scores + PostProcess\n(src/shader-test/ + src/workspace/)"]
+    Workers["3–6× Zstd WASM Workers\n(decoder-pool.ts)"]
+    Hero["Landing Hero & Editorial\nRoute / (src/hero/)"]
+    IDE["Monaco / VS Code Workbench\n+ wgsl-analyzer-web WASM LSP\nLazy Route /find"]
+    WS["Workspace State & BootGraph\n(SharedSkyWorkspace.tsx, useEarthWorkspace.ts)"]
+    Score["EarthScore GPU Compute\nEPB2→EPB1 Unpack + 35.55M Cell Scoring\n(src/earth-score/)"]
+    Render["SurfaceRenderer + SolarScene\nCDLOD Terrain + ECV3 Tiles + GPU BC7 + PostProcess\n(src/shader-test/ + src/workspace/)"]
     Canvas["WebGPU Canvas\n(Earth, Moon, Mars, Sky, Loupe)"]
 
     Release --> IDB
     IDB --> Workers --> Score
     IDB --> Render
+    ECV3 -->|"zoom-triggered range reads"| Render
+    Hero -->|"live Atlas + hero bridges"| Render
+    Hero -->|"live Atlas queries"| Score
     IDE <--> WS
     WS <-->|"moon_point / mars_point"| API
     WS -->|"WGSL + sampled points"| Score
@@ -61,14 +72,15 @@ flowchart LR
   end
 ```
 
-The codebase is organized into **four clean subsystems**:
+The codebase is organized into **five clean subsystems**:
 
-| Subsystem               | Location                                                                                                            | Responsibility                                                                                                                                                                                                             |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Workspace UI & IDE**  | [`src/workspace/`](../src/workspace/)                                                                               | Startup/download screen, React workspace layout, embedded Monaco/VS Code tabs, WGSL language server, Moon/Mars point picking & caching, and solar-system scene orchestration.                                              |
-| **Earth Score Compute** | [`src/earth-score/`](../src/earth-score/)                                                                           | Standalone WebGPU compute library: Zstd worker decoding, GPU buffer packing, WGSL shader compilation/lowering, and full-world scoring dispatch.                                                                            |
-| **WebGPU 3D Renderer**  | [`src/shader-test/`](../src/shader-test/) + [`src/workspace/shaders/`](../src/workspace/shaders/)                   | Custom WebGPU renderer: Earth globe/Equal Earth flat map, 500 m virtual tile streaming, Moon/Mars terrain, score texture packing & GPU histogram, motion blur, Rayleigh atmospheres, bloom, and Shift-hover optical loupe. |
-| **Tooling & Pipelines** | [`scripts/`](../scripts/), [`cdn/`](../cdn/), [`tools/`](../tools/), [`vendor/`](../vendor/), [`tests/`](../tests/) | Offline dataset/tile build scripts, CDN release pinning, Rust WASM Zstd decoder, generated ConnectRPC protobuf stubs, and automated unit/GPU tests.                                                                        |
+| Subsystem                    | Location                                                                                                            | Responsibility                                                                                                                                                                                                                                      |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Landing Hero & Editorial** | [`src/hero/`](../src/hero/)                                                                                         | `/` experience: WebGPU Mars→Earth & Moon→Earth vistas, black-hole scroll lens, worker-rasterized stardust constellation title & logo, live rotatable Equal Earth Atlas with peak-tracking optical loupe, Copilot trace preview, and Crew stage.     |
+| **Workspace UI & IDE**       | [`src/workspace/`](../src/workspace/)                                                                               | Startup progress screen (`BootGraph` DAG), `/find` React workspace shell, lazy-loaded Monaco/VS Code tabs, WGSL language server, Moon/Mars point picking & caching, and solar-system scene orchestration.                                           |
+| **Earth Score Compute**      | [`src/earth-score/`](../src/earth-score/)                                                                           | Standalone WebGPU compute library: Zstd worker decoding, GPU `EPB2 → EPB1` lossless unpacking, WGSL shader compilation/lowering, and full-world scoring dispatch.                                                                                   |
+| **WebGPU 3D Renderer**       | [`src/shader-test/`](../src/shader-test/) + [`src/workspace/shaders/`](../src/workspace/shaders/)                   | Custom WebGPU engine: CDLOD quadtree Earth/Moon/Mars terrain, rotatable Equal Earth map, HTTP-streamed `ECV3` virtual tiles, GPU BC7 Mode 6 compression, score texture packing & GPU histogram, motion blur, atmospheres, bloom, and optical loupe. |
+| **Tooling & Pipelines**      | [`scripts/`](../scripts/), [`cdn/`](../cdn/), [`tools/`](../tools/), [`vendor/`](../vendor/), [`tests/`](../tests/) | Offline dataset, terrain (`ECT2`), and `ECV3` tile build scripts, CDN release pinning, Rust WASM Zstd decoder, generated ConnectRPC protobuf stubs, and automated unit/GPU tests.                                                                   |
 
 ---
 
@@ -89,7 +101,7 @@ prek install   # installs .git/hooks/pre-commit (Biome + Ruff + syntax checks)
 npm run dev    # starts Vite at http://localhost:5173/
 ```
 
-On the first visit to `http://localhost:5173/`, the startup screen downloads the pinned asset bundle into IndexedDB. To force a fresh download from the CDN later, open `http://localhost:5173/?refreshCache=1`.
+On the first visit to `http://localhost:5173/`, the startup screen downloads the pinned core asset bundle into IndexedDB and boots the landing page at `/` (go directly to `http://localhost:5173/find` to skip straight to the workspace). To force a fresh CDN download later, append `?refreshCache=1`.
 
 ### Common Commands
 
@@ -100,7 +112,7 @@ On the first visit to `http://localhost:5173/`, the startup screen downloads the
 | `npm run format:check`     | Checks formatting without modifying files.                                                                                       |
 | `npm run lint`             | Runs ESLint across the repo.                                                                                                     |
 | `npx tsc -b --noEmit`      | Full TypeScript project-reference typecheck.                                                                                     |
-| `npm run test:shader`      | Fetches render assets if needed and runs all 63 Node `--test` unit tests.                                                        |
+| `npm run test:shader`      | Fetches render assets if needed and runs all **81** Node `--test` unit tests.                                                    |
 | `npm run test:compute`     | Fetches compute data and runs `tests/earth-score/compute.test.ts`.                                                               |
 | `npm run test:compute:gpu` | Builds `earth-score` bundle and runs WebGPU compute tests via Playwright.                                                        |
 | `npm run build`            | Production build into `dist/` (includes `public/`).                                                                              |
@@ -122,43 +134,54 @@ This enables `SharedArrayBuffer`, which the embedded `wgsl-analyzer-web` WASM la
 
 ## 4. Guided Codebase Tour (Recommended Reading Order)
 
-If you want to scan the entire repo from top to bottom, read it in this order:
+If you want to understand the repo from top to bottom, read it in this order:
 
-### A. App Boot, Asset Caching & Startup
+### A. App Boot, Asset Caching & Startup Phases
 
-1. [`index.html`](../index.html) → [`src/workspace/pagesBootstrap.ts`](../src/workspace/pagesBootstrap.ts) → [`src/workspace/pagesApp.tsx`](../src/workspace/pagesApp.tsx) — HTML shell, pre-React bootstrap, and workspace mount.
-2. [`src/workspace/WorkspaceStartup.tsx`](../src/workspace/WorkspaceStartup.tsx) — Startup progress UI; downloads/verifies CDN assets via [`workspaceRelease.ts`](../src/workspace/workspaceRelease.ts), resolves URLs via [`workspaceAssets.ts`](../src/workspace/workspaceAssets.ts), and prewarms the WebGPU device/world via [`workspacePrewarm.ts`](../src/workspace/workspacePrewarm.ts).
-3. [`src/workspace/earthWorkspaceResources.ts`](../src/workspace/earthWorkspaceResources.ts) — Shared lifecycle owner for the `GPUDevice`, `EarthScore` instance, and `planetaryPointCache`.
+1. [`index.html`](../index.html) → [`src/workspace/pagesBootstrap.ts`](../src/workspace/pagesBootstrap.ts) → [`src/workspace/pagesApp.tsx`](../src/workspace/pagesApp.tsx) — HTML shell, pre-React bootstrap, and route shell (`/` hero vs. lazy-loaded `/find` workspace).
+2. [`src/workspace/WorkspaceStartup.tsx`](../src/workspace/WorkspaceStartup.tsx) — Startup screen with the worker-rendered constellation logo ([`src/hero/ConstellationLogo.tsx`](../src/hero/ConstellationLogo.tsx)); downloads/verifies core CDN assets via [`workspaceRelease.ts`](../src/workspace/workspaceRelease.ts), resolves URLs via [`workspaceAssets.ts`](../src/workspace/workspaceAssets.ts), and prewarms the WebGPU device/world via [`workspacePrewarm.ts`](../src/workspace/workspacePrewarm.ts).
+3. [`src/workspace/bootGraph.ts`](../src/workspace/bootGraph.ts) & [`src/workspace/startupTiming.ts`](../src/workspace/startupTiming.ts) — Lightweight dependency DAG that runs critical startup tasks maximally in parallel, parks background tasks until after first reveal, and logs phase-grouped timing spans.
+4. [`src/workspace/earthWorkspaceResources.ts`](../src/workspace/earthWorkspaceResources.ts) — Shared lifecycle owner for the `GPUDevice`, `EarthScore` instance, decoded terrain cache, and `planetaryPointCache`.
 
-### B. Workspace UI & Embedded Monaco Workbench
+### B. Landing Hero & Editorial (`src/hero/`)
 
-4. [`src/workspace/SharedSkyWorkspace.tsx`](../src/workspace/SharedSkyWorkspace.tsx) — Top-level UI shell: body switcher (Earth / Moon / Mars), globe vs. flat-map projection toggle, Moon/Mars point picker & copy/insert popover, shader status/error display, and layout hosting both the 3D canvas and the editor.
-5. [`src/workspace/useEarthWorkspace.ts`](../src/workspace/useEarthWorkspace.ts) — **The bridge hook** connecting React UI state to `SurfaceRenderer`, `SolarScene`, `EarthScore`, and `planetaryShaderAnalysis`. Start here to understand every command the UI can send to the engine.
-6. [`src/workspace/shaderProject.ts`](../src/workspace/shaderProject.ts) — Multi-file WGSL project model persisted to IndexedDB (`score.wgsl`, helper files, and built-in examples like `hello-world.wgsl` and `comparisonExamples.ts`), plus line-offset mapping (`assembleShaderProject`, `findShaderLocation`).
-7. [`src/workspace/WgslEditor.tsx`](../src/workspace/WgslEditor.tsx) & [`src/workspace/shaderWorkbench.ts`](../src/workspace/shaderWorkbench.ts) — Embedded `@codingame/monaco-vscode-api` workbench (multi-group split tabs, custom preview panes in [`shaderPreviewEditor.ts`](../src/workspace/shaderPreviewEditor.ts), Vim mode toggle, project actions in [`registerShaderProjectActions.ts`](../src/workspace/registerShaderProjectActions.ts), and live diagnostics/completions from [`wgslLanguageServer.ts`](../src/workspace/wgslLanguageServer.ts)).
+5. [`src/hero/BridgeHero.tsx`](../src/hero/BridgeHero.tsx) & [`src/hero/bridgeScene.ts`](../src/hero/bridgeScene.ts) — Full-screen WebGPU hero canvas driving the Mars→Earth entry vista, gravitational black-hole scroll transition ([`blackHoleLens.ts`](../src/hero/blackHoleLens.ts)), HDR stardust title/CTA ([`constellationTitle.ts`](../src/hero/constellationTitle.ts)), and mirrored Moon→Earth closing vista. Pauses at 0% GPU while the reader is inside the pitch-black editorial interior.
+6. [`src/hero/LandingEditorial.tsx`](../src/hero/LandingEditorial.tsx) — The editorial interior mounted inside the event horizon:
+   - [`AtlasSection.tsx`](../src/hero/AtlasSection.tsx) — Live Equal Earth analogue map running real WGSL queries on the resident `EarthScore` dataset, with rotatable central meridian (`lonShift`), a gliding peak-tracking optical loupe (`peakLoupe`), Base UI segmented criteria toggles, and `NumberFlow` coordinate readouts ([`editorialUi.tsx`](../src/hero/editorialUi.tsx)).
+   - [`CopilotSection.tsx`](../src/hero/CopilotSection.tsx) — Interactive preview of the upcoming plain-language shader assistant trace and WGSL diff.
+   - [`CrewSection.tsx`](../src/hero/CrewSection.tsx) & [`CrewPortraitStage.tsx`](../src/hero/CrewPortraitStage.tsx) — Team showcase with stylized spaghettifying astronaut portraits and shared copy/data in [`editorialData.ts`](../src/hero/editorialData.ts).
 
-### C. Planetary Sampling & WGSL Prelude
+### C. Workspace UI & Embedded Monaco Workbench
 
-8. [`src/earthIndexApi.ts`](../src/earthIndexApi.ts) — ConnectRPC client (`samplePoint`, `loadDatasource`) backed by generated stubs in [`vendor/earth-index/`](../vendor/earth-index/).
-9. [`src/workspace/planetaryPointCache.ts`](../src/workspace/planetaryPointCache.ts) — Coordinate canonicalization and in-memory cache for Moon/Mars samples.
-10. [`src/workspace/planetaryShaderAnalysis.ts`](../src/workspace/planetaryShaderAnalysis.ts) — Static analyzer that parses `moon_point(lat, lon)` / `mars_point(lat, lon)` calls out of user WGSL so they can be fetched before GPU compilation.
-11. [`src/earth-score/planetShaderSchema.ts`](../src/earth-score/planetShaderSchema.ts) & [`src/earth-score/custom-shader.ts`](../src/earth-score/custom-shader.ts) — Defines the `EarthCell`, `MoonPoint`, and `MarsPoint` WGSL structs, generates the editor prelude (`SCORE_SHADER_PRELUDE`), and lowers `moon_point(...)`/`mars_point(...)` calls into constant structs injected into the compute shader.
+7. [`src/workspace/SharedSkyWorkspace.tsx`](../src/workspace/SharedSkyWorkspace.tsx) — Top-level `/find` UI shell: body switcher (Earth / Moon / Mars), globe vs. flat-map projection toggle, Moon/Mars point picker & copy/insert popover, shader status/error display, and layout hosting both the 3D canvas and the editor.
+8. [`src/workspace/useEarthWorkspace.ts`](../src/workspace/useEarthWorkspace.ts) — **The bridge hook** connecting React UI state to `SurfaceRenderer`, `SolarScene`, `EarthScore`, and `planetaryShaderAnalysis`. Start here to understand every command the UI can send to the engine.
+9. [`src/workspace/shaderProject.ts`](../src/workspace/shaderProject.ts) — Multi-file WGSL project model persisted to IndexedDB (`score.wgsl`, helper files, and built-in examples like `hello-world.wgsl` and `comparisonExamples.ts`), plus line-offset mapping (`assembleShaderProject`, `findShaderLocation`).
+10. [`src/workspace/WgslEditor.tsx`](../src/workspace/WgslEditor.tsx) & [`src/workspace/shaderWorkbench.ts`](../src/workspace/shaderWorkbench.ts) — Embedded `@codingame/monaco-vscode-api` workbench (multi-group split tabs, custom preview panes in [`shaderPreviewEditor.ts`](../src/workspace/shaderPreviewEditor.ts), Vim mode toggle, project actions in [`registerShaderProjectActions.ts`](../src/workspace/registerShaderProjectActions.ts), and live diagnostics/completions from [`wgslLanguageServer.ts`](../src/workspace/wgslLanguageServer.ts)).
 
-### D. Earth Score GPU Compute Engine (`src/earth-score/`)
+### D. Planetary Sampling & WGSL Prelude
 
-12. [`src/earth-score/index.ts`](../src/earth-score/index.ts) — Main `EarthScore` class (`load`, `dispatchShader`, `query`, `dispose`). See [`src/earth-score/README.md`](../src/earth-score/README.md) for compute-specific API docs.
-13. [`src/earth-score/manifest.ts`](../src/earth-score/manifest.ts) & [`src/earth-score/layout.ts`](../src/earth-score/layout.ts) — 460 MODIS sinusoidal tiles, 36 chunks, 35,554,320 stored addresses, and coordinate decoding tables.
-14. [`src/earth-score/decoder-pool.ts`](../src/earth-score/decoder-pool.ts), [`src/earth-score/decoder-worker.ts`](../src/earth-score/decoder-worker.ts), [`src/earth-score/decode.ts`](../src/earth-score/decode.ts) — 4-worker parallel Zstd WASM decompression and GPU upload.
-15. [`src/earth-score/scoring.ts`](../src/earth-score/scoring.ts) & [`src/earth-score/query.ts`](../src/earth-score/query.ts) — Bit-packed column unpacking WGSL (`sourceCodeWGSL`), quantized `u32` score encoding (`0..65534`, `65535 = SCORE_MISSING`), and CPU/GPU query helpers.
+11. [`src/earthIndexApi.ts`](../src/earthIndexApi.ts) — ConnectRPC client (`samplePoint`, `loadDatasource`) backed by generated stubs in [`vendor/earth-index/`](../vendor/earth-index/).
+12. [`src/workspace/planetaryPointCache.ts`](../src/workspace/planetaryPointCache.ts) — Coordinate canonicalization and in-memory cache for Moon/Mars samples.
+13. [`src/workspace/planetaryShaderAnalysis.ts`](../src/workspace/planetaryShaderAnalysis.ts) — Static analyzer that parses `moon_point(lat, lon)` / `mars_point(lat, lon)` calls out of user WGSL so they can be fetched before GPU compilation.
+14. [`src/earth-score/planetShaderSchema.ts`](../src/earth-score/planetShaderSchema.ts) & [`src/earth-score/custom-shader.ts`](../src/earth-score/custom-shader.ts) — Defines the `EarthCell`, `MoonPoint`, and `MarsPoint` WGSL structs, generates the editor prelude (`SCORE_SHADER_PRELUDE`), and lowers `moon_point(...)`/`mars_point(...)` calls into constant structs injected into the compute shader.
 
-### E. WebGPU 3D Renderer (`src/shader-test/` & `src/workspace/`)
+### E. Earth Score GPU Compute Engine (`src/earth-score/`)
 
-16. [`src/shader-test/renderer.ts`](../src/shader-test/renderer.ts) — `SurfaceRenderer`: owns the frame loop, pointer/wheel/arcball/flight controls, Earth/Moon/Mars picking, progressive HiDPI DPR-1 → 4-tile DPR-2 settle scheduling, and Shift-hover optical loupe.
-17. [`src/workspace/solarScene.ts`](../src/workspace/solarScene.ts), [`solarSystem.ts`](../src/workspace/solarSystem.ts), [`solarCamera.ts`](../src/workspace/solarCamera.ts), [`flightEasing.ts`](../src/workspace/flightEasing.ts) — Real astronomical ephemeris (`astronomy-engine`), Moon/Mars placement in the shared sky, smooth focus flights, and starfield ([`skyMap.ts`](../src/workspace/skyMap.ts)).
-18. [`src/shader-test/surface-shader.ts`](../src/shader-test/surface-shader.ts) & [`src/shader-test/shaders/surface.wgsl`](../src/shader-test/shaders/surface.wgsl) — Earth globe and Equal Earth flat-map shading: WGS84 ellipsoid, GEBCO elevation/bathymetry, pre-baked normals/ridge AO ([`terrain-normals.ts`](../src/shader-test/terrain-normals.ts)), 500 m virtual tiles ([`earth-tiles.ts`](../src/shader-test/earth-tiles.ts), [`virtual-tiles.ts`](../src/shader-test/virtual-tiles.ts)), analytical elevation contours ([`contours.ts`](../src/shader-test/contours.ts)), Cox-Munk ocean glint, and score heatmap blending.
-19. [`src/workspace/planetTerrain.ts`](../src/workspace/planetTerrain.ts), [`planetTerrainMesh.ts`](../src/workspace/planetTerrainMesh.ts), [`planetTiles.ts`](../src/workspace/planetTiles.ts) — Moon & Mars subdivided sphere geometry, DEM displacement, and virtual tile streaming.
-20. [`src/shader-test/computed-scores.ts`](../src/shader-test/computed-scores.ts), [`computed-score-layout.ts`](../src/shader-test/computed-score-layout.ts), [`score-style.ts`](../src/shader-test/score-style.ts) — Packs `EarthScore` compute buffers into `r16uint` 2D-array texture banks, builds peak-preserving max mip pyramids (so small hotspots remain visible when zoomed out), and runs a GPU histogram to auto-calibrate the Magma contrast curve.
-21. [`src/shader-test/postprocess.ts`](../src/shader-test/postprocess.ts) & [`motion-blur.ts`](../src/shader-test/motion-blur.ts) — 4× MSAA `rgba16float` HDR resolve, depth-aware camera motion blur, post-motion Earth/Mars Rayleigh atmospheres, separable half-res bloom, ACES tone mapping, crisp world markers, screen-bounded hover reticle, and optical loupe pass.
+15. [`src/earth-score/index.ts`](../src/earth-score/index.ts) — Main `EarthScore` class (`load`, `dispatchShader`, `query`, `destroy`). See [`src/earth-score/README.md`](../src/earth-score/README.md) for compute-specific API docs.
+16. [`src/earth-score/manifest.ts`](../src/earth-score/manifest.ts) & [`src/earth-score/layout.ts`](../src/earth-score/layout.ts) — 460 MODIS sinusoidal tiles, 36 chunks, 35,550,640 stored addresses, and coordinate decoding tables.
+17. [`src/earth-score/decoder-pool.ts`](../src/earth-score/decoder-pool.ts), [`decoder-worker.ts`](../src/earth-score/decoder-worker.ts), [`decode.ts`](../src/earth-score/decode.ts), & [`epb2-gpu.ts`](../src/earth-score/epb2-gpu.ts) — 3–6 worker parallel Zstd WASM decompression plus GPU compute `EPB2 → EPB1` lossless unpacking (reverses per-block zigzag deltas and cross-column temperature residuals directly in VRAM).
+18. [`src/earth-score/scoring.ts`](../src/earth-score/scoring.ts) & [`src/earth-score/query.ts`](../src/earth-score/query.ts) — Bit-packed column unpacking WGSL (`sourceCodeWGSL`), quantized `u32` score encoding (`0..65534`, `65535 = SCORE_MISSING`), and CPU/GPU query helpers.
+
+### F. WebGPU 3D Renderer (`src/shader-test/` & `src/workspace/`)
+
+19. [`src/shader-test/renderer.ts`](../src/shader-test/renderer.ts) — `SurfaceRenderer`: owns the frame loop, `prepare`/`settle`/`live` startup phases, pointer/wheel/arcball/flight controls, Earth/Moon/Mars picking, progressive HiDPI DPR-1 → 4-tile DPR-2 settle scheduling, interactive Shift-hover loupe, and auto-tracking `peakLoupe` mode for the landing Atlas.
+20. [`src/shader-test/quadtreeLod.ts`](../src/shader-test/quadtreeLod.ts) & [`pipeline-queue.ts`](../src/shader-test/pipeline-queue.ts) — Continuous Distance-Dependent LOD (CDLOD) terrain patch quadtree for Earth/Moon/Mars, plus a priority-ordered deferred pipeline compile queue so non-critical shaders never stall first paint.
+21. [`src/workspace/solarScene.ts`](../src/workspace/solarScene.ts), [`solarSystem.ts`](../src/workspace/solarSystem.ts), [`solarCamera.ts`](../src/workspace/solarCamera.ts), [`flightEasing.ts`](../src/workspace/flightEasing.ts) — Real astronomical ephemeris (`astronomy-engine`), Moon/Mars placement in the shared sky, smooth focus flights, and starfield ([`skyMap.ts`](../src/workspace/skyMap.ts)).
+22. [`src/shader-test/surface-shader.ts`](../src/shader-test/surface-shader.ts) & [`src/shader-test/shaders/surface.wgsl`](../src/shader-test/shaders/surface.wgsl) — Earth globe and rotatable Equal Earth flat-map shading (`lonShift` central meridian): WGS84 ellipsoid, unified 8K Sentinel-2 + Blue Marble orbital mosaic, GEBCO elevation/bathymetry, worker-decoded `ECT2` terrain ([`terrain-worker.ts`](../src/shader-test/terrain-worker.ts)), GPU terrain mips & pre-baked normals/ridge AO ([`terrain-gpu-mips.ts`](../src/shader-test/terrain-gpu-mips.ts), [`terrain-normals.ts`](../src/shader-test/terrain-normals.ts)), analytical contours ([`contours.ts`](../src/shader-test/contours.ts)), Cox-Munk ocean glint, and score heatmap blending.
+23. [`src/shader-test/ecv3.ts`](../src/shader-test/ecv3.ts), [`ecv3-tile-cache.ts`](../src/shader-test/ecv3-tile-cache.ts), [`earth-tiles.ts`](../src/shader-test/earth-tiles.ts), [`src/workspace/planetTiles.ts`](../src/workspace/planetTiles.ts), & [`bc7-gpu.ts`](../src/shader-test/bc7-gpu.ts) — On-demand `ECV3` Hilbert virtual tile streaming from R2 (64 KiB chunk cache, AV1/AVIF decode, smooth tile crossfades, bounded GPU LRU pools) with GPU compute **BC7 Mode 6** RGBA compression (`bc7-encode.wgsl`) for tile atlases, Earth water masks, and hero textures.
+24. [`src/workspace/planetTerrain.ts`](../src/workspace/planetTerrain.ts) & [`planetTerrainMesh.ts`](../src/workspace/planetTerrainMesh.ts) — Moon & Mars DEM displacement, normal generation, and CPU picking meshes.
+25. [`src/shader-test/computed-scores.ts`](../src/shader-test/computed-scores.ts), [`computed-score-layout.ts`](../src/shader-test/computed-score-layout.ts), & [`score-style.ts`](../src/shader-test/score-style.ts) — Packs `EarthScore` compute buffers into `r16uint` 2D-array texture banks, builds peak-preserving max mip pyramids (so narrow hotspots remain visible when zoomed out), and runs a GPU histogram to auto-calibrate the Magma contrast curve.
+26. [`src/shader-test/postprocess.ts`](../src/shader-test/postprocess.ts) & [`motion-blur.ts`](../src/shader-test/motion-blur.ts) — 4× MSAA `rgba16float` HDR resolve, hero backdrop caching, depth-aware camera motion blur, post-motion Earth/Mars Rayleigh atmospheres, separable half-res bloom, ACES tone mapping, crisp world markers, screen-bounded hover reticle, and optical loupe pass.
 
 ---
 
@@ -193,7 +216,7 @@ sequenceDiagram
   rect rgb(30, 41, 59)
     Note over WS,ES: Startup (once per GPUDevice)
     WS->>ES: loadEarthScore(device, manifestUrl)
-    Note right of ES: 4× Zstd WASM workers decode 36 chunks<br/>and upload packedInput (~534 MB) + lookup<br/>directly into GPU STORAGE buffers
+    Note right of ES: 3–6× Zstd WASM workers decode 36 EPB2 chunks<br/>→ GPU compute unpacks EPB2→EPB1 (~534 MB)<br/>directly into GPU STORAGE buffers
   end
 
   rect rgb(23, 37, 84)
@@ -248,23 +271,25 @@ Every user shader implements `fn score(cell: EarthCell) -> f32` and returns a fi
 
 ## 6. How the WebGPU Renderer & Shaders Are Structured
 
-All GPU shaders live as standalone `.wgsl` files under [`src/shader-test/shaders/`](../src/shader-test/shaders/) (21 files) and [`src/workspace/shaders/`](../src/workspace/shaders/) (13 files, including `hello-world.wgsl`).
+GPU shaders live as standalone `.wgsl` files across three folders: [`src/shader-test/shaders/`](../src/shader-test/shaders/) (25 files), [`src/workspace/shaders/`](../src/workspace/shaders/) (13 files, including `hello-world.wgsl`), and [`src/hero/`](../src/hero/) (4 hero-only effects: `bridge.wgsl`, `blackHole.wgsl`, `constellationTitle.wgsl`, `noise.wgsl`).
 
-- **No inline shader strings or JS scalar templating:** TypeScript files import shaders via Vite `?raw` imports, compose shared snippets (`post-uniforms.wgsl`, `color.wgsl`, `reticle.wgsl`) via `joinWgsl(...)` in [`src/shader-test/gpu.ts`](../src/shader-test/gpu.ts), and pass compile-time constants via native WGSL `override` constants (`pipeline.compute.constants` / `fragment.constants`).
-- **Reverse-Z & HDR 4× MSAA:** The main scene renders into a 4× MSAA `rgba16float` HDR target with reverse-Z depth (`1.0` near → `0.0` far, infinite far plane) so Earth, Moon, and Mars coexist at realistic astronomical distances without depth z-fighting.
-- **Progressive HiDPI Rendering:** While dragging, zooming, or flying between worlds, the renderer draws at DPR 1 for smooth frame pacing. Once the camera settles, it refines the still frame across **4 DPR-2 scissor tiles** so terrain, contours, and coastlines snap to full retina sharpness without stalling interaction.
+- **No inline shader strings or JS scalar templating (for render passes):** TypeScript imports `.wgsl` files via Vite `?raw`, composes shared snippets (`post-uniforms.wgsl`, `color.wgsl`, `reticle.wgsl`) via `joinWgsl(...)` in [`src/shader-test/gpu.ts`](../src/shader-test/gpu.ts), and passes compile-time constants via native WGSL `override` constants. (Only dynamically generated user-scoring / unpack compute shaders in `src/earth-score/` assemble WGSL strings.)
+- **Startup Latency & Deferred Pipelines:** [`BootGraph`](../src/workspace/bootGraph.ts) orchestrates startup across `prepare` → `settle` → `live` render phases so the loading screen lifts on the first settled, complete frame. Non-essential pipelines (BC7 encoder, optical loupe, motion blur, small-planet shaders) compile asynchronously through [`pipeline-queue.ts`](../src/shader-test/pipeline-queue.ts) without blocking initial reveal.
+- **Reverse-Z, CDLOD & HDR 4× MSAA:** Earth, Moon, and Mars render using CDLOD quadtree patches ([`quadtreeLod.ts`](../src/shader-test/quadtreeLod.ts)) into a 4× MSAA `rgba16float` HDR target with reverse-Z depth (`1.0` near → `0.0` far, infinite far plane), eliminating depth z-fighting across astronomical distances.
+- **Progressive HiDPI Rendering:** While dragging, zooming, or flying between worlds, the workspace renders at DPR 1 for smooth frame pacing. Once the camera settles, it refines the still frame across **4 DPR-2 scissor tiles** so terrain, contours, and coastlines snap to full retina sharpness without stalling interaction.
+- **Rotatable Equal Earth & Peak Loupe:** [`surface.wgsl`](../src/shader-test/shaders/surface.wgsl) accepts a `lonShift` central-meridian uniform that smoothly scrolls continents, terrain, and score tiles horizontally inside Equal Earth's fixed silhouette without moving its edges. The landing Atlas uses this alongside `SurfaceRenderer`'s `peakLoupe` mode to glide the GPU optical magnifying loupe onto each shader's #1 match.
+- **On-Demand `ECV3` Tile Streaming & GPU BC7:** Zooming in streams Hilbert-ordered AV1/AVIF `ECV3` packs from R2 through a 64 KiB range cache ([`ecv3-tile-cache.ts`](../src/shader-test/ecv3-tile-cache.ts)), encodes tiles on-GPU to BC7 Mode 6 ([`bc7-gpu.ts`](../src/shader-test/bc7-gpu.ts)), and crossfades them into bounded LRU GPU texture pools.
 - **Post-Processing Pipeline:**
-  1. Depth-aware camera motion blur (automatically switches to a cheap 1× uniform resolve fast path when the camera is still).
+  1. Depth-aware camera motion blur (switches to a cheap 1× uniform resolve fast path when the camera is still).
   2. Post-motion Rayleigh atmospheres for Earth and Mars (applied _after_ motion blur so the planetary limb stays crisp).
   3. Half-resolution thresholded separable bloom.
-  4. Unified ACES tone mapping ([`shaders/color.wgsl`](../src/shader-test/shaders/color.wgsl)), crisp world markers, screen-bounded hover reticle ([`shaders/reticle.wgsl`](../src/shader-test/shaders/reticle.wgsl)), and Shift-activated optical loupe ([`shaders/loupe.wgsl`](../src/shader-test/shaders/loupe.wgsl)).
-- **Virtual Tile Streaming (`ECVT1`):** High-resolution (~500 m) Earth, Moon, and Mars terrain/albedo detail tiles are loaded on demand from the cached `.bin` tile bundles into bounded GPU atlas textures with LRU eviction ([`virtual-tiles.ts`](../src/shader-test/virtual-tiles.ts), [`earth-tiles.ts`](../src/shader-test/earth-tiles.ts), [`planetTiles.ts`](../src/workspace/planetTiles.ts)).
+  4. Unified ACES tone mapping ([`shaders/color.wgsl`](../src/shader-test/shaders/color.wgsl)), crisp world markers, screen-bounded hover reticle ([`shaders/reticle.wgsl`](../src/shader-test/shaders/reticle.wgsl)), and optical loupe ([`shaders/loupe.wgsl`](../src/shader-test/shaders/loupe.wgsl)).
 
 ---
 
 ## 7. Where to Plug In New Features (Without Touching the 3D Engine)
 
-Most MVP product work does **not** require modifying `src/shader-test/` or `src/earth-score/`. Treat `useEarthWorkspace` as the clean boundary between React UI and the GPU engine.
+Most product work does **not** require modifying `src/shader-test/` or `src/earth-score/`. Treat `useEarthWorkspace` as the clean boundary between React UI and the GPU engine.
 
 ### Adding UI Controls, Presets, or Inspection Panels
 
@@ -307,9 +332,9 @@ The workspace already embeds the 3D globe preview as a movable, splittable, dock
 Keep these five rules in mind when making changes:
 
 1. **Keep CPU test helpers separate from `.wgsl?raw` imports.**
-   `npm run test:shader` runs directly under `node --test` (not through Vite), so Node cannot load Vite `?raw` asset imports. Any module imported by `tests/` — such as [`geometry.ts`](../src/shader-test/geometry.ts), [`contours.ts`](../src/shader-test/contours.ts), [`score-style.ts`](../src/shader-test/score-style.ts), [`computed-score-layout.ts`](../src/shader-test/computed-score-layout.ts), [`planetTerrainMesh.ts`](../src/workspace/planetTerrainMesh.ts), and [`virtual-tiles.ts`](../src/shader-test/virtual-tiles.ts) — must remain pure TypeScript with **no static `.wgsl?raw` imports**.
+   `npm run test:shader` runs directly under `node --test` (not through Vite), so Node cannot load Vite `?raw` asset imports. Any module imported by `tests/` — such as [`geometry.ts`](../src/shader-test/geometry.ts), [`contours.ts`](../src/shader-test/contours.ts), [`score-style.ts`](../src/shader-test/score-style.ts), [`computed-score-layout.ts`](../src/shader-test/computed-score-layout.ts), [`quadtreeLod.ts`](../src/shader-test/quadtreeLod.ts), [`ecv3.ts`](../src/shader-test/ecv3.ts), [`ecv3-tile-cache.ts`](../src/shader-test/ecv3-tile-cache.ts), [`pipeline-queue.ts`](../src/shader-test/pipeline-queue.ts), [`virtual-tiles.ts`](../src/shader-test/virtual-tiles.ts), [`planetTerrainMesh.ts`](../src/workspace/planetTerrainMesh.ts), and [`bootGraph.ts`](../src/workspace/bootGraph.ts) — must remain pure TypeScript with **no static `.wgsl?raw` imports**.
 2. **Serialize `EarthScore.dispatchShader` and `SurfaceRenderer.setComputedScores`.**
-   `EarthScore` reuses a single set of GPU output score buffers across queries. Never dispatch two scoring runs concurrently on the same `EarthScore` instance; let `useEarthWorkspace.ts`'s cancellation/queue logic serialize them.
+   `EarthScore` reuses a single set of GPU output score buffers across queries. Never dispatch two scoring runs concurrently on the same `EarthScore` instance; use `world.publish(...)` (in [`earthWorkspaceResources.ts`](../src/workspace/earthWorkspaceResources.ts)) or `useEarthWorkspace.ts`'s cancellation/queue logic to serialize them.
 3. **Never assume a `GPUDevice` lives forever.**
    `SurfaceRenderer` and `EarthScore` share one `GPUDevice` via [`surface-device.ts`](../src/shader-test/surface-device.ts) and [`earthWorkspaceResources.ts`](../src/workspace/earthWorkspaceResources.ts). If WebGPU triggers a device loss, resources are recreated cleanly — do not stash raw `GPUBuffer` or `GPUTexture` handles in module-level globals.
 4. **Formatting is enforced on commit (`prek` + Biome + Ruff).**

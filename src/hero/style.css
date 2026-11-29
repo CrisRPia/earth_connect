@@ -815,6 +815,12 @@
   height: 100%;
   background: transparent;
   cursor: default;
+  opacity: 0;
+  transition: opacity 220ms ease-out;
+}
+
+.atlas-plane-canvas[data-ready="true"] {
+  opacity: 1;
 }
 
 .atlas-caption {
@@ -881,6 +887,7 @@
 @media (prefers-reduced-motion: reduce) {
   .ed-tab-rail-indicator,
   .atlas-segment-indicator,
+  .atlas-plane-canvas,
   .crew-tab-indicator,
   .atlas-code-panel,
   .ed-tooltip-popup {

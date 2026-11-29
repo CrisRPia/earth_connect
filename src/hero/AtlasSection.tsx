@@ -95,10 +95,12 @@ export function AtlasSection({
     world: ReturnType<EarthWorkspaceResources['acquireWorld']>
   } | null>(null)
   const [activated, setActivated] = useState(() => typeof IntersectionObserver === 'undefined')
+  const [canvasReady, setCanvasReady] = useState(false)
 
   const sectionRef = useRef<HTMLElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const rendererRef = useRef<SurfaceRenderer | null>(null)
+  const settledRendererRef = useRef<SurfaceRenderer | null>(null)
   const visibleRef = useRef(typeof IntersectionObserver === 'undefined')
 
   const activeSite = SITES.find(s => s.id === siteId) ?? SITES[0]
@@ -111,22 +113,44 @@ export function AtlasSection({
   const codeLines = activeShader.source.trim().split('\n')
 
   useEffect(() => {
+    const scroller = scrollerRef.current
     const el = sectionRef.current
-    if (!el || typeof IntersectionObserver === 'undefined') return
+    const activate = () => setActivated(true)
+
+    let removeScroll: (() => void) | undefined
+    if (scroller) {
+      if (scroller.scrollTop > 0) {
+        activate()
+      } else {
+        const onScroll = () => {
+          if (scroller.scrollTop > 0) {
+            activate()
+            scroller.removeEventListener('scroll', onScroll)
+          }
+        }
+        scroller.addEventListener('scroll', onScroll, { passive: true })
+        removeScroll = () => scroller.removeEventListener('scroll', onScroll)
+      }
+    }
+
+    if (!el || typeof IntersectionObserver === 'undefined') return removeScroll
     const io = new IntersectionObserver(
       entries => {
         for (const entry of entries) {
           if (entry.target === el) {
             visibleRef.current = entry.isIntersecting
-            if (entry.isIntersecting) setActivated(true)
+            if (entry.isIntersecting) activate()
             rendererRef.current?.setPaused(!entry.isIntersecting)
           }
         }
       },
-      { root: scrollerRef.current, rootMargin: '20px 0px', threshold: 0.01 },
+      { root: scroller, rootMargin: '200px 0px', threshold: 0.01 },
     )
     io.observe(el)
-    return () => io.disconnect()
+    return () => {
+      removeScroll?.()
+      io.disconnect()
+    }
   }, [scrollerRef])
 
   useEffect(() => {
@@ -141,7 +165,9 @@ export function AtlasSection({
     const bindWorldForDevice = (instance: SurfaceRenderer, device: GPUDevice | null) => {
       world?.release()
       world = null
+      settledRendererRef.current = null
       if (!device || signal.aborted) {
+        setCanvasReady(false)
         setAtlasEnv(null)
         return
       }
@@ -172,6 +198,7 @@ export function AtlasSection({
             transparent: true,
             peakLoupe: true,
             initialProjection: 'plane',
+            initialPhase: 'prepare',
             signal,
             acquireDevice: resources.acquireDevice,
             assets: assets.url,
@@ -205,6 +232,8 @@ export function AtlasSection({
     return () => {
       controller.abort()
       rendererRef.current = null
+      settledRendererRef.current = null
+      setCanvasReady(false)
       setAtlasEnv(null)
       world?.release()
       world = null
@@ -216,16 +245,29 @@ export function AtlasSection({
     if (!atlasEnv) return
     const controller = new AbortController()
     const { signal } = controller
-    void dispatchAtlasShader(atlasEnv.renderer, atlasEnv.world, activeShader, signal)
-      .then(best => {
+    void (async () => {
+      try {
+        const needsSettle = settledRendererRef.current !== atlasEnv.renderer
+        const [, best] = await Promise.all([
+          needsSettle ? atlasEnv.renderer.waitForTerrainReady(signal) : Promise.resolve(),
+          dispatchAtlasShader(atlasEnv.renderer, atlasEnv.world, activeShader, signal),
+        ])
         if (signal.aborted) return
+        if (needsSettle) {
+          await atlasEnv.renderer.settleFrame(signal)
+          if (signal.aborted) return
+          atlasEnv.renderer.setPhase('live')
+          settledRendererRef.current = atlasEnv.renderer
+          setCanvasReady(true)
+        }
         setAtlasError(null)
         setPeak(best ? { key: shaderKey, latitude: best.latitude, longitude: best.longitude } : null)
-      })
-      .catch(err => {
+      } catch (err) {
         if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return
+        atlasEnv.renderer.setPhase('live')
         setAtlasError(err instanceof Error ? err.message : String(err))
-      })
+      }
+    })()
     return () => controller.abort()
   }, [atlasEnv, activeShader, shaderKey])
 
@@ -358,6 +400,7 @@ export function AtlasSection({
           <canvas
             ref={canvasRef}
             className="atlas-plane-canvas"
+            data-ready={canvasReady ? 'true' : undefined}
             role="img"
             aria-label={`Equal Earth map highlighting terrestrial analogues for ${activeSite.label}.`}
           />
