@@ -2,7 +2,6 @@
 @group(0) @binding(1) var source: texture_2d<f32>;
 @group(0) @binding(2) var linearSampler: sampler;
 @group(0) @binding(3) var bloom: texture_2d<f32>;
-@group(0) @binding(4) var coverageSource: texture_2d<f32>;
 
 @fragment fn compositeFragment(input: ScreenVertex) -> @location(0) vec4f {
   let outPx = vec2i(input.position.xy);
@@ -18,9 +17,6 @@
   let alpha = scene.a;
   let hdr = p.hdr > .5;
   let bloomRgb = select(vec3f(0.), textureSampleLevel(bloom, linearSampler, input.uv, 0.).rgb, hdr);
-  var c = finishSceneColor(scene, bloomRgb, p.bloomGlow, p.exposure, hdr);
-  if (p.showDataBoundary > .5) {
-    c = mix(c, vec3f(.83, .29, .32), missingDataLine(input.uv));
-  }
+  let c = finishSceneColor(scene, bloomRgb, p.bloomGlow, p.exposure, hdr);
   return vec4f(c * alpha, alpha);
 }

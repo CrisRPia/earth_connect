@@ -1,15 +1,19 @@
 import type { SurfaceRenderer } from '../shader-test/renderer.ts'
 import { computeBlackHoleGeometry, computeExitBlackHoleGeometry } from './blackHoleLens.ts'
-import type { StardustCtaOverlay } from './constellationTitle.ts'
+import type { StardustCtaOverlay } from './stardustCtaOverlay.ts'
 
 export type BridgeHeroState = {
-  rendererRef: { current: SurfaceRenderer | null }
-  ctaOverlayRef: { current: StardustCtaOverlay | null }
-  scrollProgressRef: { current: number }
-  exitProgressRef: { current: number }
-  scrollPausedRef: { current: boolean }
-  leavingRef: { current: boolean }
-  openingRef: { current: boolean }
+  renderer: SurfaceRenderer | null
+  ctaOverlay: StardustCtaOverlay | null
+  scrollProgress: number
+  exitProgress: number
+  scrollPaused: boolean
+  leaving: boolean
+  opening: boolean
+}
+
+export function isHeroPaused(state: BridgeHeroState, scrollPaused = state.scrollPaused) {
+  return state.leaving || state.opening || scrollPaused
 }
 
 function syncSiteClip(
@@ -95,7 +99,7 @@ function syncScrollControls(
   const domLabelOpacity = Math.max(0, Math.min(1, 1 - (progress - 0.06) / 0.18))
   sticky.style.setProperty('--hero-bayer-opacity', domLabelOpacity.toFixed(3))
   const scrollCueOpacity = Math.max(0, Math.min(1, 1 - progress / 0.1))
-  sticky.style.setProperty('--hero-scroll-cue-opacity', scrollCueOpacity.toFixed(3))
+  sticky.style.setProperty('--bridge-scroll-cue-opacity', scrollCueOpacity.toFixed(3))
   setControlHidden(controls.scrollCueRef.current, progress > 0.06)
   setControlHidden(controls.ctaStageRef.current, progress > 0.36)
   setControlHidden(controls.exitCtaStageRef.current, exitProgress < 0.62)
@@ -105,7 +109,7 @@ function syncScrollControls(
   }
   if (controls.exitStickyRef.current) {
     const exitCueOpacity = Math.max(0, Math.min(1, (exitProgress - 0.88) / 0.1))
-    controls.exitStickyRef.current.style.setProperty('--exit-scroll-cue-opacity', exitCueOpacity.toFixed(3))
+    controls.exitStickyRef.current.style.setProperty('--bridge-scroll-cue-opacity', exitCueOpacity.toFixed(3))
   }
   setControlHidden(controls.exitScrollCueRef.current, exitProgress < 0.9)
 }
@@ -117,22 +121,19 @@ function syncScrollRendering(
   prevProgress: number,
   prevExit: number,
 ) {
-  const { rendererRef, scrollPausedRef, leavingRef, openingRef } = state
   // Pause the hero WebGPU renderer when reading inside the pitch-black event horizon (0% GPU),
   // and wake it seamlessly for the hero entry and the bottom starry-sky exit.
   const shouldPause = progress >= 0.99 && exitProgress <= 0.001
-  const pauseChanged = scrollPausedRef.current !== shouldPause
+  const pauseChanged = state.scrollPaused !== shouldPause
   if (pauseChanged) {
-    scrollPausedRef.current = shouldPause
-    rendererRef.current?.setPaused(leavingRef.current || openingRef.current || shouldPause)
+    state.scrollPaused = shouldPause
+    state.renderer?.setPaused(isHeroPaused(state))
   }
   if (
     (Math.abs(progress - prevProgress) > 1e-4 || Math.abs(exitProgress - prevExit) > 1e-4) &&
-    !leavingRef.current &&
-    !openingRef.current &&
-    (!shouldPause || pauseChanged)
+    !isHeroPaused(state, shouldPause && !pauseChanged)
   ) {
-    rendererRef.current?.invalidateHeroFrame()
+    state.renderer?.invalidateHeroFrame()
   }
 }
 
@@ -153,15 +154,14 @@ export function bindBridgeHeroScroll(
   cancelScrollAnimRef: ScrollAnimationRef,
 ) {
   const { scroller, track, exitTrack, sticky, siteShell } = elements
-  const { scrollProgressRef, exitProgressRef, ctaOverlayRef } = state
   const syncScroll = () => {
     // Measure the sticky hero viewport and actual CSS runway so DOM clip and GPU lens stay aligned.
     const vh = Math.max(1, sticky.clientHeight)
     const vw = Math.max(1, sticky.clientWidth)
     const runway = Math.max(1, track.offsetHeight - sticky.offsetHeight)
     const progress = Math.max(0, Math.min(1, scroller.scrollTop / runway))
-    const prevProgress = scrollProgressRef.current
-    scrollProgressRef.current = progress
+    const prevProgress = state.scrollProgress
+    state.scrollProgress = progress
 
     const siteRect = siteShell.getBoundingClientRect()
     const exitStartBottom = vh * 1.12
@@ -170,11 +170,11 @@ export function bindBridgeHeroScroll(
       progress >= 0.96
         ? Math.max(0, Math.min(1, (exitStartBottom - siteRect.bottom) / Math.max(1, exitStartBottom - exitEndBottom)))
         : 0
-    const prevExit = exitProgressRef.current
-    exitProgressRef.current = exitProgress
+    const prevExit = state.exitProgress
+    state.exitProgress = exitProgress
 
     syncSiteClip(siteShell, siteRect.top, vw, vh, progress, exitProgress)
-    syncScrollControls(sticky, controls, ctaOverlayRef.current, progress, exitProgress)
+    syncScrollControls(sticky, controls, state.ctaOverlay, progress, exitProgress)
     syncScrollRendering(state, progress, exitProgress, prevProgress, prevExit)
   }
 
@@ -188,13 +188,11 @@ export function bindBridgeHeroScroll(
   }
 }
 
-const HERO_SCROLL_CUE_MS = 1950
-
 export function smoothScrollTo(
   scroller: HTMLElement | null,
   cancelScrollAnimRef: ScrollAnimationRef,
   targetTop: number,
-  durationMs = HERO_SCROLL_CUE_MS,
+  durationMs: number,
 ) {
   if (!scroller) return
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches

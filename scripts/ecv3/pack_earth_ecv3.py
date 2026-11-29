@@ -32,8 +32,6 @@ import math
 import multiprocessing as mp
 import os
 import time
-import urllib.error
-import urllib.request
 from multiprocessing.pool import Pool
 from pathlib import Path
 
@@ -56,10 +54,10 @@ from ecv3_format import (
     ecv3_tile_key,
     encode_height10_tile,
     encode_visual_tile_ecv32,
-    strip_avif_header,
     verify_ecv3_pack,
     write_ecv3_pack,
 )
+from r2_client import EARTH_R2
 
 Image.MAX_IMAGE_PIXELS = None
 
@@ -507,50 +505,6 @@ def _worker_dem(args: tuple[int, int]) -> tuple[int, int, bytes, int, int] | Non
     return ltx, lty, avif_b, aux, q
 
 
-def remote_exists(upload_url: str, token: str, key: str) -> bool:
-    req = urllib.request.Request(
-        f"{upload_url.rstrip('/')}/{key}",
-        method="HEAD",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "User-Agent": "EarthConnect-ECV3-Packer/1.0",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=20) as r:
-            return r.status == 200 and int(r.headers.get("Content-Length", "0")) > 1024
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return False
-        raise
-
-
-def upload_pack(upload_url: str, token: str, key: str, path: Path) -> None:
-    data = path.read_bytes()
-    url = f"{upload_url.rstrip('/')}/{key}"
-    for attempt in range(5):
-        try:
-            req = urllib.request.Request(
-                url,
-                data=data,
-                method="PUT",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/octet-stream",
-                    "User-Agent": "EarthConnect-ECV3-Packer/1.0",
-                },
-            )
-            with urllib.request.urlopen(req, timeout=300) as r:
-                if r.status not in (200, 201):
-                    raise RuntimeError(f"Upload failed HTTP {r.status}")
-                return
-        except Exception as e:
-            if attempt == 4:
-                raise
-            print(f"  [upload retry {attempt + 1}] {key}: {e}", flush=True)
-            time.sleep(2.0 * (attempt + 1))
-
-
 def _overlay_copernicus(
     cop_list: list[str],
     bounds: tuple[float, float, float, float],
@@ -774,25 +728,18 @@ def _collect_vis_tiles(
         if item is None:
             continue
         ltx, lty, tpl_id, avif_b, grain_u8, q = item
-        if tpl_id == TPL_RGBA8:
-            if tpl_id not in templates:
-                templates[tpl_id] = (b"", 0, 0)
-            obu = avif_b
-        else:
-            hdr, obu, iloc_off, mdat_off = strip_avif_header(avif_b)
-            if tpl_id not in templates:
-                templates[tpl_id] = (hdr, iloc_off, mdat_off)
-        records.append(
-            Ecv3Record(
-                key=ecv3_tile_key(0, lv, tx_base + ltx, ty_base + lty),
-                tpl_id=tpl_id,
-                obu=obu,
-                grain_u8=grain_u8,
-                quality=q,
-            )
+        record = Ecv3Record.from_avif(
+            templates,
+            ecv3_tile_key(0, lv, tx_base + ltx, ty_base + lty),
+            tpl_id,
+            avif_b,
+            grain_u8=grain_u8,
+            quality=q,
+            keep_container=tpl_id == TPL_RGBA8,
         )
+        records.append(record)
         vis_kept += 1
-        vis_bytes += len(obu)
+        vis_bytes += len(record.obu)
     return vis_kept, vis_bytes
 
 
@@ -812,20 +759,17 @@ def _collect_dem_tiles(
         if item is None:
             continue
         ltx, lty, avif_b, aux, q = item
-        hdr, obu, iloc_off, mdat_off = strip_avif_header(avif_b)
-        if TPL_HEIGHT10 not in templates:
-            templates[TPL_HEIGHT10] = (hdr, iloc_off, mdat_off)
-        records.append(
-            Ecv3Record(
-                key=ecv3_tile_key(1, lv, tx_base + ltx, ty_base + lty),
-                tpl_id=TPL_HEIGHT10,
-                obu=obu,
-                quality=q,
-                aux=aux,
-            )
+        record = Ecv3Record.from_avif(
+            templates,
+            ecv3_tile_key(1, lv, tx_base + ltx, ty_base + lty),
+            TPL_HEIGHT10,
+            avif_b,
+            quality=q,
+            aux=aux,
         )
+        records.append(record)
         dem_kept += 1
-        dem_bytes += len(obu)
+        dem_bytes += len(record.obu)
     return dem_kept, dem_bytes
 
 
@@ -920,7 +864,7 @@ def process_pack(
     out_path = out_dir / f"earth-ecv3-p{pack_id:03d}.ecv3"
 
     if not force:
-        if upload_url and upload_token and remote_exists(upload_url, upload_token, r2_key):
+        if upload_url and upload_token and EARTH_R2.exists(upload_url, upload_token, r2_key):
             print(f"[earth p{pack_id:03d}] Already uploaded to R2 — skipping.", flush=True)
             return None
         if not upload_url and out_path.exists() and out_path.stat().st_size > 1024:
@@ -966,7 +910,7 @@ def process_pack(
 
     if upload_url and upload_token:
         t_up = time.time()
-        upload_pack(upload_url, upload_token, r2_key, out_path)
+        EARTH_R2.upload(upload_url, upload_token, r2_key, out_path)
         print(
             f"  [UPLOADED] {r2_key} ({sz / 1e6:.2f} MB) in {time.time() - t_up:.1f}s",
             flush=True,

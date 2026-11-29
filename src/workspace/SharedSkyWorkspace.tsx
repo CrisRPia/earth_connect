@@ -11,20 +11,16 @@ import {
   useState,
   type ReactNode,
   type ComponentProps,
-  type Dispatch,
-  type SetStateAction,
 } from 'react'
 import { createPortal } from 'react-dom'
 import { ignoreRejection } from '../bestEffort.ts'
 import { DEFAULT_SCORE_SHADER, SCORE_SHADER_PRELUDE } from '../earth-score/custom-shader.ts'
 import type { WgslDiagnostic } from './WgslEditor'
 import { helloWorldExample, helloWorldInitialView } from './helloWorldExample.ts'
-import { createEarthWorkspaceResources, type EarthWorkspaceResources } from './earthWorkspaceResources'
+import type { EarthWorkspaceResources } from './earthWorkspaceResources'
 import {
   assembleShaderProject,
-  defaultShaderProject,
   defaultShaderSource,
-  readShaderProject,
   resolveShaderFiles,
   saveShaderProject,
   selectShaderModule,
@@ -36,8 +32,8 @@ import { endStartupSpan, startStartupSpan } from './startupTiming.ts'
 import { SkyScene, type SceneRun } from './sharedSkyScene.tsx'
 import './SharedSkyWorkspace.css'
 
-const wgslEditorImport = import.meta.env.VITE_WORKSPACE_STANDALONE ? null : import('./WgslEditor')
-const WgslEditor = wgslEditorImport ? lazy(() => wgslEditorImport) : null
+const wgslEditorImport = import('./WgslEditor')
+const WgslEditor = lazy(() => wgslEditorImport)
 
 class ShaderEditorBoundary extends Component<{ children: ReactNode; onError: () => void }> {
   state = { failed: false }
@@ -67,8 +63,6 @@ function readVim() {
     return false
   }
 }
-
-const introShader = assembleShaderProject([helloWorldExample])
 
 function FilePreview({
   assets,
@@ -116,73 +110,22 @@ function FilePreview({
 
 type WorkspaceProps = {
   assets: WorkspaceAssets
-  resources?: EarthWorkspaceResources
-  initialProject?: ShaderProject
-  onProjectChange?: (project: ShaderProject) => void
+  resources: EarthWorkspaceResources
+  initialProject: ShaderProject
+  onProjectChange: (project: ShaderProject) => void
   onReady: () => void
 }
 
-function StandaloneSkyWorkspace({ assets, onReady }: WorkspaceProps) {
-  const sceneReady = useCallback(() => {
-    onReady()
-  }, [onReady])
-  return (
-    <main className="shared-sky">
-      <SkyScene assets={assets} assembled={introShader} onReady={sceneReady} initialView={helloWorldInitialView} />
-    </main>
-  )
-}
-
-export default function SharedSkyWorkspace({
-  assets,
-  resources,
-  initialProject,
-  onProjectChange,
-  onReady,
-}: WorkspaceProps) {
-  if (!WgslEditor) return <StandaloneSkyWorkspace assets={assets} onReady={onReady} />
-  return (
-    <ShaderWorkspace
-      assets={assets}
-      resources={resources}
-      initialProject={initialProject}
-      onProjectChange={onProjectChange}
-      onReady={onReady}
-    />
-  )
-}
-
-function useShaderProjectFiles(initialProject?: ShaderProject, onProjectChange?: (project: ShaderProject) => void) {
-  const [projectFiles, setProjectFiles] = useState<ShaderProject>(() => initialProject ?? defaultShaderProject())
+function useShaderProjectFiles(initialProject: ShaderProject, onProjectChange: WorkspaceProps['onProjectChange']) {
+  const [projectFiles, setProjectFiles] = useState(initialProject)
   const currentProject = useRef(projectFiles)
-  const projectLoaded = useRef(initialProject !== undefined)
-  const persistedProject = useRef(projectFiles)
   const shaderFiles = useMemo(() => resolveShaderFiles(projectFiles, DEFAULT_SCORE_SHADER), [projectFiles])
-  useEffect(() => {
-    if (projectLoaded.current) return
-    let cancelled = false
-    void readShaderProject().then(loaded => {
-      if (cancelled || projectLoaded.current) return
-      projectLoaded.current = true
-      persistedProject.current = loaded
-      currentProject.current = loaded
-      setProjectFiles(loaded)
-      onProjectChange?.(loaded)
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [onProjectChange])
-  useEffect(() => {
-    if (!projectLoaded.current || projectFiles === persistedProject.current) return
-    persistedProject.current = projectFiles
-    void saveShaderProject(projectFiles)
-  }, [projectFiles])
+
   function updateProject(next: ShaderProject) {
-    projectLoaded.current = true
     currentProject.current = next
     setProjectFiles(next)
-    onProjectChange?.(next)
+    onProjectChange(next)
+    void saveShaderProject(next)
   }
 
   function changeShader(id: string, source: string) {
@@ -302,87 +245,42 @@ function useShaderPreviewState() {
   }
 }
 
-type SetState<T> = Dispatch<SetStateAction<T>>
-
-function usePrewarmedHosts(
-  initialPreview: string | undefined,
-  setHosts: SetState<Map<string, HTMLElement>>,
-  setOpenPreviews: SetState<readonly string[]>,
-  setStartedPreviews: SetState<ReadonlySet<string>>,
-) {
+function usePreviewHosts(initialPreview: string | undefined, removePreviewState: (id: string) => void) {
+  const [hosts, setHosts] = useState<ReadonlyMap<string, HTMLElement>>(() => new Map())
+  const [visiblePreviews, setVisiblePreviews] = useState<readonly string[]>([])
+  const [startedPreviews, setStartedPreviews] = useState<ReadonlySet<string>>(() => new Set())
+  const [readyPreviews, setReadyPreviews] = useState<ReadonlySet<string>>(() => new Set())
+  const [layoutReady, setLayoutReady] = useState(false)
   const prewarmParking = useRef<HTMLDivElement>(null)
-  const prewarmedHosts = useRef(new Map<string, HTMLElement>())
+  const prewarmedHost = useRef<HTMLElement | undefined>(undefined)
 
-  // Pre-mount the initial preview canvas into an offscreen parking container
-  // immediately so SurfaceRenderer, SolarScene, and the first WGSL score run in
-  // parallel with Monaco workbench initialization, then move seamlessly into
-  // the Monaco preview pane once it mounts.
+  // Start the initial canvas while Monaco initializes, then move that host into the restored layout.
   useLayoutEffect(() => {
     const parking = prewarmParking.current
     if (!initialPreview || !parking) return
     const host = document.createElement('div')
     host.className = 'sky-preview-host'
     parking.append(host)
-    const map = prewarmedHosts.current
-    map.set(initialPreview, host)
-    setHosts(previous =>
-      previous.get(initialPreview) === host ? previous : new Map(previous).set(initialPreview, host),
-    )
-    setOpenPreviews(previous => (previous.includes(initialPreview) ? previous : [...previous, initialPreview]))
-    setStartedPreviews(previous => (previous.has(initialPreview) ? previous : new Set([...previous, initialPreview])))
+    prewarmedHost.current = host
+    setHosts(new Map([[initialPreview, host]]))
+    setStartedPreviews(new Set([initialPreview]))
     return () => {
-      if (map.get(initialPreview) === host) {
-        map.delete(initialPreview)
+      if (prewarmedHost.current === host) {
+        prewarmedHost.current = undefined
         host.remove()
-        setHosts(previous => {
-          if (previous.get(initialPreview) !== host) return previous
-          const next = new Map(previous)
-          next.delete(initialPreview)
-          return next
-        })
       }
     }
-  }, [initialPreview, setHosts, setOpenPreviews, setStartedPreviews])
+  }, [initialPreview])
 
-  const takePrewarmedHost = useCallback((fileId: string) => {
-    const host = prewarmedHosts.current.get(fileId)
-    if (host) prewarmedHosts.current.delete(fileId)
-    return host
-  }, [])
-
-  const discardPrewarmedHosts = useCallback(() => {
-    // Discard any prewarmed preview host that the restored layout didn't claim.
-    if (prewarmedHosts.current.size) {
-      const unclaimed = [...prewarmedHosts.current.entries()]
-      prewarmedHosts.current.clear()
-      for (const [, host] of unclaimed) host.remove()
-      const ids = new Set(unclaimed.map(([id]) => id))
-      setHosts(previous => {
-        const next = new Map(previous)
-        for (const id of ids) next.delete(id)
-        return next
-      })
-      setOpenPreviews(previous => previous.filter(id => !ids.has(id)))
-    }
-  }, [setHosts, setOpenPreviews])
-
-  return { prewarmParking, takePrewarmedHost, discardPrewarmedHosts }
-}
-
-function usePreviewHosts(initialPreview: string | undefined, removePreviewState: (id: string) => void) {
-  const [hosts, setHosts] = useState(new Map<string, HTMLElement>())
-  const [openPreviews, setOpenPreviews] = useState<readonly string[]>([])
-  const [visiblePreviews, setVisiblePreviews] = useState<readonly string[]>([])
-  const [startedPreviews, setStartedPreviews] = useState<ReadonlySet<string>>(() => new Set())
-  const [readyPreviews, setReadyPreviews] = useState<ReadonlySet<string>>(() => new Set())
-  const [layoutReady, setLayoutReady] = useState(false)
-  const { prewarmParking, takePrewarmedHost, discardPrewarmedHosts } = usePrewarmedHosts(
-    initialPreview,
-    setHosts,
-    setOpenPreviews,
-    setStartedPreviews,
+  const takePrewarmedHost = useCallback(
+    (fileId: string) => {
+      if (fileId !== initialPreview) return
+      const host = prewarmedHost.current
+      prewarmedHost.current = undefined
+      return host
+    },
+    [initialPreview],
   )
-
   const onVisiblePreviews = useCallback((ids: readonly string[]) => {
     setVisiblePreviews(ids)
     setStartedPreviews(previous => new Set([...previous, ...ids]))
@@ -390,39 +288,37 @@ function usePreviewHosts(initialPreview: string | undefined, removePreviewState:
   const onPreviewReady = useCallback((id: string) => {
     setReadyPreviews(previous => (previous.has(id) ? previous : new Set([...previous, id])))
   }, [])
-  const onLayoutReady = useCallback(() => {
-    discardPrewarmedHosts()
-    endStartupSpan('monaco')
-    setLayoutReady(true)
-  }, [discardPrewarmedHosts])
-
-  const onPreviewHost = useCallback(
-    (fileId: string, host?: HTMLElement) => {
-      if (host) {
-        host.classList.add('sky-preview-host')
-        setHosts(previous => {
-          if (previous.get(fileId) === host) return previous
-          return new Map(previous).set(fileId, host)
-        })
-      } else {
-        setHosts(previous => {
-          if (!previous.has(fileId)) return previous
-          const next = new Map(previous)
-          next.delete(fileId)
-          return next
-        })
-        setReadyPreviews(previous => new Set([...previous].filter(id => id !== fileId)))
-        setStartedPreviews(previous => new Set([...previous].filter(id => id !== fileId)))
-        removePreviewState(fileId)
-      }
+  const clearClosedPreviews = useCallback(
+    (closed: readonly string[]) => {
+      if (!closed.length) return
+      const stillOpen = (previous: ReadonlySet<string>) => new Set([...previous].filter(id => !closed.includes(id)))
+      setReadyPreviews(stillOpen)
+      setStartedPreviews(stillOpen)
+      closed.forEach(removePreviewState)
     },
     [removePreviewState],
   )
+  const onPreviewHosts = useCallback(
+    (snapshot: ReadonlyMap<string, HTMLElement>, closed: readonly string[]) => {
+      setHosts(snapshot)
+      clearClosedPreviews(closed)
+    },
+    [clearClosedPreviews],
+  )
+  const onLayoutReady = useCallback(() => {
+    const host = prewarmedHost.current
+    prewarmedHost.current = undefined
+    if (host && initialPreview) {
+      host.remove()
+      setHosts(previous => (previous.get(initialPreview) === host ? new Map() : previous))
+      clearClosedPreviews([initialPreview])
+    }
+    endStartupSpan('monaco')
+    setLayoutReady(true)
+  }, [clearClosedPreviews, initialPreview])
 
   return {
     hosts,
-    openPreviews,
-    setOpenPreviews,
     visiblePreviews,
     startedPreviews,
     readyPreviews,
@@ -432,7 +328,7 @@ function usePreviewHosts(initialPreview: string | undefined, removePreviewState:
     onVisiblePreviews,
     onPreviewReady,
     onLayoutReady,
-    onPreviewHost,
+    onPreviewHosts,
   }
 }
 
@@ -441,8 +337,8 @@ function useWorkbenchReadiness(
     layoutReady,
     visiblePreviews,
     readyPreviews,
-    openPreviews,
-  }: Pick<ReturnType<typeof usePreviewHosts>, 'layoutReady' | 'visiblePreviews' | 'readyPreviews' | 'openPreviews'>,
+    hosts,
+  }: Pick<ReturnType<typeof usePreviewHosts>, 'layoutReady' | 'visiblePreviews' | 'readyPreviews' | 'hosts'>,
   workbenchFailed: boolean,
   onReady: () => void,
   activeFile: string,
@@ -471,16 +367,17 @@ function useWorkbenchReadiness(
     if (!analyzerReady) return
     const controller = new AbortController()
     const { signal } = controller
-    const priority = new Set<string>([activeFile, ...openPreviews])
-    const ordered = [
-      ...shaderFiles.filter(file => priority.has(file.id)),
-      ...shaderFiles.filter(file => !file.closed && !priority.has(file.id)),
-    ]
+    const priority = new Set([
+      activeFile,
+      ...hosts.keys(),
+      ...shaderFiles.filter(file => !file.closed).map(file => file.id),
+    ])
+    const modules = new Set([...priority].map(fileId => shaderModuleId(fileId, shaderFiles)))
     ignoreRejection(
       import('./planetaryShaderAnalysis.ts').then(async ({ analyzePlanetaryShader, mentionsPlanetaryName }) => {
-        for (const file of ordered) {
+        for (const moduleId of modules) {
           if (signal.aborted) return
-          const assembled = assembleShaderProject(selectShaderModule(shaderFiles, file.id)).source
+          const assembled = assembleShaderProject(selectShaderModule(shaderFiles, moduleId)).source
           if (mentionsPlanetaryName(assembled) < 0) continue
           try {
             const calls = await analyzePlanetaryShader(assembled, signal)
@@ -493,17 +390,16 @@ function useWorkbenchReadiness(
       }),
     )
     return () => controller.abort()
-  }, [shaderFiles, activeFile, openPreviews, analyzerReady, resources])
+  }, [shaderFiles, activeFile, hosts, analyzerReady, resources])
   return { analyzerEnabled, onAnalyzerReady, onFallbackReady }
 }
 
 function ShaderWorkbench({
   onError,
   ...editor
-}: Omit<ComponentProps<NonNullable<typeof WgslEditor>>, 'prelude' | 'label' | 'onStartError'> & {
+}: Omit<ComponentProps<typeof WgslEditor>, 'prelude' | 'label' | 'onStartError'> & {
   onError: () => void
 }) {
-  if (!WgslEditor) return null
   return (
     <section className="sky-workbench" aria-label="Earth score query">
       <div className="sky-wgsl-panel">
@@ -517,14 +413,13 @@ function ShaderWorkbench({
   )
 }
 
-function ShaderWorkspace({
+export default function SharedSkyWorkspace({
   assets,
-  resources: sharedResources,
+  resources,
   initialProject,
   onProjectChange,
   onReady,
 }: WorkspaceProps) {
-  const [resources] = useState(() => sharedResources ?? createEarthWorkspaceResources())
   const [workbenchFailed, setWorkbenchFailed] = useState(false)
   const { projectFiles, shaderFiles, changeShader, showFile, addFile, closeFile, renameFile } = useShaderProjectFiles(
     initialProject,
@@ -581,8 +476,7 @@ function ShaderWorkspace({
         }}
       />
       <ShaderWorkbench
-        onPreviewHost={previewHosts.onPreviewHost}
-        onPreviewOpenChange={previewHosts.setOpenPreviews}
+        onPreviewHosts={previewHosts.onPreviewHosts}
         onVisiblePreviews={previewHosts.onVisiblePreviews}
         takePrewarmedHost={previewHosts.takePrewarmedHost}
         analyzerEnabled={analyzerEnabled}
@@ -606,12 +500,9 @@ function ShaderWorkspace({
       />
       {workbenchFailed
         ? renderPreview(activeFile)
-        : previewHosts.openPreviews.map(fileId => {
-            const host = previewHosts.hosts.get(fileId)
-            if (host && previewHosts.startedPreviews.has(fileId))
-              return createPortal(renderPreview(fileId), host, fileId)
-            return null
-          })}
+        : [...previewHosts.hosts].map(([fileId, host]) =>
+            previewHosts.startedPreviews.has(fileId) ? createPortal(renderPreview(fileId), host, fileId) : null,
+          )}
     </main>
   )
 }

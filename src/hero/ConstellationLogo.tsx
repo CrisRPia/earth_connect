@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { BayerAnnotations } from './BayerAnnotations.tsx'
 import type { LogoLayoutRect, LogoWorkerInMessage, LogoWorkerOutMessage } from './constellationLogo.worker.ts'
 import { getTitleDustAssets, type TitleDustAssets } from './constellationTitle.ts'
+import { createLogoFrameScheduler } from './logoFrameScheduler.ts'
 import { StandaloneLogoRenderer } from './standaloneLogoRenderer.ts'
 
 function measureLogoLayout(canvas: HTMLElement, stage: HTMLElement): LogoLayoutRect {
@@ -21,9 +22,8 @@ function measureLogoLayout(canvas: HTMLElement, stage: HTMLElement): LogoLayoutR
 class ConstellationLogoScene {
   private disposed = false
   private worker: Worker | null = null
-  private fallbackRaf = 0
+  private fallbackFrames: ReturnType<typeof createLogoFrameScheduler> | null = null
   private fallbackRenderer: StandaloneLogoRenderer | null = null
-  private scheduleFallbackFrame: (() => void) | null = null
   private canvasGeneration = 0
   private canvas: HTMLCanvasElement
   private cachedLayout: LogoLayoutRect
@@ -56,13 +56,13 @@ class ConstellationLogoScene {
 
   destroy() {
     this.disposed = true
-    cancelAnimationFrame(this.fallbackRaf)
+    this.fallbackFrames?.destroy()
     this.resizeObserver.disconnect()
     window.removeEventListener('resize', this.pushLayout)
     window.removeEventListener('pointermove', this.onPointerMove)
     window.removeEventListener('pointerleave', this.onPointerLeave)
     this.reducedMedia.removeEventListener('change', this.onReducedChange)
-    this.scheduleFallbackFrame = null
+    this.fallbackFrames = null
     this.retireWorker()
     this.fallbackRenderer?.destroy()
     this.fallbackRenderer = null
@@ -84,16 +84,12 @@ class ConstellationLogoScene {
     if (this.disposed) return
     this.cachedLayout = measureLogoLayout(this.canvas, this.stage)
     this.worker?.postMessage({ type: 'layout', layout: this.cachedLayout } satisfies LogoWorkerInMessage)
-    this.scheduleFallbackFrame?.()
+    this.fallbackFrames?.schedule()
   }
 
   private readonly onReducedChange = () => {
     this.worker?.postMessage({ type: 'reducedMotion', value: this.reducedMedia.matches } satisfies LogoWorkerInMessage)
-    if (this.reducedMedia.matches && this.fallbackRaf) {
-      cancelAnimationFrame(this.fallbackRaf)
-      this.fallbackRaf = 0
-    }
-    this.scheduleFallbackFrame?.()
+    this.fallbackFrames?.motionChanged()
   }
 
   private readonly onPointerMove = (event: PointerEvent) => {
@@ -148,26 +144,12 @@ class ConstellationLogoScene {
       if (!created || this.disposed) return
       this.fallbackRenderer = created
 
-      let announced = false
-      const frame = () => {
-        this.fallbackRaf = 0
-        if (this.disposed || !this.fallbackRenderer) return
-        if (this.fallbackRenderer.renderFrame(this.cachedLayout, this.reducedMedia.matches) && !announced) {
-          announced = true
-          requestAnimationFrame(() => {
-            if (!this.disposed) this.markLive(gen)
-          })
-        }
-        if (!this.reducedMedia.matches) {
-          this.fallbackRaf = requestAnimationFrame(frame)
-        }
-      }
-      this.scheduleFallbackFrame = () => {
-        if (!this.disposed && this.fallbackRenderer && !this.fallbackRaf) {
-          this.fallbackRaf = requestAnimationFrame(frame)
-        }
-      }
-      this.scheduleFallbackFrame()
+      this.fallbackFrames = createLogoFrameScheduler(
+        reduced => created.renderFrame(this.cachedLayout, reduced),
+        () => this.reducedMedia.matches,
+        () => this.markLive(gen),
+      )
+      this.fallbackFrames.schedule()
     } catch {
       this.failToFallbackText()
     }

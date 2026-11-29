@@ -1,4 +1,4 @@
-import { joinWgsl, shaderModule } from '../shader-test/gpu.ts'
+import { createAsyncDeviceCache, joinWgsl, shaderModule } from '../shader-test/gpu.ts'
 import { getPipelineCompileQueue } from '../shader-test/pipeline-queue.ts'
 import fullscreenWgsl from '../shader-test/shaders/fullscreen.wgsl?raw'
 import solarAtmoCoreWgsl from './shaders/solar-atmo-core.wgsl?raw'
@@ -24,7 +24,7 @@ export type SolarPipelines = {
   skyPipeline: GPURenderPipeline
   bodyPipeline: GPURenderPipeline
   bodyAnnotationLayout: GPUBindGroupLayout
-  getBodyAnnotationPipeline: (includeCoverage: boolean) => GPURenderPipeline
+  getBodyAnnotationPipeline: () => GPURenderPipeline
   getOrbitCoveragePipelines: () => GPURenderPipeline[]
   getOrbitAccumPipeline: () => GPURenderPipeline
   haloPipeline: GPURenderPipeline
@@ -33,19 +33,7 @@ export type SolarPipelines = {
   getEarthAtmoMotionPipeline: () => GPURenderPipeline
 }
 
-const solarPipelines = new WeakMap<GPUDevice, Promise<SolarPipelines>>()
-
-export function getSolarPipelines(device: GPUDevice): Promise<SolarPipelines> {
-  let pending = solarPipelines.get(device)
-  if (!pending) {
-    pending = compileSolarPipelines(device)
-    solarPipelines.set(device, pending)
-    void pending.catch(() => {
-      if (solarPipelines.get(device) === pending) solarPipelines.delete(device)
-    })
-  }
-  return pending
-}
+export const getSolarPipelines = createAsyncDeviceCache(compileSolarPipelines)
 
 async function compileSolarPipelines(device: GPUDevice): Promise<SolarPipelines> {
   const [sky, body, halo, earthAtmo] = await Promise.all([
@@ -170,21 +158,8 @@ function registerSolarAnnotationPipelines(
     fragment: { module: body, entryPoint: 'bodyAnnotationFragment', targets: [color] },
     depthStencil: depth,
   }))
-  const bodyAnnotationCoverageDeferred = compileQueue.register(86, () => ({
-    layout: bodyAnnotationPipelineLayout,
-    multisample: { count: 4 },
-    label: 'Billboard body annotation coverage occluders',
-    vertex: { module: body, entryPoint: 'bodyVertex' },
-    fragment: {
-      module: body,
-      entryPoint: 'bodyAnnotationCoverageFragment',
-      targets: [color, { format: 'rg8unorm' }],
-    },
-    depthStencil: depth,
-  }))
   return {
-    getBodyAnnotationPipeline: (includeCoverage: boolean) =>
-      includeCoverage ? bodyAnnotationCoverageDeferred.get() : bodyAnnotationDeferred.get(),
+    getBodyAnnotationPipeline: () => bodyAnnotationDeferred.get(),
     getEarthAtmoMotionPipeline: () => earthAtmoMotionDeferred.get(),
   }
 }

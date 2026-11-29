@@ -21,7 +21,7 @@ import type {
   SurfaceCameraHistory,
   SurfaceCursor,
 } from './surfaceTypes.ts'
-import type { SurfacePipelines } from './surfacePipelines.ts'
+import type { getSharedMeshGpu, SurfacePipelines } from './surfacePipelines.ts'
 import { CanvasTelemetry } from './surfaceTelemetry.ts'
 import { SurfaceResources } from './surfaceResources.ts'
 import { SurfaceScoring } from './surfaceScoring.ts'
@@ -73,8 +73,7 @@ export class SurfaceState {
   earthTiles?: EarthTileCache
   terrain: Terrain | null = null
   poleHeights: [number, number] = [0, 0]
-  vertexBuffer!: GPUBuffer
-  indexBuffer!: GPUBuffer
+  meshGpu!: ReturnType<typeof getSharedMeshGpu>
   patchInstanceBuffer!: GPUBuffer
   loupePatchInstanceBuffer!: GPUBuffer
   readonly patchInstances = new Float32Array(MAX_PATCH_INSTANCES * EARTH_INSTANCE_FLOATS)
@@ -117,7 +116,6 @@ export class SurfaceState {
   readonly reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
   heroPaused = false
   readonly options: Options = {
-    dataBoundary: false,
     contextFloor: 0.1,
     contextOpacity: 0.2,
     minimumScore: 0,

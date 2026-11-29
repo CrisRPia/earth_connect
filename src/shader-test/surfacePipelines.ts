@@ -1,9 +1,15 @@
 import { HIGHLIGHT_FULL, HIGHLIGHT_START } from './score-style.ts'
-import { loadSrgbMipmappedTexture, raceAbort, shaderModule, uploadBuffer, writeTextureChunkedAsync } from './gpu.ts'
+import {
+  createDeviceCache,
+  getCachedResource,
+  loadSrgbMipmappedTexture,
+  shaderModule,
+  uploadPackedMipTexture,
+} from './gpu.ts'
+import { getSharedPatchMesh } from './patchMeshGpu.ts'
 import { getPipelineCompileQueue, type DeferredPipeline } from './pipeline-queue.ts'
 import { surfaceShader } from './surface-shader.ts'
-import { createMesh } from './geometry.ts'
-import { createPatchMesh, EARTH_INSTANCE_FLOATS, EarthQuadtree } from './quadtreeLod.ts'
+import { EARTH_INSTANCE_FLOATS, EarthQuadtree } from './quadtreeLod.ts'
 import { SIZE, worldTiles } from './world-grid.ts'
 import { elevationPyramid, packRg32FloatLevels, type Terrain } from './terrain.ts'
 import { buildRg32FloatTerrainTextureGpu } from './terrain-gpu-mips.ts'
@@ -17,30 +23,17 @@ export type SurfacePipelines = {
   surfaceSmall: DeferredPipeline
   annotation: DeferredPipeline
   annotationSmall: DeferredPipeline
-  coverage: DeferredPipeline
-  coverageSmall: DeferredPipeline
-}
-type SharedMeshGpu = {
-  vertexBuffer: GPUBuffer
-  indexBuffer: GPUBuffer
-  geographicSampler: GPUSampler
 }
 type DeviceSurfaceCache = {
   controller: AbortController
   pipelines: Map<string, Promise<SurfacePipelines>>
-  mesh?: SharedMeshGpu
   earthTiles?: EarthTileCache
-  terrains: WeakMap<object, Promise<GPUTexture>>
+  terrains: WeakMap<Terrain, Promise<GPUTexture>>
   earthTextures: Map<string, Promise<GPUTexture>>
   createdTextures: GPUTexture[]
 }
 
 export const tileCount = worldTiles().length
-let sharedMesh: ReturnType<typeof createMesh> | null = null
-export function getSharedMesh() {
-  return (sharedMesh ??= createMesh())
-}
-export const sharedPatchMesh = createPatchMesh()
 const earthQuadtrees = new WeakMap<Terrain, EarthQuadtree>()
 export function getEarthQuadtree(terrain: Terrain): EarthQuadtree {
   let tree = earthQuadtrees.get(terrain)
@@ -50,34 +43,22 @@ export function getEarthQuadtree(terrain: Terrain): EarthQuadtree {
   }
   return tree
 }
-const surfaceCache = new WeakMap<GPUDevice, DeviceSurfaceCache>()
-
-export function getSurfaceCache(device: GPUDevice): DeviceSurfaceCache {
-  let entry = surfaceCache.get(device)
-  if (!entry) {
-    const controller = new AbortController()
-    const createdTextures: GPUTexture[] = []
-    const cache: DeviceSurfaceCache = {
-      controller,
-      pipelines: new Map(),
-      terrains: new WeakMap(),
-      earthTextures: new Map(),
-      createdTextures,
-    }
-    entry = cache
-    surfaceCache.set(device, cache)
-    void device.lost.then(() => {
-      controller.abort()
-      cache.mesh?.vertexBuffer.destroy()
-      cache.mesh?.indexBuffer.destroy()
-      cache.earthTiles?.destroy()
-      for (const texture of createdTextures) texture.destroy()
-      createdTextures.length = 0
-      surfaceCache.delete(device)
-    })
+export const getSurfaceCache = createDeviceCache<DeviceSurfaceCache>(device => {
+  const cache: DeviceSurfaceCache = {
+    controller: new AbortController(),
+    pipelines: new Map(),
+    terrains: new WeakMap(),
+    earthTextures: new Map(),
+    createdTextures: [],
   }
-  return entry
-}
+  void device.lost.then(() => {
+    cache.controller.abort()
+    cache.earthTiles?.destroy()
+    for (const texture of cache.createdTextures) texture.destroy()
+    cache.createdTextures.length = 0
+  })
+  return cache
+})
 
 // Unified 8192x4096 Sentinel-2 L0 + Blue Marble ocean orbital Earth texture baked to match
 // surface.wgsl's calibrateS2() curve so orbit -> 61 m uses a single dataset, season, and palette.
@@ -109,15 +90,7 @@ export function loadSharedEarthTexture(
   signal.throwIfAborted()
   const cache = getSurfaceCache(device)
   const key = maxWidth ? `${url}@${maxWidth}` : url
-  let pending = cache.earthTextures.get(key)
-  if (!pending) {
-    pending = buildEarthTexture(device, cache, url, maxWidth)
-    cache.earthTextures.set(key, pending)
-    void pending.catch(() => {
-      if (cache.earthTextures.get(key) === pending) cache.earthTextures.delete(key)
-    })
-  }
-  return raceAbort(pending, signal)
+  return getCachedResource(cache.earthTextures, key, () => buildEarthTexture(device, cache, url, maxWidth), signal)
 }
 
 export function loadSharedTerrainTexture(
@@ -128,47 +101,28 @@ export function loadSharedTerrainTexture(
 ): Promise<GPUTexture> {
   signal.throwIfAborted()
   const cache = getSurfaceCache(device)
-  let pending = cache.terrains.get(terrain)
-  if (!pending) {
-    pending = (async () => {
-      if (!prepared?.levels && (terrain.stride ?? 4) === 4) {
-        const texture = await buildRg32FloatTerrainTextureGpu(device, terrain, cache.controller.signal)
-        cache.createdTextures.push(texture)
-        return texture
-      }
-      const levels = prepared?.levels ?? packRg32FloatLevels(elevationPyramid(terrain))
-      const first = levels[0]
-      const texture = device.createTexture({
-        label: 'Numeric elevation and coast distance',
-        size: [first.width, first.height],
-        mipLevelCount: levels.length,
-        format: 'rg32float',
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-      })
-      try {
-        for (const [index, level] of levels.entries()) {
-          await writeTextureChunkedAsync(
-            device.queue,
-            { texture, mipLevel: index, width: level.width, height: level.height, bytesPerPixel: 8 },
-            level.data,
-            { signal: cache.controller.signal },
-          )
-        }
-        cache.createdTextures.push(texture)
-        // Drop the ~85 MiB float32 mip pyramid from CPU RAM once uploaded to the GPU.
-        if (prepared) prepared.levels = null
-        return texture
-      } catch (error) {
-        texture.destroy()
-        throw error
-      }
-    })()
-    cache.terrains.set(terrain, pending)
-    void pending.catch(() => {
-      if (cache.terrains.get(terrain) === pending) cache.terrains.delete(terrain)
-    })
-  }
-  return raceAbort(pending, signal)
+  return getCachedResource(
+    cache.terrains,
+    terrain,
+    async () => {
+      const uploadSignal = cache.controller.signal
+      const texture =
+        !prepared?.levels && (terrain.stride ?? 4) === 4
+          ? await buildRg32FloatTerrainTextureGpu(device, terrain, uploadSignal)
+          : await uploadPackedMipTexture(
+              device,
+              'Numeric elevation and coast distance',
+              'rg32float',
+              prepared?.levels ?? packRg32FloatLevels(elevationPyramid(terrain)),
+              uploadSignal,
+            )
+      cache.createdTextures.push(texture)
+      // Drop the CPU mip pyramid once the GPU upload succeeds.
+      if (prepared) prepared.levels = null
+      return texture
+    },
+    signal,
+  )
 }
 
 export function getSurfacePipelines(
@@ -180,15 +134,9 @@ export function getSurfacePipelines(
 ): Promise<SurfacePipelines> {
   const cache = getSurfaceCache(device)
   const key = `${banks}:${bankSize}:${filterable}:${reverseDepth}`
-  let pending = cache.pipelines.get(key)
-  if (!pending) {
-    pending = compileSurfacePipelines(device, banks, bankSize, filterable, reverseDepth)
-    cache.pipelines.set(key, pending)
-    void pending.catch(() => {
-      if (cache.pipelines.get(key) === pending) cache.pipelines.delete(key)
-    })
-  }
-  return pending
+  return getCachedResource(cache.pipelines, key, () =>
+    compileSurfacePipelines(device, banks, bankSize, filterable, reverseDepth),
+  )
 }
 
 function createSurfaceBindLayout(device: GPUDevice, banks: number, filterable: boolean) {
@@ -306,7 +254,6 @@ async function compileSurfacePipelines(
     EARTH_TILE_BASE_COLS,
     EARTH_TILE_BASE_ROWS,
   }
-  const coverageConstants = { TILE_SIZE: SIZE, BANK_SIZE: bankSize }
   const { pipeline, smallPipeline } = surfacePipelineDescriptors(layout, module, reverseDepth)
   const surface = await device.createRenderPipelineAsync(
     pipeline(
@@ -337,46 +284,17 @@ async function compileSurfacePipelines(
         { format: 'rgba16float' },
       ]),
     ),
-    coverage: compileQueue.register(80, () =>
-      pipeline(
-        'Geographic annotations with coverage',
-        'coverageAnnotationFragment',
-        [{ format: 'rgba16float' }, { format: 'rg8unorm' }],
-        'annotationVertex',
-        coverageConstants,
-      ),
-    ),
-    coverageSmall: compileQueue.register(81, () =>
-      smallPipeline(
-        '4x MSAA Earth small per-sample annotations with coverage',
-        'smallCoverageAnnotationFragment',
-        [{ format: 'rgba16float' }, { format: 'rg8unorm' }],
-        coverageConstants,
-      ),
-    ),
   }
 }
 
-export function getSharedMeshGpu(device: GPUDevice): SharedMeshGpu {
-  const cache = getSurfaceCache(device)
-  if (!cache.mesh) {
-    cache.mesh = {
-      vertexBuffer: uploadBuffer(
-        device,
-        'Earth quadtree patch vertices',
-        sharedPatchMesh.vertices,
-        GPUBufferUsage.VERTEX,
-      ),
-      indexBuffer: uploadBuffer(device, 'Earth quadtree patch indices', sharedPatchMesh.indices, GPUBufferUsage.INDEX),
-      geographicSampler: device.createSampler({
-        addressModeU: 'repeat',
-        addressModeV: 'clamp-to-edge',
-        magFilter: 'linear',
-        minFilter: 'linear',
-        mipmapFilter: 'linear',
-        maxAnisotropy: 4,
-      }),
-    }
-  }
-  return cache.mesh
-}
+export const getSharedMeshGpu = createDeviceCache(device => ({
+  ...getSharedPatchMesh(device),
+  geographicSampler: device.createSampler({
+    addressModeU: 'repeat',
+    addressModeV: 'clamp-to-edge',
+    magFilter: 'linear',
+    minFilter: 'linear',
+    mipmapFilter: 'linear',
+    maxAnisotropy: 4,
+  }),
+}))

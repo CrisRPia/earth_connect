@@ -1,3 +1,4 @@
+import { combinedDisposable } from '@codingame/monaco-vscode-api/vscode/vs/base/common/lifecycle'
 import {
   getService,
   GroupDirection,
@@ -27,13 +28,14 @@ import { initializeWorkbench, shaderFileProvider } from './shaderWorkbenchSetup.
 import { wgslLanguageId } from './wgslTheme'
 import './shaderWorkbench.css'
 
+export type PreviewHostsChanged = (hosts: ReadonlyMap<string, HTMLElement>, closed: readonly string[]) => void
+
 type WorkbenchCallbacks = {
   onSelect: (fileId: string) => void
   onClose: (fileId: string) => boolean
   onReopen: (fileId: string) => void
   onEditor: (editor: editor.ICodeEditor | undefined) => void
-  onPreviewHost: (fileId: string, host: HTMLElement | undefined) => void
-  onPreviewOpenChange: (fileIds: readonly string[]) => void
+  onPreviewHosts: PreviewHostsChanged
   onVisiblePreviews: (fileIds: readonly string[]) => void
   takePrewarmedHost?: (fileId: string) => HTMLElement | undefined
 }
@@ -155,44 +157,41 @@ class ShaderWorkbenchSession {
     return open
   }
 
-  private parkOrRemovePreviews(open: ReadonlyMap<string, OpenPreview>) {
-    let changed = false
-    for (const [fileId, previewHost] of this.previewHosts) {
-      const entry = open.get(fileId)
-      const pane = entry?.group.activeEditorPane
-      if (!(pane instanceof ShaderPreviewPane) || pane.input !== entry?.input)
-        movePreviewHost(previewHost, this.parking)
-      if (entry) continue
-      this.callbacks.onPreviewHost(fileId, undefined)
-      previewHost.remove()
-      this.previewHosts.delete(fileId)
-      changed = true
-    }
-    return changed
-  }
-
   private updatePreviews() {
     const open = this.collectOpenPreviews()
-    let changed = this.parkOrRemovePreviews(open)
+    const previousSize = this.previewHosts.size
+    const closed: string[] = []
+    for (const [fileId, host] of this.previewHosts) {
+      const entry = open.get(fileId)
+      if (!entry) {
+        host.remove()
+        this.previewHosts.delete(fileId)
+        closed.push(fileId)
+      } else {
+        const pane = entry.group.activeEditorPane
+        if (!(pane instanceof ShaderPreviewPane) || pane.input !== entry.input) movePreviewHost(host, this.parking)
+      }
+    }
+
     const visible: string[] = []
     for (const [fileId, { group, input }] of open) {
       this.previewGroupIds.set(fileId, group.id)
-      let previewHost = this.previewHosts.get(fileId)
-      if (!previewHost) {
-        previewHost = this.callbacks.takePrewarmedHost?.(fileId) ?? this.host.ownerDocument.createElement('div')
-        previewHost.className = 'sky-preview-host'
-        movePreviewHost(previewHost, this.parking)
-        this.previewHosts.set(fileId, previewHost)
-        this.callbacks.onPreviewHost(fileId, previewHost)
-        changed = true
+      let host = this.previewHosts.get(fileId)
+      if (!host) {
+        host = this.callbacks.takePrewarmedHost?.(fileId) ?? this.host.ownerDocument.createElement('div')
+        host.className = 'sky-preview-host'
+        movePreviewHost(host, this.parking)
+        this.previewHosts.set(fileId, host)
       }
       const pane = group.activeEditorPane
       if (pane instanceof ShaderPreviewPane && pane.input === input) {
-        pane.showHost(previewHost)
+        pane.showHost(host)
         visible.push(fileId)
       }
     }
-    if (changed) this.callbacks.onPreviewOpenChange([...this.previewHosts.keys()])
+    if (closed.length || this.previewHosts.size !== previousSize) {
+      this.callbacks.onPreviewHosts(new Map(this.previewHosts), closed)
+    }
     if (
       visible.length !== this.visiblePreviews.length ||
       visible.some((id, index) => id !== this.visiblePreviews[index])
@@ -256,14 +255,13 @@ class ShaderWorkbenchSession {
   }
 
   private trackGroup(group: IEditorGroup) {
-    const model = group.onDidModelChange(this.scheduleUpdate)
-    const active = group.onDidActiveEditorChange(this.scheduleUpdate)
-    this.groupSubscriptions.set(group.id, {
-      dispose() {
-        model.dispose()
-        active.dispose()
-      },
-    })
+    this.groupSubscriptions.set(
+      group.id,
+      combinedDisposable(
+        group.onDidModelChange(this.scheduleUpdate),
+        group.onDidActiveEditorChange(this.scheduleUpdate),
+      ),
+    )
   }
 
   private open(fileId: string, group: IEditorGroup, inactive = false) {
@@ -543,11 +541,10 @@ class ShaderWorkbenchSession {
     if (this.disposed) return
     this.saveLayout()
     this.disposed = true
-    for (const [fileId, previewHost] of this.previewHosts) {
-      this.callbacks.onPreviewHost(fileId, undefined)
-      previewHost.remove()
-    }
-    this.callbacks.onPreviewOpenChange([])
+    const closed = [...this.previewHosts.keys()]
+    for (const host of this.previewHosts.values()) host.remove()
+    this.previewHosts.clear()
+    if (closed.length) this.callbacks.onPreviewHosts(new Map(), closed)
     this.callbacks.onVisiblePreviews([])
     this.parking.remove()
     window.removeEventListener('pagehide', this.saveLayout)
@@ -569,6 +566,18 @@ class ShaderWorkbenchSession {
       focus: () => this.activeEditor()?.focus(),
       focusShader: (fileId: string) => this.focusShader(fileId),
       showPreview: (fileId: string) => this.showPreview(fileId),
+      isPreviewVisible: (fileId: string) =>
+        !!this.previewHosts.get(fileId)?.parentElement?.classList.contains('shader-preview-pane'),
+      previewFileAt: (target: Node) => {
+        for (const [fileId, host] of this.previewHosts) {
+          if (
+            host.contains(target) ||
+            (host.parentElement === target && host.parentElement.classList.contains('shader-preview-pane'))
+          ) {
+            return fileId
+          }
+        }
+      },
     }
   }
 

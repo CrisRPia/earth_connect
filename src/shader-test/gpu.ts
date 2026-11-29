@@ -1,7 +1,35 @@
 import { checkedGpu } from '../earth-score/gpu.ts'
 import { transcodeSrgbTextureToBc7Gpu } from './bc7-gpu.ts'
+import { createDeviceCache, raceAbort } from './gpuCache.ts'
 import fullscreenWgsl from './shaders/fullscreen.wgsl?raw'
 import mipBlitWgsl from './shaders/mip-blit.wgsl?raw'
+
+export { createAsyncDeviceCache, createDeviceCache, getCachedResource, raceAbort } from './gpuCache.ts'
+
+export function createUniformBuffer(device: GPUDevice, label: string, size: number) {
+  return device.createBuffer({ label, size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+}
+
+export function createSolidTexture(
+  device: GPUDevice,
+  label: string,
+  format: GPUTextureFormat,
+  pixel: ArrayBufferView<ArrayBuffer>,
+) {
+  const texture = device.createTexture({
+    label,
+    size: [1, 1],
+    format,
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+  })
+  try {
+    device.queue.writeTexture({ texture }, pixel, {}, [1, 1])
+    return texture
+  } catch (error) {
+    texture.destroy()
+    throw error
+  }
+}
 
 export function joinWgsl(...parts: string[]) {
   return parts.join('\n')
@@ -33,16 +61,6 @@ export function uploadBuffer(
   return buffer
 }
 
-export function raceAbort<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return work
-  if (signal.aborted) return Promise.reject(signal.reason)
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(signal.reason)
-    signal.addEventListener('abort', abort, { once: true })
-    void work.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
-  })
-}
-
 function waitForQueue(queue: GPUQueue, signal?: AbortSignal) {
   return raceAbort(queue.onSubmittedWorkDone(), signal)
 }
@@ -72,6 +90,37 @@ export async function writeTextureChunkedAsync(
     const slice = bytes.subarray(y * bytesPerRow, (y + rows) * bytesPerRow)
     queue.writeTexture({ texture, mipLevel, origin: [0, y, 0] }, slice, { bytesPerRow }, [width, rows])
     await waitForQueue(queue, signal)
+  }
+}
+
+export async function uploadPackedMipTexture(
+  device: GPUDevice,
+  label: string,
+  format: 'rg32float' | 'rg8unorm',
+  levels: readonly { width: number; height: number; data: ArrayBufferView<ArrayBuffer> }[],
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted()
+  const texture = device.createTexture({
+    label,
+    size: [levels[0].width, levels[0].height],
+    mipLevelCount: levels.length,
+    format,
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+  })
+  const bytesPerPixel = format === 'rg32float' ? 8 : 2
+  try {
+    for (const [mipLevel, { width, height, data }] of levels.entries()) {
+      signal.throwIfAborted()
+      await writeTextureChunkedAsync(device.queue, { texture, mipLevel, width, height, bytesPerPixel }, data, {
+        signal,
+      })
+    }
+    signal.throwIfAborted()
+    return texture
+  } catch (error) {
+    texture.destroy()
+    throw error
   }
 }
 
@@ -107,18 +156,14 @@ type DeviceMipCache = {
   samplers: Map<GPUAddressMode, GPUSampler>
 }
 
-const mipCaches = new WeakMap<GPUDevice, DeviceMipCache>()
+const mipResources = createDeviceCache<DeviceMipCache>(device => ({
+  module: device.createShaderModule({ label: 'Bilinear mipmap generator', code: mipBlitShader }),
+  pipelines: new Map(),
+  samplers: new Map(),
+}))
 
 function getMipResources(device: GPUDevice, format: GPUTextureFormat, addressModeU: GPUAddressMode) {
-  let cache = mipCaches.get(device)
-  if (!cache) {
-    cache = {
-      module: device.createShaderModule({ label: 'Bilinear mipmap generator', code: mipBlitShader }),
-      pipelines: new Map(),
-      samplers: new Map(),
-    }
-    mipCaches.set(device, cache)
-  }
+  const cache = mipResources(device)
   let pipeline = cache.pipelines.get(format)
   if (!pipeline) {
     pipeline = device.createRenderPipeline({

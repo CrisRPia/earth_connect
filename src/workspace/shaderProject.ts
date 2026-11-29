@@ -1,7 +1,7 @@
-import type { DBSchema, IDBPDatabase, IDBPTransaction } from 'idb'
+import type { DBSchema, IDBPTransaction } from 'idb'
 import { comparisonExamples } from './comparisonExamples.ts'
 import { helloWorldExample } from './helloWorldExample.ts'
-import { openWorkspaceDatabase } from './openWorkspaceDatabase.ts'
+import { createCachedWorkspaceDatabase } from './openWorkspaceDatabase.ts'
 
 const examples = [...comparisonExamples, helloWorldExample]
 
@@ -50,34 +50,11 @@ interface ProjectDatabase extends DBSchema {
   meta: { key: string; value: unknown }
 }
 
-let openDatabasePromise: Promise<IDBPDatabase<ProjectDatabase> | undefined> | undefined
 let writeQueue = Promise.resolve()
-
-function openProjectDatabase() {
-  try {
-    if (typeof indexedDB === 'undefined') return Promise.resolve(undefined)
-  } catch {
-    return Promise.resolve(undefined)
-  }
-  if (!openDatabasePromise) {
-    const reset = () => {
-      if (openDatabasePromise === pending) openDatabasePromise = undefined
-    }
-    const pending = openWorkspaceDatabase<ProjectDatabase>(
-      dbName,
-      db => {
-        if (!db.objectStoreNames.contains(filesStore)) db.createObjectStore(filesStore, { keyPath: 'id' })
-        if (!db.objectStoreNames.contains(metaStore)) db.createObjectStore(metaStore)
-      },
-      { blocking: reset, terminated: reset },
-    ).then(db => {
-      if (!db) reset()
-      return db
-    })
-    openDatabasePromise = pending
-  }
-  return openDatabasePromise
-}
+const openProjectDatabase = createCachedWorkspaceDatabase<ProjectDatabase>(dbName, db => {
+  if (!db.objectStoreNames.contains(filesStore)) db.createObjectStore(filesStore, { keyPath: 'id' })
+  if (!db.objectStoreNames.contains(metaStore)) db.createObjectStore(metaStore)
+})
 
 function restoreProjectRecords(meta: unknown, records: unknown[]) {
   if (!meta || typeof meta !== 'object') return null
@@ -264,18 +241,7 @@ export async function readShaderProject(storage: ShaderProjectStorage | null = d
   const legacyEntry = readLegacyEntry()
   // If a prior save fell back to localStorage while IndexedDB failed, prefer that newer copy
   // and migrate it before reading an older IndexedDB record.
-  if (legacyEntry?.pendingFallback) {
-    if (storage) {
-      try {
-        await enqueueWrite(() => storage.save(cloneProject(legacyEntry.project)))
-        clearLegacyProject()
-      } catch {
-        /* Keep the pending fallback copy until IndexedDB accepts writes again. */
-      }
-    }
-    return legacyEntry.project
-  }
-  if (storage) {
+  if (storage && !legacyEntry?.pendingFallback) {
     try {
       const parsed = parseShaderProject(await storage.load())
       if (parsed) return parsed
@@ -286,8 +252,10 @@ export async function readShaderProject(storage: ShaderProjectStorage | null = d
   if (legacyEntry) {
     if (storage) {
       try {
-        await enqueueWrite(() => storage.save(cloneProject(legacyEntry.project)))
-        clearLegacyProject()
+        await enqueueWrite(async () => {
+          await storage.save(cloneProject(legacyEntry.project))
+          clearLegacyProject()
+        })
       } catch {
         /* Keep the legacy copy if IndexedDB migration failed. */
       }

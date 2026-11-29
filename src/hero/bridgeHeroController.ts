@@ -5,19 +5,17 @@ import type { SolarBodies, SolarFrame } from '../workspace/solarCamera.ts'
 import { SolarScene } from '../workspace/solarScene.ts'
 import { scoreManifestUrl, type WorkspaceAssets } from '../workspace/workspaceAssets.ts'
 import { BlackHoleLensPass, computeBlackHoleGeometry, computeExitBlackHoleGeometry } from './blackHoleLens.ts'
-import type { BridgeHeroState } from './bridgeHeroScroll.ts'
+import { type BridgeHeroState, isHeroPaused } from './bridgeHeroScroll.ts'
 import { BridgeOverlay, type BridgeOverlayFrame } from './bridgeOverlay.ts'
 import {
+  BRIDGE_SITES,
   bridgeEndpoints,
+  type BridgeSource,
   buildBridgeBodies,
   buildBridgeFrame,
-  buildExitMoonBodies,
-  buildExitMoonFrame,
+  type Coordinates,
   HERO_BRIDGE_SCORE_SHADER,
-  HERO_MARS_SITE,
   HERO_MOON_SCORE_SHADER,
-  HERO_MOON_SITE,
-  moonBridgeEndpoints,
   projectSkyBox,
 } from './bridgeScene.ts'
 import {
@@ -27,7 +25,7 @@ import {
   type TitleStageRect,
 } from './constellationTitle.ts'
 
-type Coordinates = { latitude: number; longitude: number }
+type HeroVista = { earthTarget: Coordinates; bodies: SolarBodies; scoreReady: boolean }
 
 // Keep EarthScore compute buffers warm briefly after hero reveal so clicking
 // Explore reuses them immediately instead of re-decoding all 36 Zstd chunks,
@@ -115,12 +113,10 @@ class BridgeHeroScene {
   private readonly pointerSmooth = { x: 0, y: 0 }
   private readonly layoutObserver = new ResizeObserver(() => this.syncRestLayout())
 
-  private earthTarget: Coordinates = { latitude: -26.28, longitude: 15.55 }
-  private moonEarthTarget: Coordinates = { latitude: 32.93, longitude: -114.67 }
   private currentAspect: number
-  private currentBodies: SolarBodies
-  private currentExitBodies: SolarBodies
-  private showingExit = false
+  private readonly vistas: Record<BridgeSource, HeroVista>
+  private frameSource: BridgeSource = 'mars'
+  private frameProgress = 0
   private renderer: SurfaceRenderer | undefined
   private overlay: BridgeOverlay | undefined
   private titleOverlay: ConstellationTitleOverlay | undefined
@@ -129,8 +125,6 @@ class BridgeHeroScene {
   private world: ReturnType<EarthWorkspaceResources['acquireWorld']> | undefined
   private worldReleaseTimer: number | undefined
   private notifiedReady = false
-  private scoreReady = false
-  private moonScoreReady = false
   private deviceController: AbortController | null = null
   private restTitleBox: ReturnType<typeof layoutOffsetInSticky> = null
   private restCtaBox: ReturnType<typeof layoutOffsetInSticky> = null
@@ -161,8 +155,15 @@ class BridgeHeroScene {
     private readonly callbacks: HeroSceneCallbacks,
   ) {
     this.currentAspect = Math.max(0.55, canvas.clientWidth / Math.max(1, canvas.clientHeight))
-    this.currentBodies = buildBridgeBodies(this.currentAspect, this.earthTarget)
-    this.currentExitBodies = buildExitMoonBodies(this.currentAspect, this.moonEarthTarget)
+    const makeVista = (source: BridgeSource, earthTarget: Coordinates): HeroVista => ({
+      earthTarget,
+      bodies: buildBridgeBodies(this.currentAspect, source, earthTarget),
+      scoreReady: false,
+    })
+    this.vistas = {
+      mars: makeVista('mars', { latitude: -26.28, longitude: 15.55 }),
+      moon: makeVista('moon', { latitude: 32.93, longitude: -114.67 }),
+    }
     this.syncRestLayout()
   }
 
@@ -182,7 +183,7 @@ class BridgeHeroScene {
     this.controller.abort()
     this.layoutObserver.disconnect()
     this.releaseHeroDeviceResources()
-    this.state.rendererRef.current = null
+    this.state.renderer = null
     this.renderer?.destroy()
   }
 
@@ -220,7 +221,7 @@ class BridgeHeroScene {
     this.worldReleaseTimer = undefined
     this.deviceController?.abort()
     this.deviceController = null
-    this.state.ctaOverlayRef.current = null
+    this.state.ctaOverlay = null
     this.blackHoleLens?.destroy()
     this.blackHoleLens = undefined
     this.ctaOverlay?.destroy()
@@ -231,8 +232,8 @@ class BridgeHeroScene {
     this.overlay = undefined
     this.world?.release()
     this.world = undefined
-    this.scoreReady = false
-    this.moonScoreReady = false
+    this.vistas.mars.scoreReady = false
+    this.vistas.moon.scoreReady = false
   }
 
   private createHeroRenderer(devSignal: AbortSignal) {
@@ -259,7 +260,7 @@ class BridgeHeroScene {
           onSourcePick: () => undefined,
         },
         hero: {
-          bodies: this.currentBodies,
+          bodies: this.vistas.mars.bodies,
           animate: true,
           options: {
             hdr: true,
@@ -286,38 +287,39 @@ class BridgeHeroScene {
   }
 
   private buildFrame(aspect: number, timeSeconds: number) {
-    const inExit = this.state.exitProgressRef.current > 0.001
-    if (Math.abs(aspect - this.currentAspect) > 0.004) {
+    const { scrollProgress, exitProgress } = this.state
+    const source = exitProgress > 0.001 ? 'moon' : 'mars'
+    const sourceChanged = source !== this.frameSource
+    this.frameSource = source
+    this.frameProgress = source === 'moon' ? exitProgress : scrollProgress
+
+    const aspectChanged = Math.abs(aspect - this.currentAspect) > 0.004
+    if (aspectChanged) {
       this.currentAspect = aspect
-      this.currentBodies = buildBridgeBodies(aspect, this.earthTarget)
-      this.currentExitBodies = buildExitMoonBodies(aspect, this.moonEarthTarget)
-      const solar = this.renderer?.solarScene
-      if (solar) solar.bodies = inExit ? this.currentExitBodies : this.currentBodies
+      for (const body of ['mars', 'moon'] as const) {
+        const vista = this.vistas[body]
+        vista.bodies = buildBridgeBodies(aspect, body, vista.earthTarget)
+      }
     }
-    if (inExit !== this.showingExit) {
-      this.showingExit = inExit
-      const solar = this.renderer?.solarScene
-      if (solar) solar.bodies = inExit ? this.currentExitBodies : this.currentBodies
-      this.renderer?.activateScoreSlot(inExit ? 'moon' : 'mars')
-    }
+    const solar = this.renderer?.solarScene
+    if (solar && (sourceChanged || aspectChanged)) solar.bodies = this.vistas[source].bodies
+    if (sourceChanged) this.renderer?.activateScoreSlot(source)
+
     this.pointerSmooth.x += (this.pointerTarget.x - this.pointerSmooth.x) * 0.06
     this.pointerSmooth.y += (this.pointerTarget.y - this.pointerSmooth.y) * 0.06
-    if (inExit) {
-      return buildExitMoonFrame(
-        aspect,
-        timeSeconds,
-        this.pointerSmooth,
-        this.reducedMotion.matches,
-        this.state.exitProgressRef.current,
-      )
-    }
     return buildBridgeFrame(
       aspect,
       timeSeconds,
       this.pointerSmooth,
       this.reducedMotion.matches,
-      this.state.scrollProgressRef.current,
+      source,
+      this.frameProgress,
     )
+  }
+
+  private lensGeometry(width: number, height: number) {
+    const geometry = this.frameSource === 'moon' ? computeExitBlackHoleGeometry : computeBlackHoleGeometry
+    return geometry(this.frameProgress, width / Math.max(1, height))
   }
 
   private prepareOverlay(
@@ -331,8 +333,8 @@ class BridgeHeroScene {
     const titleFrame = this.titleFrame
     const { canvasRect } = titleFrame
     if (canvasRect.width <= 1 || canvasRect.height <= 1) return
-    const inExit = this.state.exitProgressRef.current > 0.001
-    if (this.state.scrollProgressRef.current >= 0.96 && !inExit) return
+    const inExit = this.frameSource === 'moon'
+    if (!inExit && this.frameProgress >= 0.96) return
     const scaleX = width / canvasRect.width
     const scaleY = height / canvasRect.height
     titleFrame.width = width
@@ -340,9 +342,7 @@ class BridgeHeroScene {
     titleFrame.ratio = ratio
     titleFrame.timeSeconds = timeSeconds
     titleFrame.reducedMotion = this.reducedMotion.matches
-    titleFrame.blackHole = inExit
-      ? computeExitBlackHoleGeometry(this.state.exitProgressRef.current, width / Math.max(1, height))
-      : computeBlackHoleGeometry(this.state.scrollProgressRef.current, width / Math.max(1, height))
+    titleFrame.blackHole = this.lensGeometry(width, height)
     const prepareSkyOverlay = (
       target: ConstellationTitleOverlay | StardustCtaOverlay | undefined,
       restBox: { left: number; top: number; width: number; height: number } | null,
@@ -375,17 +375,13 @@ class BridgeHeroScene {
     ratio: number,
     timeSeconds: number,
   ) {
-    const inExit = this.state.exitProgressRef.current > 0.001
-    if (this.state.scrollProgressRef.current >= 0.96 && !inExit) return
-    if (this.overlay && (inExit ? this.moonScoreReady : this.scoreReady)) {
-      const solarScene = this.renderer?.solarScene
-      const endpoints = inExit
-        ? moonBridgeEndpoints(
-            this.currentExitBodies,
-            this.moonEarthTarget,
-            solarScene?.sourcePosition('moon', HERO_MOON_SITE),
-          )
-        : bridgeEndpoints(this.currentBodies, this.earthTarget, solarScene?.sourcePosition('mars', HERO_MARS_SITE))
+    const inExit = this.frameSource === 'moon'
+    if (!inExit && this.frameProgress >= 0.96) return
+    const source = this.frameSource
+    const vista = this.vistas[source]
+    if (this.overlay && vista.scoreReady) {
+      const displaced = this.renderer?.solarScene?.sourcePosition(source, BRIDGE_SITES[source])
+      const endpoints = bridgeEndpoints(vista.bodies, source, vista.earthTarget, displaced)
       const overlayFrame = this.bridgeFrame
       overlayFrame.width = width
       overlayFrame.height = height
@@ -407,12 +403,7 @@ class BridgeHeroScene {
     timeSeconds: number,
   ) {
     if (!this.blackHoleLens) return null
-    const aspect = width / Math.max(1, height)
-    if (this.state.exitProgressRef.current > 0.001) {
-      const exitGeom = computeExitBlackHoleGeometry(this.state.exitProgressRef.current, aspect)
-      return this.blackHoleLens.apply(encoder, sceneView, width, height, timeSeconds, exitGeom)
-    }
-    const geom = computeBlackHoleGeometry(this.state.scrollProgressRef.current, aspect)
+    const geom = this.lensGeometry(width, height)
     return this.blackHoleLens.apply(encoder, sceneView, width, height, timeSeconds, geom)
   }
 
@@ -438,10 +429,8 @@ class BridgeHeroScene {
           s.throwIfAborted()
         }
         this.renderer = instance
-        this.state.rendererRef.current = instance
-        instance.setPaused(
-          this.state.leavingRef.current || this.state.openingRef.current || this.state.scrollPausedRef.current,
-        )
+        this.state.renderer = instance
+        instance.setPaused(isHeroPaused(this.state))
         return instance
       },
     })
@@ -521,14 +510,13 @@ class BridgeHeroScene {
             s,
           )
           if (bestMoon && !s.aborted) {
-            this.moonEarthTarget = { latitude: bestMoon.latitude, longitude: bestMoon.longitude }
-            this.currentExitBodies = buildExitMoonBodies(this.currentAspect, this.moonEarthTarget)
+            this.updateVistaLocation('moon', bestMoon)
           }
         })
         if (s.aborted) return
-        this.moonScoreReady = true
-        if (this.state.exitProgressRef.current > 0.001) {
-          instance.setHeroBodies(this.currentExitBodies)
+        this.vistas.moon.scoreReady = true
+        if (this.state.exitProgress > 0.001) {
+          instance.setHeroBodies(this.vistas.moon.bodies)
           instance.activateScoreSlot('moon')
         }
       },
@@ -560,17 +548,22 @@ class BridgeHeroScene {
     this.titleOverlay = bundle.title
     this.ctaOverlay = bundle.cta
     this.blackHoleLens = bundle.lens
-    this.state.ctaOverlayRef.current = bundle.cta
+    this.state.ctaOverlay = bundle.cta
   }
 
   private publishBestLocation(instance: SurfaceRenderer) {
     const best = instance.bestScoreLocation
     if (best) {
-      this.earthTarget = { latitude: best.latitude, longitude: best.longitude }
-      this.currentBodies = buildBridgeBodies(this.currentAspect, this.earthTarget)
-      if (this.state.exitProgressRef.current <= 0.001) instance.setHeroBodies(this.currentBodies)
+      this.updateVistaLocation('mars', best)
+      if (this.state.exitProgress <= 0.001) instance.setHeroBodies(this.vistas.mars.bodies)
     }
-    this.scoreReady = true
+    this.vistas.mars.scoreReady = true
+  }
+
+  private updateVistaLocation(source: BridgeSource, { latitude, longitude }: Coordinates) {
+    const vista = this.vistas[source]
+    vista.earthTarget = { latitude, longitude }
+    vista.bodies = buildBridgeBodies(this.currentAspect, source, vista.earthTarget)
   }
 
   private retainWorld(retainedWorld: WorldLease) {

@@ -23,28 +23,14 @@ import time
 import urllib.error
 import urllib.request
 
+try:
+    from .earth_land_packs import EARTH_LAND_PACK_IDS
+except ImportError:
+    from earth_land_packs import EARTH_LAND_PACK_IDS
+
 ECV3_MAGIC = b"ECV3"
 ECV3_VERSION = 3
 ECV3_LAYOUT_HILBERT = 1
-
-EARTH_LAND_MASK = [
-    0x03FF7FC0,
-    0xFFFFFFFF,
-    0xFFFFFFFF,
-    0xFFFF8FF7,
-    0x3FFFA7F0,
-    0x3FFFC7E3,
-    0xDFFFE7E7,
-    0xFFDFCFC7,
-    0xFF7F7F8F,
-    0xFD3EBE0F,
-    0xFC1E1F5D,
-    0xFC46CF01,
-    0xC0593600,
-    0x5FB03E00,
-    0xFFFFFFFF,
-    0xFFFFFFFF,
-]
 
 
 def hilbert2d(x: int, y: int, order: int = 10) -> int:
@@ -69,9 +55,7 @@ def all_pack_keys() -> list[str]:
         keys.append(f"ecv3/moon/moon-ecv3-p{i:02d}.ecv3")
     for i in range(48):
         keys.append(f"ecv3/mars/mars-ecv3-p{i:02d}.ecv3")
-    for i in range(512):
-        if (EARTH_LAND_MASK[i >> 5] >> (i & 31)) & 1:
-            keys.append(f"ecv3/earth/earth-ecv3-p{i:03d}.ecv3")
+    keys.extend(f"ecv3/earth/earth-ecv3-p{i:03d}.ecv3" for i in EARTH_LAND_PACK_IDS)
     return keys
 
 

@@ -89,7 +89,6 @@ export type SolarAnnotationArgs = {
   height?: number
   overview?: boolean
   flightTarget?: SourceBody | 'earth'
-  includeCoverage?: boolean
   pixelRatio?: number
 }
 
@@ -297,7 +296,7 @@ export class SolarScene {
 
   /** True iff detailed 3D planet should use analytical per-sample raycasting (< SMALL_PLANET_CSS_PX). */
   isSmallBody(frame: SolarFrame, id: 'earth' | SourceBody, clientHeight: number) {
-    if (id !== 'earth' && !this.terrain?.getTerrain(id)) return false
+    if (id !== 'earth' && !this.terrain?.hasBody(id)) return false
     const radiusCss = this.bodyRadiusCss(frame, id, clientHeight)
     return radiusCss >= 4 && radiusCss < SMALL_PLANET_CSS_PX
   }
@@ -360,7 +359,7 @@ export class SolarScene {
 
   private drawTerrain(pass: GPURenderPassEncoder, body: SourceBody, args: SolarDrawArgs) {
     const terrain = this.terrain
-    if (!terrain?.getTerrain(body)) return
+    if (!terrain?.hasBody(body)) return
     const { frame, clientHeight, width, height, hdr, pixelRatio, tileFade } = args
     const metrics = this.bodyMarkerMetrics(frame, body, clientHeight)
     const isSmall = this.isSmallBody(frame, body, clientHeight)
@@ -399,12 +398,12 @@ export class SolarScene {
   }
 
   drawMarsAtmosphere(pass: GPURenderPassEncoder, frame: SolarFrame, clientHeight: number, isSmall = false) {
-    if (!this.terrain?.getTerrain('mars') || !detailed(this.bodies, frame, 'mars', clientHeight)) return
+    if (!this.terrain?.hasBody('mars') || !detailed(this.bodies, frame, 'mars', clientHeight)) return
     this.atmosphere.drawMars(pass, this.bodies, frame, clientHeight, isSmall)
   }
 
   drawLoupeMarsAtmosphere(pass: GPURenderPassEncoder, frame: SolarFrame) {
-    if (!this.terrain?.getTerrain('mars')) return
+    if (!this.terrain?.hasBody('mars')) return
     this.atmosphere.drawLoupeMars(pass, this.bodies, frame)
   }
 
@@ -418,15 +417,13 @@ export class SolarScene {
       clientHeight,
       width = Math.max(1, Math.round(clientHeight * frame.aspect)),
       height = Math.max(1, clientHeight),
-      includeCoverage = false,
       pixelRatio = height / Math.max(1, clientHeight),
     } = args
     const draw = this.terrainAnnotationArgs
     draw.width = width
     draw.height = height
-    draw.includeCoverage = includeCoverage
     for (const body of sources) {
-      if (!this.terrain?.getTerrain(body) || !detailed(this.bodies, frame, body, clientHeight)) continue
+      if (!this.terrain?.hasBody(body) || !detailed(this.bodies, frame, body, clientHeight)) continue
       const isSmall = this.isSmallBody(frame, body, clientHeight)
       draw.matrix = bodyMatrix(frame, this.bodies[body], 1)
       draw.eye = this.sourceEye(frame, body)
@@ -438,7 +435,7 @@ export class SolarScene {
     // Billboard disks occlude markers with exact per-sample depth and sky-clear geography.
     this.view.writeAnnotationView(this.bodies, frame, width, height)
     this.billboards.prepare(this.bodies, this.terrain, args, pixelRatio, true)
-    this.billboards.draw(pass, true, includeCoverage)
+    this.billboards.draw(pass, true)
   }
 
   bodyMarkerMetrics(frame: SolarFrame, id: SourceBody | 'earth', clientHeight: number) {
@@ -480,7 +477,7 @@ export class SolarScene {
   }
 
   drawLoupe(pass: GPURenderPassEncoder, { body, frame, matrix, metresPerPixel, hdr, pixelRatio }: SolarLoupeArgs) {
-    if (!this.terrain?.getTerrain(body)) return
+    if (!this.terrain?.hasBody(body)) return
     const draw = this.terrainLoupeArgs
     draw.matrix = matrix
     draw.sunlight = this.sunlight(body)
@@ -522,19 +519,23 @@ export class SolarScene {
   }
 
   pickSource(frame: SolarFrame, body: SourceBody, nx: number, ny: number, clientHeight = 1000): SourcePoint | null {
-    const terrain = this.terrain?.getTerrain(body)
-    if (!terrain) return null
+    if (!this.terrain?.hasBody(body)) return null
     const state = this.bodies[body]
+    const radius = state.radius
     const ray = sceneRay(frame, nx, ny)
-    if (!Number.isFinite(raySphere(frame.eye, ray, state.center, terrain.radius + 100))) return null
+    if (!Number.isFinite(raySphere(frame.eye, ray, state.center, radius + 100))) return null
     const eye = worldToGeographic(state, subtract(frame.eye, state.center))
     const direction = worldToGeographic(state, ray)
     const radiusCss = this.bodyRadiusCss(frame, body, clientHeight)
     const reliefFade = this.bodyReliefFade(frame, body, clientHeight)
-    const distance =
-      radiusCss < SMALL_PLANET_CSS_PX
-        ? raySphere(eye, direction, [0, 0, 0], terrain.radius)
-        : pickTerrain(terrain, eye, direction, reliefFade)
+    let distance: number
+    if (radiusCss < SMALL_PLANET_CSS_PX) {
+      distance = raySphere(eye, direction, [0, 0, 0], radius)
+    } else {
+      const terrain = this.terrain.getPickingMesh(body)
+      if (!terrain) return null
+      distance = pickTerrain(terrain, eye, direction, reliefFade)
+    }
     if (!Number.isFinite(distance) || !this.visiblePoint(frame, nx, ny, body, distance)) return null
     const [x, y, z] = add(eye, scale(direction, distance))
     return {

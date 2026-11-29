@@ -161,7 +161,7 @@ export class SolarBillboards {
       const { id } = ordered[index]
       const body = bodies[id]
       const mesh =
-        (id === 'earth' || ((id === 'moon' || id === 'mars') && Boolean(terrain?.getTerrain(id)))) &&
+        (id === 'earth' || ((id === 'moon' || id === 'mars') && Boolean(terrain?.hasBody(id)))) &&
         detailed(bodies, frame, id, clientHeight)
       meshFlags[index] = mesh
       const color = colors[id]
@@ -179,10 +179,8 @@ export class SolarBillboards {
     return batch
   }
 
-  draw(pass: GPURenderPassEncoder, annotation = false, includeCoverage = false) {
-    const pipeline = annotation
-      ? this.pipelines.getBodyAnnotationPipeline(includeCoverage)
-      : this.pipelines.bodyPipeline
+  draw(pass: GPURenderPassEncoder, annotation = false) {
+    const pipeline = annotation ? this.pipelines.getBodyAnnotationPipeline() : this.pipelines.bodyPipeline
     const { group, meshFlags } = annotation ? this.annotations : this.main
     let runStart = -1
     const flushBodies = (end: number) => {

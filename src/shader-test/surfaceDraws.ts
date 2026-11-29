@@ -1,10 +1,10 @@
 import { cameraMatrix } from './geometry.ts'
 import { EARTH_INSTANCE_FLOATS, type EarthPatchSelectArgs } from './quadtreeLod.ts'
 import type { SolarFrame } from '../workspace/solarCamera.ts'
-import type { SolarAnnotationArgs, SolarDrawArgs, SolarScene } from '../workspace/solarScene.ts'
+import type { SolarDrawArgs, SolarScene } from '../workspace/solarScene.ts'
 import type { HeroStage } from './surfaceTypes.ts'
-import { sharedPatchMesh, type SurfacePipelines } from './surfacePipelines.ts'
-import { writeSurfaceUniforms, type SurfaceUniformBase } from './surfaceUniforms.ts'
+import type { SurfacePipelines } from './surfacePipelines.ts'
+import { writeSurfaceView } from './surfaceUniforms.ts'
 import type { SurfaceState } from './surfaceState.ts'
 import type { RenderFrame } from './surfaceFrameLoop.ts'
 
@@ -19,7 +19,6 @@ export class SurfaceDraws {
     activeRelief: 0,
   }
   private solarDrawArgs?: SolarDrawArgs
-  private solarAnnotationArgs?: SolarAnnotationArgs
   private earthDrawPass?: GPURenderPassEncoder
   private earthDrawPipelines?: SurfacePipelines
   private earthDrawSmall = false
@@ -32,7 +31,7 @@ export class SurfaceDraws {
   constructor(private readonly state: SurfaceState) {}
 
   prepareEarthDraw(device: GPUDevice, frame: RenderFrame) {
-    const { redraw, annotations, canUseHeroBackdrop, surfaceUniformBase, detail, renderEarth } = frame
+    const { redraw, annotations, canUseHeroBackdrop, detail, renderEarth } = frame
     const { skipAnnotations } = frame.interaction
     if ((!redraw || canUseHeroBackdrop) && (!annotations || skipAnnotations)) return
     const { sceneFrame, solar, camera } = frame.view
@@ -41,14 +40,14 @@ export class SurfaceDraws {
     const baseMatrix = sceneFrame && solar ? solar.earthMatrix(sceneFrame) : cameraMatrix(camera)
     const smallView =
       sceneFrame && solar ? solar.bodySmallView(sceneFrame, 'earth', renderWidth, renderHeight) : undefined
-    writeSurfaceUniforms(this.state.uniformValues, surfaceUniformBase, baseMatrix, renderRatio, detail, smallView)
+    writeSurfaceView(this.state.uniformValues, baseMatrix, renderRatio, detail, smallView)
     device.queue.writeBuffer(this.state.uniformBuffer, 0, this.state.uniformValues)
     if (renderEarth && !earthSmall) {
       this.earthPatchCount = this.selectEarthPatches(
         this.state.patchInstances,
         this.state.patchInstanceBuffer,
         baseMatrix,
-        surfaceUniformBase,
+        frame.earth,
         renderWidth,
         renderHeight,
       )
@@ -59,17 +58,17 @@ export class SurfaceDraws {
     instances: Float32Array<ArrayBuffer>,
     buffer: GPUBuffer,
     matrix: Float32Array,
-    uniforms: SurfaceUniformBase,
+    { earthEye, earthMorph, activeMeshRelief }: RenderFrame['earth'],
     width: number,
     height: number,
   ) {
     const view = this.patchView
     view.matrix = matrix
-    view.eye = uniforms.eyePos
+    view.eye = earthEye
     view.width = width
     view.height = height
-    view.morph = uniforms.morph
-    view.activeRelief = uniforms.meshRelief
+    view.morph = earthMorph
+    view.activeRelief = activeMeshRelief
     const count = this.state.earthQuadtree.selectPatches(instances, view)
     if (count > 0) this.state.device.queue.writeBuffer(buffer, 0, instances, 0, count * EARTH_INSTANCE_FLOATS)
     return count
@@ -85,10 +84,11 @@ export class SurfaceDraws {
     if (instanceCount <= 0) return
     pass.setPipeline(pipeline)
     pass.setBindGroup(0, bindings)
-    pass.setVertexBuffer(0, this.state.vertexBuffer)
+    const { vertexBuffer, indexBuffer, indexCount } = this.state.meshGpu
+    pass.setVertexBuffer(0, vertexBuffer)
     pass.setVertexBuffer(1, instanceBuffer)
-    pass.setIndexBuffer(this.state.indexBuffer, 'uint16')
-    pass.drawIndexed(sharedPatchMesh.indexCount, instanceCount)
+    pass.setIndexBuffer(indexBuffer, 'uint16')
+    pass.drawIndexed(indexCount, instanceCount)
   }
 
   private drawEarthSurface(pass: GPURenderPassEncoder, earthSmall: boolean, pipelines: SurfacePipelines) {
@@ -134,15 +134,11 @@ export class SurfaceDraws {
     sceneFrame: SolarFrame,
     pipelines: SurfacePipelines,
   ) {
-    const { hdr, renderEarth, clientHeight, tileRevision } = frame
+    const { hdr, tileRevision } = frame
     const { renderWidth, renderHeight } = frame.resolution
-    const { earthMorph, earthSmall, marsSmall } = frame.earth
     const backdropPass = this.state.post.beginHeroBackdrop(encoder, hdr)
     this.drawSolarSurface(backdropPass, solar, sceneFrame, frame, pipelines, true)
-    if (renderEarth && earthMorph > 0.001)
-      solar.drawEarthAtmosphere(backdropPass, sceneFrame, earthMorph, clientHeight, earthSmall)
-    solar.drawMarsAtmosphere(backdropPass, sceneFrame, clientHeight, marsSmall)
-    solar.drawHalo(backdropPass)
+    this.drawSolarAtmospheres(backdropPass, solar, sceneFrame, frame)
     backdropPass.end()
     this.state.heroBackdrop = {
       frame: sceneFrame,
@@ -182,6 +178,21 @@ export class SurfaceDraws {
     pipelines: SurfacePipelines,
     backdrop: boolean,
   ) {
+    const args = this.solarFrameArgs(frame, sceneFrame, backdrop)
+    args.drawEarth = frame.renderEarth ? this.drawSolarEarth : undefined
+    args.tileFade = backdrop ? 1 : frame.tileFade
+    this.earthDrawPass = pass
+    this.earthDrawPipelines = pipelines
+    this.earthDrawSmall = frame.earth.earthSmall
+    try {
+      solar.draw(pass, args)
+    } finally {
+      this.earthDrawPass = undefined
+      this.earthDrawPipelines = undefined
+    }
+  }
+
+  private solarFrameArgs(frame: RenderFrame, sceneFrame: SolarFrame, backdrop = false) {
     const args = (this.solarDrawArgs ??= {
       frame: sceneFrame,
       width: 0,
@@ -201,18 +212,8 @@ export class SurfaceDraws {
     args.hdr = frame.hdr
     args.pixelRatio = renderRatio
     args.overview = !backdrop && solarFocus === 'system'
-    args.flightTarget = !backdrop && solarFocus !== 'system' && solar.camera.flying ? solarFocus : undefined
-    args.drawEarth = frame.renderEarth ? this.drawSolarEarth : undefined
-    args.tileFade = backdrop ? 1 : frame.tileFade
-    this.earthDrawPass = pass
-    this.earthDrawPipelines = pipelines
-    this.earthDrawSmall = frame.earth.earthSmall
-    try {
-      solar.draw(pass, args)
-    } finally {
-      this.earthDrawPass = undefined
-      this.earthDrawPipelines = undefined
-    }
+    args.flightTarget = !backdrop && solarFocus !== 'system' && frame.view.solar?.camera.flying ? solarFocus : undefined
+    return args
   }
 
   private drawSolarAtmospheres(
@@ -231,9 +232,9 @@ export class SurfaceDraws {
   }
 
   encodeAnnotations(encoder: GPUCommandEncoder, frame: RenderFrame, pipelines: SurfacePipelines) {
-    const { annotations, renderEarth, clientHeight } = frame
-    const { skipAnnotations, earthBoundary } = frame.interaction
-    const { activeSettlePass, useLowRes, renderWidth, renderHeight, renderRatio } = frame.resolution
+    const { annotations, renderEarth } = frame
+    const { skipAnnotations } = frame.interaction
+    const { activeSettlePass, useLowRes } = frame.resolution
     const { earthSmall } = frame.earth
     const { sceneFrame, solar } = frame.view
     if (!annotations) return
@@ -241,46 +242,21 @@ export class SurfaceDraws {
       if (activeSettlePass <= 0) this.state.annotationsStale = true
       return
     }
-    const pass = this.state.post.beginAnnotations(encoder, earthBoundary, useLowRes)
-    if (renderEarth) this.drawEarthAnnotations(pass, earthSmall, earthBoundary, pipelines)
-    if (sceneFrame && solar) {
-      const { solarFocus } = this.state
-      const args = (this.solarAnnotationArgs ??= {
-        frame: sceneFrame,
-        width: 0,
-        height: 0,
-        clientHeight: 0,
-        overview: false,
-        includeCoverage: false,
-        pixelRatio: 1,
-      })
-      args.frame = sceneFrame
-      args.clientHeight = clientHeight
-      args.width = renderWidth
-      args.height = renderHeight
-      args.overview = solarFocus === 'system'
-      args.flightTarget = solarFocus !== 'system' && solar.camera.flying ? solarFocus : undefined
-      args.includeCoverage = earthBoundary
-      args.pixelRatio = renderRatio
-      solar.drawAnnotations(pass, args)
-    }
+    const pass = this.state.post.beginAnnotations(encoder, useLowRes)
+    if (renderEarth) this.drawEarthAnnotations(pass, earthSmall, pipelines)
+    if (sceneFrame && solar) solar.drawAnnotations(pass, this.solarFrameArgs(frame, sceneFrame))
     pass.end()
     this.state.annotationsStale = false
   }
 
-  private drawEarthAnnotations(
-    pass: GPURenderPassEncoder,
-    earthSmall: boolean,
-    earthBoundary: boolean,
-    pipelines: SurfacePipelines,
-  ) {
+  private drawEarthAnnotations(pass: GPURenderPassEncoder, earthSmall: boolean, pipelines: SurfacePipelines) {
     if (earthSmall) {
-      const pipeline = earthBoundary ? pipelines.coverageSmall.get() : pipelines.annotationSmall.get()
+      const pipeline = pipelines.annotationSmall.get()
       pass.setPipeline(pipeline)
       pass.setBindGroup(0, this.state.bindings)
       pass.draw(6)
     } else {
-      const pipeline = earthBoundary ? pipelines.coverage.get() : pipelines.annotation.get()
+      const pipeline = pipelines.annotation.get()
       this.drawMesh(pass, pipeline, this.state.bindings)
     }
   }

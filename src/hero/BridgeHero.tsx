@@ -1,10 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
-import type { SurfaceRenderer } from '../shader-test/renderer.ts'
+import { type RefObject, useEffect, useRef, useState } from 'react'
 import type { EarthWorkspaceResources } from '../workspace/earthWorkspaceResources.ts'
 import type { WorkspaceAssets } from '../workspace/workspaceAssets.ts'
 import { bindBridgeHeroScene } from './bridgeHeroController.ts'
-import { bindBridgeHeroScroll, smoothScrollTo } from './bridgeHeroScroll.ts'
-import type { StardustCtaOverlay } from './constellationTitle.ts'
+import { bindBridgeHeroScroll, type BridgeHeroState, isHeroPaused, smoothScrollTo } from './bridgeHeroScroll.ts'
 import { HeroTitle } from './HeroTitle.tsx'
 import { LandingEditorial } from './LandingEditorial.tsx'
 import './style.css'
@@ -39,20 +37,23 @@ function useBridgeHero({
   const scrollCueRef = useRef<HTMLButtonElement>(null)
   const exitScrollCueRef = useRef<HTMLButtonElement>(null)
   const cancelScrollAnimRef = useRef<(() => void) | null>(null)
-  const rendererRef = useRef<SurfaceRenderer | null>(null)
-  const ctaOverlayRef = useRef<StardustCtaOverlay | null>(null)
-  const scrollProgressRef = useRef(0)
-  const exitProgressRef = useRef(0)
-  const scrollPausedRef = useRef(false)
-  const leavingRef = useRef(leaving)
-  const openingRef = useRef(opening)
+  const stateRef = useRef<BridgeHeroState>({
+    renderer: null,
+    ctaOverlay: null,
+    scrollProgress: 0,
+    exitProgress: 0,
+    scrollPaused: false,
+    leaving,
+    opening,
+  })
   const onReadyRef = useRef(onReady)
   const [error, setError] = useState('')
 
   useEffect(() => {
-    leavingRef.current = leaving
-    openingRef.current = opening
-    rendererRef.current?.setPaused(leaving || opening || scrollPausedRef.current)
+    const state = stateRef.current
+    state.leaving = leaving
+    state.opening = opening
+    state.renderer?.setPaused(isHeroPaused(state))
   }, [leaving, opening])
 
   useEffect(() => {
@@ -68,7 +69,7 @@ function useBridgeHero({
     return bindBridgeHeroScroll(
       { scroller, track, exitTrack, sticky, siteShell },
       { exitStickyRef, scrollCueRef, exitScrollCueRef, ctaStageRef, exitCtaStageRef },
-      { rendererRef, ctaOverlayRef, scrollProgressRef, exitProgressRef, scrollPausedRef, leavingRef, openingRef },
+      stateRef.current,
       cancelScrollAnimRef,
     )
   }, [])
@@ -79,15 +80,7 @@ function useBridgeHero({
     return bindBridgeHeroScene({
       canvas,
       layout: { stickyRef, exitStickyRef, titleStageRef, ctaStageRef, exitCtaStageRef },
-      state: {
-        rendererRef,
-        ctaOverlayRef,
-        scrollProgressRef,
-        exitProgressRef,
-        scrollPausedRef,
-        leavingRef,
-        openingRef,
-      },
+      state: stateRef.current,
       assets,
       resources,
       onReady: () => onReadyRef.current(),
@@ -109,8 +102,7 @@ function useBridgeHero({
     scrollCueRef,
     exitScrollCueRef,
     cancelScrollAnimRef,
-    rendererRef,
-    ctaOverlayRef,
+    stateRef,
     error,
   }
 }
@@ -120,72 +112,117 @@ type HeroControls = Pick<BridgeHeroProps, 'onPrefetchWorkspace' | 'onOpenWorkspa
   hero: ReturnType<typeof useBridgeHero>
 }
 
-function BridgeHeroEntry({ hero, opening, onPrefetchWorkspace, onOpenWorkspace }: HeroControls) {
-  const {
-    trackRef,
-    stickyRef,
-    titleStageRef,
-    canvasRef,
-    ctaStageRef,
-    scrollCueRef,
-    scrollerRef,
-    cancelScrollAnimRef,
-    ctaOverlayRef,
-    rendererRef,
-    error,
-  } = hero
+type Placement = 'entry' | 'exit'
+
+function ExploreLink({
+  placement,
+  stageRef,
+  hero: { stateRef },
+  opening,
+  onPrefetchWorkspace,
+  onOpenWorkspace,
+}: HeroControls & { stageRef: RefObject<HTMLAnchorElement | null>; placement: Placement }) {
+  const updateInteraction = (kind: 'hover' | 'focus' | 'press', active: boolean) => {
+    if (active && kind !== 'press') onPrefetchWorkspace?.()
+    const { ctaOverlay, renderer } = stateRef.current
+    if (kind === 'hover') ctaOverlay?.setHovered(active)
+    if (kind === 'focus') ctaOverlay?.setFocused(active)
+    if (kind === 'press' || !active) ctaOverlay?.setPressed(active)
+    renderer?.invalidateHeroFrame()
+  }
+
+  return (
+    <a
+      ref={stageRef}
+      className={`bridge-hero-cta bridge-hero-cta--${placement}`}
+      href="/find"
+      aria-label="Explore workspace"
+      aria-busy={opening || undefined}
+      aria-disabled={opening || undefined}
+      onPointerEnter={() => updateInteraction('hover', true)}
+      onPointerLeave={() => updateInteraction('hover', false)}
+      onPointerDown={() => {
+        if (!opening) updateInteraction('press', true)
+      }}
+      onPointerUp={() => updateInteraction('press', false)}
+      onFocus={() => updateInteraction('focus', true)}
+      onBlur={() => updateInteraction('focus', false)}
+      onClick={event => {
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return
+        event.preventDefault()
+        if (opening) return
+        const { ctaOverlay } = stateRef.current
+        // Keyboard activation skips the black-hole lens hit test.
+        if (event.detail > 0 && ctaOverlay && !ctaOverlay.hitTestClient(event.clientX, event.clientY)) return
+        event.currentTarget.blur()
+        onOpenWorkspace()
+      }}
+    >
+      <span className="bridge-hero-cta-a11y">Explore</span>
+    </a>
+  )
+}
+
+function ScrollCue({
+  placement,
+  buttonRef,
+  label,
+  destination,
+  duration,
+  hero: { scrollerRef, cancelScrollAnimRef },
+}: {
+  placement: Placement
+  buttonRef: RefObject<HTMLButtonElement | null>
+  label: string
+  destination: () => number | undefined
+  duration: number
+  hero: HeroControls['hero']
+}) {
+  return (
+    <button
+      ref={buttonRef}
+      type="button"
+      className={`bridge-hero-scroll-cue bridge-hero-scroll-cue--${placement}`}
+      aria-label={label}
+      onClick={() => {
+        const top = destination()
+        if (top !== undefined) smoothScrollTo(scrollerRef.current, cancelScrollAnimRef, top, duration)
+      }}
+    >
+      <svg viewBox="0 0 28 14" width="28" height="14" aria-hidden="true">
+        <path
+          d="M4.5 3.5L14 11L23.5 3.5"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.35"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    </button>
+  )
+}
+
+function BridgeHeroEntry(controls: HeroControls) {
+  const { hero } = controls
+  const { trackRef, stickyRef, titleStageRef, canvasRef, ctaStageRef, scrollCueRef, error } = hero
   return (
     <div ref={trackRef} className="bridge-hero-scroll-track">
       <div ref={stickyRef} className="bridge-hero-sticky">
-        <HeroTitle
-          stageRef={titleStageRef}
-          boundsRef={canvasRef}
-          ctaRef={ctaStageRef}
-          onCtaHoverChange={hovered => {
-            if (hovered) onPrefetchWorkspace?.()
-            ctaOverlayRef.current?.setHovered(hovered)
-            rendererRef.current?.invalidateHeroFrame()
-          }}
-          onCtaFocusChange={focused => {
-            if (focused) onPrefetchWorkspace?.()
-            ctaOverlayRef.current?.setFocused(focused)
-            rendererRef.current?.invalidateHeroFrame()
-          }}
-          onCtaPressChange={pressed => {
-            ctaOverlayRef.current?.setPressed(pressed)
-            rendererRef.current?.invalidateHeroFrame()
-          }}
-          canActivateCta={(x, y) => !opening && (ctaOverlayRef.current?.hitTestClient(x, y) ?? true)}
-          ctaBusy={opening}
-          onOpenWorkspace={onOpenWorkspace}
-        />
-        <button
-          ref={scrollCueRef}
-          type="button"
-          className="bridge-hero-scroll-cue"
-          aria-label="Scroll down into Earth Connect"
-          onClick={() => {
+        <HeroTitle stageRef={titleStageRef} boundsRef={canvasRef} />
+        <ExploreLink {...controls} stageRef={ctaStageRef} placement="entry" />
+        <ScrollCue
+          hero={hero}
+          buttonRef={scrollCueRef}
+          placement="entry"
+          label="Scroll down into Earth Connect"
+          duration={1950}
+          destination={() => {
             const track = trackRef.current
             const sticky = stickyRef.current
-            if (!track || !sticky) return
-            smoothScrollTo(
-              scrollerRef.current,
-              cancelScrollAnimRef,
-              Math.max(0, Math.round(track.offsetHeight - sticky.offsetHeight)),
-            )
+            if (track && sticky) return Math.max(0, Math.round(track.offsetHeight - sticky.offsetHeight))
           }}
-        >
-          <svg viewBox="0 0 28 14" width="28" height="14" aria-hidden="true">
-            <path
-              d="M4.5 3.5L14 11L23.5 3.5"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.35"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-        </button>
+        />
         {error && (
           <p className="bridge-hero-error" role="alert">
             {error}
@@ -196,87 +233,21 @@ function BridgeHeroEntry({ hero, opening, onPrefetchWorkspace, onOpenWorkspace }
   )
 }
 
-function BridgeHeroExit({ hero, opening, onPrefetchWorkspace, onOpenWorkspace }: HeroControls) {
-  const {
-    exitTrackRef,
-    exitStickyRef,
-    exitScrollCueRef,
-    exitCtaStageRef,
-    scrollerRef,
-    cancelScrollAnimRef,
-    ctaOverlayRef,
-    rendererRef,
-  } = hero
+function BridgeHeroExit(controls: HeroControls) {
+  const { hero } = controls
+  const { exitTrackRef, exitStickyRef, exitScrollCueRef, exitCtaStageRef } = hero
   return (
     <div ref={exitTrackRef} className="bridge-exit-scroll-track">
       <div ref={exitStickyRef} className="bridge-exit-sticky">
-        <button
-          ref={exitScrollCueRef}
-          type="button"
-          className="bridge-exit-scroll-cue"
-          aria-label="Scroll back to top"
-          onClick={() => smoothScrollTo(scrollerRef.current, cancelScrollAnimRef, 0, 2200)}
-        >
-          <svg viewBox="0 0 28 14" width="28" height="14" aria-hidden="true">
-            <path
-              d="M4.5 10.5L14 3L23.5 10.5"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.35"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-        </button>
-        <a
-          ref={exitCtaStageRef}
-          className="bridge-exit-cta"
-          href="/find"
-          aria-label="Explore workspace"
-          aria-busy={opening || undefined}
-          aria-disabled={opening || undefined}
-          onPointerEnter={() => {
-            onPrefetchWorkspace?.()
-            ctaOverlayRef.current?.setHovered(true)
-            rendererRef.current?.invalidateHeroFrame()
-          }}
-          onPointerLeave={() => {
-            ctaOverlayRef.current?.setHovered(false)
-            ctaOverlayRef.current?.setPressed(false)
-            rendererRef.current?.invalidateHeroFrame()
-          }}
-          onPointerDown={() => {
-            if (!opening) {
-              ctaOverlayRef.current?.setPressed(true)
-              rendererRef.current?.invalidateHeroFrame()
-            }
-          }}
-          onPointerUp={() => {
-            ctaOverlayRef.current?.setPressed(false)
-            rendererRef.current?.invalidateHeroFrame()
-          }}
-          onFocus={() => {
-            onPrefetchWorkspace?.()
-            ctaOverlayRef.current?.setFocused(true)
-            rendererRef.current?.invalidateHeroFrame()
-          }}
-          onBlur={() => {
-            ctaOverlayRef.current?.setFocused(false)
-            ctaOverlayRef.current?.setPressed(false)
-            rendererRef.current?.invalidateHeroFrame()
-          }}
-          onClick={event => {
-            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return
-            event.preventDefault()
-            if (opening) return
-            if (event.detail > 0 && !(ctaOverlayRef.current?.hitTestClient(event.clientX, event.clientY) ?? true))
-              return
-            event.currentTarget.blur()
-            onOpenWorkspace()
-          }}
-        >
-          <span className="bridge-hero-cta-a11y">Explore</span>
-        </a>
+        <ScrollCue
+          hero={hero}
+          buttonRef={exitScrollCueRef}
+          placement="exit"
+          label="Scroll back to top"
+          duration={2200}
+          destination={() => 0}
+        />
+        <ExploreLink {...controls} stageRef={exitCtaStageRef} placement="exit" />
       </div>
     </div>
   )

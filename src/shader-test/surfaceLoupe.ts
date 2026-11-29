@@ -1,11 +1,10 @@
 import { LOUPE_TEXTURE_SIZE, type LoupeOverlay } from './postprocess.ts'
 import { cameraBasis, cameraMatrix, EARTH_AXIS, ease, equalEarthProject, type Camera } from './geometry.ts'
-import { SURFACE_UNIFORMS_LAYOUT } from './wgslLayouts.generated.ts'
 import { contourDetail } from './contours.ts'
 import type { SolarFrame } from '../workspace/solarCamera.ts'
 import type { SolarLoupeArgs, SolarScene } from '../workspace/solarScene.ts'
 import type { LockedLoupe } from './surfaceTypes.ts'
-import { writeSurfaceUniforms } from './surfaceUniforms.ts'
+import { writeSurfaceView } from './surfaceUniforms.ts'
 import type { SurfaceState } from './surfaceState.ts'
 import type { FrameView, RenderFrame } from './surfaceFrameLoop.ts'
 
@@ -34,7 +33,6 @@ function wrap01(value: number) {
 }
 
 export class SurfaceLoupe {
-  private readonly loupeUniformValues = new Float32Array(SURFACE_UNIFORMS_LAYOUT.floatSize)
   private solarLoupeArgs?: SolarLoupeArgs
 
   constructor(private readonly state: SurfaceState) {}
@@ -246,22 +244,16 @@ export class SurfaceLoupe {
     ratio: number,
     zoom: number,
   ) {
-    const { surfaceUniformBase, metresPerPixel } = frame
-    const { draws, pipelines, loupePatchInstances, loupePatchInstanceBuffer } = this.state
+    const { metresPerPixel } = frame
+    const { draws, pipelines, uniformValues, loupePatchInstances, loupePatchInstanceBuffer } = this.state
     if (!pipelines) return
-    writeSurfaceUniforms(
-      this.loupeUniformValues,
-      surfaceUniformBase,
-      matrix,
-      ratio,
-      contourDetail(metresPerPixel / zoom),
-    )
-    this.state.device.queue.writeBuffer(this.state.loupeUniform, 0, this.loupeUniformValues)
+    writeSurfaceView(uniformValues, matrix, ratio, contourDetail(metresPerPixel / zoom))
+    this.state.device.queue.writeBuffer(this.state.loupeUniform, 0, uniformValues)
     const loupePatches = draws.selectEarthPatches(
       loupePatchInstances,
       loupePatchInstanceBuffer,
       matrix,
-      surfaceUniformBase,
+      frame.earth,
       LOUPE_TEXTURE_SIZE,
       LOUPE_TEXTURE_SIZE,
     )

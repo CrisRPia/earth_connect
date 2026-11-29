@@ -534,7 +534,10 @@ struct SmallAnnotationOut {
   @builtin(sample_mask) mask: u32,
 }
 
-fn evalSmallAnnotation(input: SmallVertex, sampleIdx: u32) -> SmallAnnotationOut {
+@fragment fn smallAnnotationFragment(
+  input: SmallVertex,
+  @builtin(sample_index) sampleIdx: u32,
+) -> SmallAnnotationOut {
   let rSurf = u.radiusMeters * .001;
   let h0 = evalPlanetRay(input.position.xy, rSurf);
   if (!h0.hit) { discard; }
@@ -545,26 +548,4 @@ fn evalSmallAnnotation(input: SmallVertex, sampleIdx: u32) -> SmallAnnotationOut
     clip.z / clip.w,
     1u << sampleIdx,
   );
-}
-
-@fragment fn smallAnnotationFragment(
-  input: SmallVertex,
-  @builtin(sample_index) sampleIdx: u32,
-) -> SmallAnnotationOut {
-  return evalSmallAnnotation(input, sampleIdx);
-}
-
-struct SmallAnnotationCoverageOut {
-  @location(0) geo: vec4f,
-  @location(1) coverage: vec2f,
-  @builtin(frag_depth) depth: f32,
-  @builtin(sample_mask) mask: u32,
-}
-
-@fragment fn smallAnnotationCoverageFragment(
-  input: SmallVertex,
-  @builtin(sample_index) sampleIdx: u32,
-) -> SmallAnnotationCoverageOut {
-  let out = evalSmallAnnotation(input, sampleIdx);
-  return SmallAnnotationCoverageOut(out.geo, vec2f(0., 0.), out.depth, out.mask);
 }

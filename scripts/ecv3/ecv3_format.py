@@ -328,6 +328,27 @@ class Ecv3Record:
     flags: int = 0
     aux: int = 0
 
+    @classmethod
+    def from_avif(
+        cls,
+        templates: dict[int, tuple[bytes, int, int]],
+        key: int,
+        tpl_id: int,
+        avif: bytes,
+        *,
+        quality: int,
+        grain_u8: int = 0,
+        aux: int = 0,
+        keep_container: bool = False,
+    ) -> Ecv3Record:
+        """Register the first template for this ID and build the tile record."""
+        if keep_container:
+            header, obu, iloc_off, mdat_off = b"", avif, 0, 0
+        else:
+            header, obu, iloc_off, mdat_off = strip_avif_header(avif)
+        templates.setdefault(tpl_id, (header, iloc_off, mdat_off))
+        return cls(key, tpl_id, obu, grain_u8=grain_u8, quality=quality, aux=aux)
+
 
 def write_ecv3_pack(
     out_path: Path,

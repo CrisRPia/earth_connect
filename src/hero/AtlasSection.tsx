@@ -8,6 +8,7 @@ import type { EarthWorkspaceResources } from '../workspace/earthWorkspaceResourc
 import { scoreManifestUrl, type WorkspaceAssets } from '../workspace/workspaceAssets.ts'
 import { buildSiteShader, SITES, type SiteId, type SiteShaderRule } from './editorialData.ts'
 import { CoordFlow, EdTooltip } from './editorialUi.tsx'
+import { observeSection } from './sectionVisibility.ts'
 import { highlightWgslLine } from './wgslHighlight.tsx'
 
 function TogglePair({
@@ -76,8 +77,6 @@ type AtlasEnvironment = {
   world: ReturnType<EarthWorkspaceResources['acquireWorld']>
 }
 
-type AtlasPeak = { key: string; latitude: number; longitude: number }
-
 function useAtlasVisibility(
   scrollerRef: React.RefObject<HTMLElement | null>,
   rendererRef: React.RefObject<SurfaceRenderer | null>,
@@ -115,23 +114,14 @@ function useAtlasVisibility(
       }
     }
 
-    if (!el || typeof IntersectionObserver === 'undefined') return removeListeners
-    const io = new IntersectionObserver(
-      entries => {
-        for (const entry of entries) {
-          if (entry.target === el) {
-            visibleRef.current = entry.isIntersecting
-            if (entry.isIntersecting) activate()
-            rendererRef.current?.setPaused(!entry.isIntersecting)
-          }
-        }
-      },
-      { root: scroller, rootMargin: '200px 0px', threshold: 0.01 },
-    )
-    io.observe(el)
+    const disconnect = observeSection(el, scroller, '200px 0px', visible => {
+      visibleRef.current = visible
+      if (visible) activate()
+      rendererRef.current?.setPaused(!visible)
+    })
     return () => {
       removeListeners?.()
-      io.disconnect()
+      disconnect?.()
     }
   }, [scrollerRef, rendererRef])
 
@@ -246,12 +236,11 @@ function useAtlasRenderer(
 function useAtlasScore(
   atlasEnv: AtlasEnvironment | null,
   activeShader: SiteShaderRule,
-  shaderKey: string,
   settledRendererRef: React.RefObject<SurfaceRenderer | null>,
   setCanvasReady: (ready: boolean) => void,
   setAtlasError: (error: string | null) => void,
 ) {
-  const [peak, setPeak] = useState<AtlasPeak | null>(null)
+  const [peak, setPeak] = useState<Awaited<ReturnType<typeof dispatchAtlasShader>>>(null)
   useEffect(() => {
     if (!atlasEnv) return
     const controller = new AbortController()
@@ -272,7 +261,7 @@ function useAtlasScore(
           setCanvasReady(true)
         }
         setAtlasError(null)
-        setPeak(best ? { key: shaderKey, latitude: best.latitude, longitude: best.longitude } : null)
+        setPeak(best)
       } catch (err) {
         if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return
         atlasEnv.renderer.setPhase('live')
@@ -280,7 +269,7 @@ function useAtlasScore(
       }
     })()
     return () => controller.abort()
-  }, [atlasEnv, activeShader, shaderKey, settledRendererRef, setCanvasReady, setAtlasError])
+  }, [atlasEnv, activeShader, settledRendererRef, setCanvasReady, setAtlasError])
   return peak
 }
 
@@ -337,71 +326,49 @@ function AtlasHeader({
   )
 }
 
+type AtlasOptions = Parameters<typeof buildSiteShader>[1]
+
+type Criterion = {
+  option: keyof AtlasOptions
+  label: string
+  firstValue: boolean
+  firstLabel: string
+  secondLabel: string
+}
+
+const CRITERIA: Record<SiteId, readonly Criterion[]> = {
+  jezero: [
+    { option: 'jezeroBasin', label: 'Scope', firstValue: false, firstLabel: '5 km local', secondLabel: '21 km basin' },
+    { option: 'jezeroArid', label: 'Climate', firstValue: true, firstLabel: 'Dry & bare', secondLabel: 'Any climate' },
+  ],
+  apollo: [
+    { option: 'apolloBare', label: 'Ground', firstValue: true, firstLabel: 'Bare ground', secondLabel: 'Any cover' },
+  ],
+  tycho: [
+    {
+      option: 'tychoProminence',
+      label: 'Relief',
+      firstValue: true,
+      firstLabel: 'Full prominence',
+      secondLabel: 'Steepness only',
+    },
+  ],
+}
+
 function AtlasCriteria({
   siteId,
-  jezeroBasin,
-  jezeroArid,
-  apolloBare,
-  tychoProminence,
-  setJezeroBasin,
-  setJezeroArid,
-  setApolloBare,
-  setTychoProminence,
+  options,
+  onChange,
 }: {
   siteId: SiteId
-  jezeroBasin: boolean
-  jezeroArid: boolean
-  apolloBare: boolean
-  tychoProminence: boolean
-  setJezeroBasin: (active: boolean) => void
-  setJezeroArid: (active: boolean) => void
-  setApolloBare: (active: boolean) => void
-  setTychoProminence: (active: boolean) => void
+  options: AtlasOptions
+  onChange: (option: keyof AtlasOptions, active: boolean) => void
 }) {
   return (
     <div className="atlas-toggles" role="group" aria-label="Comparison criteria">
-      {siteId === 'jezero' && (
-        <>
-          <TogglePair
-            label="Scope"
-            active={jezeroBasin}
-            firstValue={false}
-            firstLabel="5 km local"
-            secondLabel="21 km basin"
-            onChange={setJezeroBasin}
-          />
-          <TogglePair
-            label="Climate"
-            active={jezeroArid}
-            firstValue={true}
-            firstLabel="Dry & bare"
-            secondLabel="Any climate"
-            onChange={setJezeroArid}
-          />
-        </>
-      )}
-
-      {siteId === 'apollo' && (
-        <TogglePair
-          label="Ground"
-          active={apolloBare}
-          firstValue={true}
-          firstLabel="Bare ground"
-          secondLabel="Any cover"
-          onChange={setApolloBare}
-        />
-      )}
-
-      {siteId === 'tycho' && (
-        <TogglePair
-          label="Relief"
-          active={tychoProminence}
-          firstValue={true}
-          firstLabel="Full prominence"
-          secondLabel="Steepness only"
-          onChange={setTychoProminence}
-        />
-      )}
+      {CRITERIA[siteId].map(({ option, ...labels }) => (
+        <TogglePair key={option} {...labels} active={options[option]} onChange={active => onChange(option, active)} />
+      ))}
     </div>
   )
 }
@@ -477,10 +444,12 @@ export function AtlasSection({
   onOpenWorkspace: () => void
 }) {
   const [siteId, setSiteId] = useState<SiteId>('jezero')
-  const [jezeroBasin, setJezeroBasin] = useState(true)
-  const [jezeroArid, setJezeroArid] = useState(true)
-  const [apolloBare, setApolloBare] = useState(true)
-  const [tychoProminence, setTychoProminence] = useState(true)
+  const [options, setOptions] = useState<AtlasOptions>({
+    jezeroBasin: true,
+    jezeroArid: true,
+    apolloBare: true,
+    tychoProminence: true,
+  })
   const [showCode, setShowCode] = useState(false)
   const {
     sectionRef,
@@ -494,13 +463,8 @@ export function AtlasSection({
   } = useAtlasRenderer(assets, resources, scrollerRef)
 
   const activeSite = SITES.find(s => s.id === siteId) ?? SITES[0]
-  const activeShader = useMemo(
-    () => buildSiteShader(siteId, { jezeroBasin, jezeroArid, apolloBare, tychoProminence }),
-    [siteId, jezeroBasin, jezeroArid, apolloBare, tychoProminence],
-  )
-  const shaderKey = `${siteId}:${jezeroBasin}:${jezeroArid}:${apolloBare}:${tychoProminence}`
-  const peak = useAtlasScore(atlasEnv, activeShader, shaderKey, settledRendererRef, setCanvasReady, setAtlasError)
-  const peakPending = Boolean(peak && peak.key !== shaderKey)
+  const activeShader = useMemo(() => buildSiteShader(siteId, options), [siteId, options])
+  const peak = useAtlasScore(atlasEnv, activeShader, settledRendererRef, setCanvasReady, setAtlasError)
 
   const handleLaunchClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return
@@ -516,14 +480,10 @@ export function AtlasSection({
         <div className="atlas-console">
           <AtlasCriteria
             siteId={siteId}
-            jezeroBasin={jezeroBasin}
-            jezeroArid={jezeroArid}
-            apolloBare={apolloBare}
-            tychoProminence={tychoProminence}
-            setJezeroBasin={setJezeroBasin}
-            setJezeroArid={setJezeroArid}
-            setApolloBare={setApolloBare}
-            setTychoProminence={setTychoProminence}
+            options={options}
+            onChange={(option, active) =>
+              setOptions(previous => (previous[option] === active ? previous : { ...previous, [option]: active }))
+            }
           />
 
           <EdTooltip label="Peak analogue on Earth">
@@ -534,7 +494,7 @@ export function AtlasSection({
                   Scoring unavailable: {atlasError}
                 </span>
               ) : peak ? (
-                <span className="atlas-peak" data-stale={peakPending ? 'true' : undefined}>
+                <span className="atlas-peak">
                   <CoordFlow lat={peak.latitude} lon={peak.longitude} />
                 </span>
               ) : (

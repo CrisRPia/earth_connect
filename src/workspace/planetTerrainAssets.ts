@@ -1,6 +1,13 @@
 import type { Vec3 } from '../shader-test/geometry.ts'
-import { loadSrgbMipmappedTexture, raceAbort, uploadBuffer, writeTextureChunkedAsync } from '../shader-test/gpu.ts'
-import { createPatchMesh, PlanetCubeQuadtree } from '../shader-test/quadtreeLod.ts'
+import {
+  createDeviceCache,
+  createSolidTexture,
+  getCachedResource,
+  loadSrgbMipmappedTexture,
+  uploadPackedMipTexture,
+} from '../shader-test/gpu.ts'
+import { getSharedPatchMesh } from '../shader-test/patchMeshGpu.ts'
+import { PlanetCubeQuadtree } from '../shader-test/quadtreeLod.ts'
 import { elevationPyramid, packRg8Levels, type Terrain } from '../shader-test/terrain.ts'
 import { buildRg8UnormTerrainTextureGpu } from '../shader-test/terrain-gpu-mips.ts'
 import { loadPreparedTerrain, type PreparedTerrain } from '../shader-test/terrain-loader.ts'
@@ -11,29 +18,22 @@ import {
   type PlanetPickingMesh,
   type TerrainBody,
 } from './planetTerrainMesh.ts'
-import type { PlanetPipelines } from './planetTerrainPipelines.ts'
 import type { PlanetTileCache } from './planetTiles.ts'
 import { bodyRadius } from './solarSystem.ts'
 import type { WorkspaceAssets } from './workspaceAssets.ts'
-
-export const sharedPatchMesh = createPatchMesh()
 
 export type SharedBodyTerrain = {
   radius: number
   getMesh: () => PlanetPickingMesh
   positionAt: (longitude: number, latitude: number) => Vec3
   quadtree: PlanetCubeQuadtree
-  patchVertices: GPUBuffer
-  patchIndices: GPUBuffer
+  patchMesh: ReturnType<typeof getSharedPatchMesh>
   heights: GPUTexture
   sampler: GPUSampler
 }
 
 type DevicePlanetCache = {
   controller: AbortController
-  pipelines?: Promise<PlanetPipelines>
-  patchVertices?: GPUBuffer
-  patchIndices?: GPUBuffer
   albedoSampler?: GPUSampler
   fallbackAlbedo?: GPUTexture
   planetTiles?: PlanetTileCache
@@ -43,11 +43,7 @@ type DevicePlanetCache = {
   createdAlbedos: Set<GPUTexture>
 }
 
-const planetCache = new WeakMap<GPUDevice, DevicePlanetCache>()
-
-export function getPlanetCache(device: GPUDevice): DevicePlanetCache {
-  const existing = planetCache.get(device)
-  if (existing) return existing
+export const getPlanetCache = createDeviceCache<DevicePlanetCache>(device => {
   const entry: DevicePlanetCache = {
     controller: new AbortController(),
     bodies: new WeakMap(),
@@ -55,35 +51,26 @@ export function getPlanetCache(device: GPUDevice): DevicePlanetCache {
     created: [],
     createdAlbedos: new Set(),
   }
-  planetCache.set(device, entry)
   void device.lost.then(() => {
     entry.controller.abort()
-    entry.patchVertices?.destroy()
-    entry.patchIndices?.destroy()
     entry.fallbackAlbedo?.destroy()
     entry.planetTiles?.destroy()
     for (const item of entry.created) item.heights.destroy()
     for (const texture of entry.createdAlbedos) texture.destroy()
     entry.created.length = 0
     entry.createdAlbedos.clear()
-    planetCache.delete(device)
   })
   return entry
-}
+})
 
-function getFallbackAlbedo(device: GPUDevice): GPUTexture {
+function getFallbackAlbedo(device: GPUDevice) {
   const cache = getPlanetCache(device)
-  if (!cache.fallbackAlbedo) {
-    const texture = device.createTexture({
-      label: 'Planetary albedo fallback',
-      size: [1, 1],
-      format: 'rgba8unorm-srgb',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    })
-    device.queue.writeTexture({ texture }, new Uint8Array([255, 255, 255, 0]), {}, [1, 1])
-    cache.fallbackAlbedo = texture
-  }
-  return cache.fallbackAlbedo
+  return (cache.fallbackAlbedo ??= createSolidTexture(
+    device,
+    'Planetary albedo fallback',
+    'rgba8unorm-srgb',
+    new Uint8Array([255, 255, 255, 0]),
+  ))
 }
 
 async function buildBodyAlbedo(
@@ -114,15 +101,7 @@ function loadSharedBodyAlbedo(
   signal.throwIfAborted()
   const cache = getPlanetCache(device)
   const key = maxWidth ? `${url}@${maxWidth}` : url
-  let pending = cache.albedos.get(key)
-  if (!pending) {
-    pending = buildBodyAlbedo(device, cache, body, url, maxWidth)
-    cache.albedos.set(key, pending)
-    void pending.catch(() => {
-      if (cache.albedos.get(key) === pending) cache.albedos.delete(key)
-    })
-  }
-  return raceAbort(pending, signal)
+  return getCachedResource(cache.albedos, key, () => buildBodyAlbedo(device, cache, body, url, maxWidth), signal)
 }
 
 async function getSharedBodyTerrain(
@@ -137,57 +116,27 @@ async function getSharedBodyTerrain(
   // Always key by the original prepared.terrain identity so recovery re-decoding on a replacement
   // device is deduplicated across concurrent and subsequent scenes.
   const cacheKey = prepared.terrain
-  let pending = cache.bodies.get(cacheKey)
-  if (!pending) {
-    pending = (async () => {
+  return getCachedResource(
+    cache.bodies,
+    cacheKey,
+    async () => {
       const source = cacheKey.pixels.byteLength ? prepared : await reloadSource(cache.controller.signal)
       const { terrain } = source
       const radius = bodyRadius(body)
       const quadtree = PlanetCubeQuadtree.fromTerrain(terrain, radius)
-      let heights: GPUTexture
+      const patchMesh = getSharedPatchMesh(device)
       const { signal: uploadSignal } = cache.controller
-      if (!source.levels && (terrain.stride ?? 4) === 2 && terrain.polarSmoothed) {
-        heights = await buildRg8UnormTerrainTextureGpu(
-          device,
-          terrain,
-          `${body} numeric terrain grid`,
-          cache.controller.signal,
-        )
-      } else {
-        const levels = source.levels ?? packRg8Levels(elevationPyramid(terrain, true))
-        heights = device.createTexture({
-          label: `${body} numeric terrain grid`,
-          size: [terrain.width, terrain.height],
-          mipLevelCount: levels.length,
-          format: 'rg8unorm',
-          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-        })
-        try {
-          for (const [mipLevel, { data, width, height }] of levels.entries()) {
-            await writeTextureChunkedAsync(
-              device.queue,
-              { texture: heights, mipLevel, width, height, bytesPerPixel: 2 },
-              data,
-              { signal: uploadSignal },
+      const label = `${body} numeric terrain grid`
+      const heights =
+        !source.levels && (terrain.stride ?? 4) === 2 && terrain.polarSmoothed
+          ? await buildRg8UnormTerrainTextureGpu(device, terrain, label, uploadSignal)
+          : await uploadPackedMipTexture(
+              device,
+              label,
+              'rg8unorm',
+              source.levels ?? packRg8Levels(elevationPyramid(terrain, true)),
+              uploadSignal,
             )
-          }
-        } catch (error) {
-          heights.destroy()
-          throw error
-        }
-      }
-      const patchVertices = (cache.patchVertices ??= uploadBuffer(
-        device,
-        'Planetary quadtree patch vertices',
-        sharedPatchMesh.vertices,
-        GPUBufferUsage.VERTEX,
-      ))
-      const patchIndices = (cache.patchIndices ??= uploadBuffer(
-        device,
-        'Planetary quadtree patch indices',
-        sharedPatchMesh.indices,
-        GPUBufferUsage.INDEX,
-      ))
       const sampler = device.createSampler({
         addressModeU: 'repeat',
         magFilter: 'linear',
@@ -210,22 +159,26 @@ async function getSharedBodyTerrain(
         positionAt,
         quadtree,
         heights,
-        patchVertices,
-        patchIndices,
+        patchMesh,
         sampler,
       }
       cache.created.push(shared)
-      // Packed mip levels are no longer needed once resident on the GPU; raw pixels stay until
-      // the lazy CPU picking mesh is built on first pick.
+      // Packed mip levels are no longer needed once resident on the GPU; schedule idle conversion
+      // so raw 16 MiB elevation grids are released even in non-picking scenes (e.g. landing hero).
       source.levels = null
+      if (typeof requestIdleCallback === 'function' && terrain.pixels.byteLength) {
+        const idleId = requestIdleCallback(
+          () => {
+            if (!uploadSignal.aborted) getMesh()
+          },
+          { timeout: 2000 },
+        )
+        uploadSignal.addEventListener('abort', () => cancelIdleCallback(idleId), { once: true })
+      }
       return shared
-    })()
-    cache.bodies.set(cacheKey, pending)
-    void pending.catch(() => {
-      if (cache.bodies.get(cacheKey) === pending) cache.bodies.delete(cacheKey)
-    })
-  }
-  return raceAbort(pending, signal)
+    },
+    signal,
+  )
 }
 
 type PlanetAssetSource = {

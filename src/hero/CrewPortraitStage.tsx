@@ -125,7 +125,6 @@ void main() {
 type LoadedSlot = {
   colorTex: WebGLTexture
   maskTex: WebGLTexture
-  ready: boolean
 }
 
 function compileShader(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader {
@@ -365,7 +364,7 @@ function createPortraitSlots(gl: WebGL2RenderingContext, count: number) {
       deletePortraitSlots(gl, slots)
       return null
     }
-    slots.push({ colorTex, maskTex, ready: false })
+    slots.push({ colorTex, maskTex })
   }
   return slots
 }
@@ -393,7 +392,6 @@ function preloadPortraitTextures(
         gl.bindTexture(gl.TEXTURE_2D, slot.maskTex)
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, maskImg)
 
-        slot.ready = true
         if (state.currIdx === idx || state.prevIdx === idx) {
           state.needsDraw = true
           syncVisibility()

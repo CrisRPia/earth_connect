@@ -16,37 +16,19 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+try:
+    from .earth_land_packs import EARTH_LAND_PACK_IDS
+    from .ecv3_format import reassemble_avif
+except ImportError:
+    from earth_land_packs import EARTH_LAND_PACK_IDS
+    from ecv3_format import reassemble_avif
+
 CDN_BASE = "https://earth-connect-assets.pages.dev"
 PACK_VERSION = "e1h"
 BASE_COLS = 32
-BASE_ROWS = 16
 OUT_W = 8192
 OUT_H = 4096
 TILE_OUT = OUT_W // BASE_COLS  # 256
-
-# Exact 512-bit mask of all 384 Earth land packs on R2 (matches src/shader-test/earth-tiles.ts).
-EARTH_LAND_PACK_MASK = [
-    0x03FF7FC0,
-    0xFFFFFFFF,
-    0xFFFFFFFF,
-    0xFFFF8FF7,
-    0x3FFFA7F0,
-    0x3FFFC7E3,
-    0xDFFFE7E7,
-    0xFFDFCFC7,
-    0xFF7F7F8F,
-    0xFD3EBE0F,
-    0xFC1E1F5D,
-    0xFC46CF01,
-    0xC0593600,
-    0x5FB03E00,
-    0xFFFFFFFF,
-    0xFFFFFFFF,
-]
-
-
-def has_earth_land_pack(pack_id: int) -> bool:
-    return ((EARTH_LAND_PACK_MASK[pack_id >> 5] >> (pack_id & 31)) & 1) == 1
 
 
 def srgb_to_linear(c: np.ndarray) -> np.ndarray:
@@ -117,13 +99,7 @@ def fetch_l0_tile(pack_id: int) -> tuple[int, np.ndarray]:
                 obu = hdr[off : off + length]
             else:
                 obu = fetch_range(pack_id, off, length)
-            if len(tbytes) == 0:
-                avif = obu
-            else:
-                tb = bytearray(tbytes)
-                struct.pack_into(">I", tb, iloc_off, len(obu))
-                struct.pack_into(">I", tb, mdat_off, len(obu) + 8)
-                avif = bytes(tb) + obu
+            avif = reassemble_avif(tbytes, iloc_off, mdat_off, obu)
             img = Image.open(io.BytesIO(avif)).convert("RGBA")
             arr = np.asarray(img, dtype=np.float32) / 255.0
             # Strip 2 px gutter -> 508x508 exact inner tile.
@@ -164,7 +140,7 @@ def main() -> None:
     args = parser.parse_args()
 
     t0 = time.time()
-    pack_ids = [pid for pid in range(BASE_COLS * BASE_ROWS) if has_earth_land_pack(pid)]
+    pack_ids = EARTH_LAND_PACK_IDS
     print(f"Fetching {len(pack_ids)} L0 tiles...", flush=True)
 
     base_img = Image.open(args.blue_marble).convert("RGB")

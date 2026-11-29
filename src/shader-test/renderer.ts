@@ -6,8 +6,6 @@ import type { Options, ScoreDescription, RenderPhase, RendererSettings, SurfaceC
 import { SurfaceState } from './surfaceState.ts'
 import { viewRotation } from './surfaceView.ts'
 
-export type { HeroStage, RenderPhase } from './surfaceTypes.ts'
-
 export class SurfaceRenderer {
   private readonly state: SurfaceState
   readonly options: Options
@@ -105,10 +103,6 @@ export class SurfaceRenderer {
 
   update(options: Partial<Options>) {
     this.state.view.update(options)
-  }
-
-  resetCamera() {
-    this.state.view.resetCamera()
   }
 
   focusSolarBody(focus: SolarFocus) {

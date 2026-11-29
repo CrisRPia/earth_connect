@@ -5,10 +5,6 @@ export function writeFloat4(out: Float32Array, offset: number, x: number, y: num
   out[offset + 3] = w
 }
 
-export function createUniformBuffer(device: GPUDevice, label: string, size: number) {
-  return device.createBuffer({ label, size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.UNIFORM })
-}
-
 export function bindSceneBuffers(device: GPUDevice, layout: GPUBindGroupLayout, view: GPUBuffer, data: GPUBuffer) {
   return device.createBindGroup({
     layout,

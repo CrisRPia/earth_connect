@@ -1,3 +1,4 @@
+import { combinedDisposable } from '@codingame/monaco-vscode-api/vscode/vs/base/common/lifecycle'
 import * as monaco from 'monaco-editor'
 import type { CodeEditorWidget } from '@codingame/monaco-vscode-api/vscode/vs/editor/browser/widget/codeEditor/codeEditorWidget'
 import { OverlayWidgetPositionPreference } from '@codingame/monaco-vscode-api/vscode/vs/editor/browser/editorBrowser'
@@ -9,7 +10,7 @@ import {
   KeybindingsRegistry,
 } from '@codingame/monaco-vscode-api/vscode/vs/platform/keybinding/common/keybindingsRegistry'
 import { registerShaderProjectActions } from './registerShaderProjectActions'
-import { mountShaderWorkbench, type ShaderWorkbench } from './shaderWorkbench'
+import { mountShaderWorkbench, type PreviewHostsChanged, type ShaderWorkbench } from './shaderWorkbench'
 import { assembleShaderProject, selectShaderModule, type ShaderFile, type ShaderFileKind } from './shaderProject'
 import { clearWgslMarkers, WgslEditorLanguage } from './wgslEditorLanguage'
 import { wgslLanguageId as language } from './wgslTheme'
@@ -24,8 +25,7 @@ export type WgslDiagnostic = {
 }
 
 export type WgslEditorProps = {
-  onPreviewHost: (id: string, host: HTMLElement | undefined) => void
-  onPreviewOpenChange: (ids: readonly string[]) => void
+  onPreviewHosts: PreviewHostsChanged
   onVisiblePreviews: (ids: readonly string[]) => void
   takePrewarmedHost?: (id: string) => HTMLElement | undefined
   onLayoutReady: () => void
@@ -129,7 +129,6 @@ export class WgslEditorSession {
   private readonly controller = new AbortController()
   private readonly models = new Map<string, FileModel>()
   private readonly modelIds = new Map<monaco.editor.ITextModel, string>()
-  private readonly previewHosts = new Map<string, HTMLElement>()
   private readonly editorBindings = new Map<monaco.editor.ICodeEditor, monaco.IDisposable>()
   private readonly resources: monaco.IDisposable[] = []
   private readonly languageService: WgslEditorLanguage
@@ -186,14 +185,8 @@ export class WgslEditorSession {
         this.activeEditor = editor
         if (this.workbench) this.updateEditors()
       },
-      onPreviewHost: (id, preview) => {
-        if (this.controller.signal.aborted) return
-        if (preview) this.previewHosts.set(id, preview)
-        else this.previewHosts.delete(id)
-        this.getProps().onPreviewHost(id, preview)
-      },
-      onPreviewOpenChange: ids => {
-        if (!this.controller.signal.aborted) this.getProps().onPreviewOpenChange(ids)
+      onPreviewHosts: (hosts, closed) => {
+        if (!this.controller.signal.aborted) this.getProps().onPreviewHosts(hosts, closed)
       },
       onVisiblePreviews: ids => {
         if (!this.controller.signal.aborted) this.getProps().onVisiblePreviews(ids)
@@ -268,7 +261,7 @@ export class WgslEditorSession {
     const model = editor?.getModel()
     const fileId = (model && this.modelIds.get(model)) || this.getProps().activeFileId
     this.runFile(fileId)
-    if (!this.previewHosts.get(fileId)?.parentElement?.classList.contains('shader-preview-pane')) {
+    if (!this.workbench?.isPreviewVisible(fileId)) {
       void this.workbench?.showPreview(fileId).catch(error => {
         if (!this.controller.signal.aborted) console.error('Could not open the shader preview', error)
       })
@@ -283,12 +276,7 @@ export class WgslEditorSession {
       !(event.target instanceof Node)
     )
       return
-    const target = event.target
-    const fileId = [...this.previewHosts].find(
-      ([, preview]) =>
-        preview.contains(target) ||
-        (preview.parentElement === target && preview.parentElement.classList.contains('shader-preview-pane')),
-    )?.[0]
+    const fileId = this.workbench?.previewFileAt(event.target)
     if (!fileId) return
     event.preventDefault()
     event.stopPropagation()
@@ -393,12 +381,7 @@ export class WgslEditorSession {
     const modelChanged = editor.onDidChangeModel(() => {
       if (editor === this.activeEditor) this.updateEditors()
     })
-    return {
-      dispose() {
-        keydown.dispose()
-        modelChanged.dispose()
-      },
-    }
+    return combinedDisposable(keydown, modelChanged)
   }
 
   private updateVim() {

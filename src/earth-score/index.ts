@@ -1,3 +1,4 @@
+import { raceAbort } from './abort.ts'
 import { createDecoderPool } from './decoder-pool.ts'
 import { makeScorePipeline, prepareScoreShader } from './custom-shader.ts'
 import { EPB2_MAGIC, Epb2GpuUnpacker } from './epb2-gpu.ts'
@@ -66,18 +67,6 @@ function yieldToMain(): Promise<void> {
   const sched = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler
   if (typeof sched?.yield === 'function') return sched.yield()
   return new Promise(resolve => setTimeout(resolve, 0))
-}
-
-// A caller can cancel while the shared queue is waiting on unrelated GPU work.
-function waitForLoad<T>(work: Promise<T>, signal: AbortSignal) {
-  return new Promise<T>((resolve, reject) => {
-    function abort() {
-      reject(signal.reason)
-    }
-    signal.addEventListener('abort', abort, { once: true })
-    if (signal.aborted) abort()
-    void work.then(resolve, reject).then(() => signal.removeEventListener('abort', abort))
-  })
 }
 
 type AllocateBuffer = (label: string, size: number, usage: number, mappedAtCreation?: boolean) => GPUBuffer
@@ -241,11 +230,11 @@ async function loadScoreChunks(
       }
     }
     if (uploaded & 3) queue.submit([])
-    const completed = await waitForLoad(Promise.all(checks), loading)
+    const completed = await raceAbort(Promise.all(checks), loading)
     const error = completed.find(Boolean)
     if (error) throw error
     if (epb2Unpacker) {
-      await waitForLoad(queue.onSubmittedWorkDone(), loading)
+      await raceAbort(queue.onSubmittedWorkDone(), loading)
     }
   } finally {
     epb2Unpacker?.destroy()
@@ -337,7 +326,7 @@ function createShaderDispatcher(
     }
 
     const compilation = pipelines.get(shader)
-    const pipeline = await (signal ? waitForLoad(compilation, signal) : compilation)
+    const pipeline = await raceAbort(compilation, signal)
     current()
     let samplesBuffer: GPUBuffer | undefined
     try {
@@ -425,7 +414,7 @@ export async function loadEarthScore(
     const fields = Object.freeze(
       manifest.columns.map((name, i) => Object.freeze({ name, encoding: manifest.encodings[i] })),
     )
-    const resources = await waitForLoad(
+    const resources = await raceAbort(
       checkedGpu(device, () => createScoreGpuResources(device, manifest, layout, buffer), 'Earth Score GPU setup'),
       loading,
     )

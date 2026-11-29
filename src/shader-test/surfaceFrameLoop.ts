@@ -7,7 +7,7 @@ import { scoreMipCount } from './computed-scores.ts'
 import type { SolarBodies, SolarFrame } from '../workspace/solarCamera.ts'
 import type { SolarScene } from '../workspace/solarScene.ts'
 import type { RenderPhase, HeroStage, SurfaceCursor, SurfaceCameraHistory, SurfaceScoreStyle } from './surfaceTypes.ts'
-import type { SurfaceUniformBase } from './surfaceUniforms.ts'
+import { SURFACE_UNIFORMS_LAYOUT } from './wgslLayouts.generated.ts'
 import type { SurfaceState } from './surfaceState.ts'
 
 type FrameDimensions = ReturnType<SurfaceFrameLoop['configureFrame']>
@@ -44,39 +44,6 @@ export class SurfaceFrameLoop {
   private animationFrame = 0
   private rendering = false
   private readonly heroStartedAt = performance.now()
-  private readonly uniformScratch: SurfaceUniformBase = {
-    anchors: [],
-    cutoff: 0,
-    contrast: 0,
-    topRange: 0,
-    emission: 0,
-    contextFloor: 0,
-    contextOpacity: 0,
-    minimumScore: 0,
-    highlightOpacity: 0,
-    morph: 0,
-    relief: 0,
-    bestScore: 0,
-    scoreMipCount: scoreMipCount,
-    landContourInterval: 0,
-    depthContourInterval: 0,
-    contourOpacity: 0,
-    hdr: false,
-    autoPalette: false,
-    showGrid: false,
-    preservePeaks: false,
-    showImagery: false,
-    terrainReady: false,
-    nativeDepth: false,
-    earthReady: false,
-    earthTilesReady: 0,
-    poleHeights: [0, 0],
-    meshRelief: 0,
-    lonShift: 0,
-    sunDirection: [0, 0, 0],
-    eyePos: [0, 0, 0],
-  }
-
   constructor(private readonly state: SurfaceState) {}
 
   setHeroBodies(bodies: SolarBodies) {
@@ -229,14 +196,12 @@ export class SurfaceFrameLoop {
     if (size.resized) redraw = annotations = display = true
     const hdr = this.state.options.hdr
     const camera = this.state.view.camera()
-    const style = this.state.style
     const view = this.updateFrameView(camera, hero, redraw)
     const clientHeight = Math.max(1, this.state.canvas.clientHeight)
     const { sceneFrame, solar } = view
     const renderEarth = sceneFrame && solar ? solar.drawEarth(sceneFrame, clientHeight) : true
-    if (this.needsEarthCoverage()) annotations = true
     const resolution = this.planResolution(size, view, redraw)
-    const earth = this.planEarthGeometry(sceneFrame, solar, clientHeight)
+    const earth = this.planEarthGeometry(view, clientHeight)
     const interaction = this.planInteraction(hero, view, resolution)
     if (this.needsFrameAnnotations(redraw, resolution, interaction)) annotations = true
     const { earthMorph } = earth
@@ -249,7 +214,7 @@ export class SurfaceFrameLoop {
     const { peakLoupeAnimating, peakCmChanged } = this.state.loupe.updatePeakLoupe(view.frameTime)
     if (peakCmChanged) redraw = display = true
     const tileFade = view.flying && solar ? solar.camera.flightTileFade(view.frameTime) : 1
-    const surfaceUniformBase = this.surfaceUniformBase(view, earth, style, hdr, tileFade)
+    this.writeEarthUniforms(view, earth, this.state.style, hdr, tileFade)
     return {
       hero,
       hdr,
@@ -268,7 +233,6 @@ export class SurfaceFrameLoop {
       peakLoupeAnimating,
       peakCmChanged,
       tileFade,
-      surfaceUniformBase,
       drawSystemOrbits: Boolean(sceneFrame && this.state.solarFocus === 'system'),
       redraw,
       annotations,
@@ -276,15 +240,11 @@ export class SurfaceFrameLoop {
     }
   }
 
-  private needsEarthCoverage() {
-    return this.state.options.dataBoundary && this.state.solarFocus === 'earth' && !this.state.post.hasCurrentCoverage
-  }
-
   private needsFrameAnnotations(redraw: boolean, resolution: FrameResolution, interaction: FrameInteraction) {
-    const { skipAnnotations, hasSelectedMarker, hover, earthBoundary } = interaction
+    const { skipAnnotations, hasSelectedMarker, hover } = interaction
     if (skipAnnotations) return false
     if (redraw && !this.state.post.hasAnnotations(resolution.useLowRes)) return true
-    return this.state.annotationsStale && Boolean(hasSelectedMarker || hover || earthBoundary)
+    return this.state.annotationsStale && Boolean(hasSelectedMarker || hover)
   }
 
   private canEncodeHeroBackdrop(hero: HeroStage | undefined, view: FrameView, resolution: FrameResolution) {
@@ -389,7 +349,8 @@ export class SurfaceFrameLoop {
     return { dragging, activeSettlePass, useLowRes, tile, renderWidth, renderHeight, renderRatio }
   }
 
-  private planEarthGeometry(sceneFrame: SolarFrame | undefined, solar: SolarScene | undefined, clientHeight: number) {
+  private planEarthGeometry({ sceneFrame, solar, camera }: FrameView, clientHeight: number) {
+    const earthEye = sceneFrame && solar ? solar.earthEye(sceneFrame) : cameraBasis(camera).eye
     const o = this.state.options
     const earthMorph = ease(o.morph)
     // Smoothly taper 3D mesh relief to zero before the small-planet analytical switch so
@@ -403,13 +364,12 @@ export class SurfaceFrameLoop {
       sceneFrame && solar && earthMorph >= 0.999 && solar.isSmallBody(sceneFrame, 'earth', clientHeight),
     )
     const marsSmall = Boolean(sceneFrame && solar && solar.isSmallBody(sceneFrame, 'mars', clientHeight))
-    return { earthMorph, activeMeshRelief, earthSmall, marsSmall }
+    return { earthEye, earthMorph, activeMeshRelief, earthSmall, marsSmall }
   }
 
   private planInteraction(hero: HeroStage | undefined, view: FrameView, resolution: FrameResolution) {
     const { flying } = view
     const { dragging, activeSettlePass } = resolution
-    const o = this.state.options
     const cursor =
       !hero &&
       this.state.cursor &&
@@ -417,12 +377,11 @@ export class SurfaceFrameLoop {
         ? this.state.cursor
         : null
     const hover = this.pickFrameHover(cursor, dragging, flying)
-    const earthBoundary = !hero && o.dataBoundary && this.state.solarFocus === 'earth'
     const hasSelectedMarker =
       !hero && Boolean(this.state.selected || this.state.sourcePoints.moon || this.state.sourcePoints.mars)
     const skipAnnotations =
-      Boolean(hero) || activeSettlePass > 0 || ((flying || dragging) && !hasSelectedMarker && !hover && !o.dataBoundary)
-    return { cursor, hover, earthBoundary, hasSelectedMarker, skipAnnotations }
+      Boolean(hero) || activeSettlePass > 0 || ((flying || dragging) && !hasSelectedMarker && !hover)
+    return { cursor, hover, hasSelectedMarker, skipAnnotations }
   }
 
   private pickFrameHover(cursor: SurfaceCursor, dragging: boolean, flying: boolean) {
@@ -472,50 +431,48 @@ export class SurfaceFrameLoop {
     )
   }
 
-  private surfaceUniformBase(
+  private writeEarthUniforms(
     view: FrameView,
     earth: RenderFrameEarth,
     s: SurfaceScoreStyle,
     hdr: boolean,
     tileFade: number,
-  ): SurfaceUniformBase {
-    const { camera, sceneFrame, solar } = view
-    const { earthMorph, activeMeshRelief } = earth
-    const o = this.state.options
-    const peakLonShift = this.state.loupe.longitudeShift
-    const earthSun = sceneFrame && solar ? solar.sunlight('earth') : this.state.sun.direction
-    const earthEye = sceneFrame && solar ? solar.earthEye(sceneFrame) : cameraBasis(camera).eye
-    const uniform = this.uniformScratch
-    uniform.anchors = s.anchors
-    uniform.cutoff = s.cutoff
-    uniform.contrast = s.contrast
-    uniform.topRange = s.topRange
-    uniform.emission = o.emission * s.emissionScale
-    uniform.contextFloor = o.contextFloor
-    uniform.contextOpacity = o.contextOpacity
-    uniform.minimumScore = o.minimumScore
-    uniform.highlightOpacity = o.opacity
-    uniform.morph = earthMorph
-    uniform.relief = o.relief
-    uniform.bestScore = s.best
-    uniform.landContourInterval = o.contourInterval
-    uniform.depthContourInterval = o.depthInterval
-    uniform.contourOpacity = o.contourOpacity
-    uniform.hdr = hdr
-    uniform.autoPalette = s.kind === 'auto'
-    uniform.showGrid = o.grid
-    uniform.preservePeaks = o.peaks
-    uniform.showImagery = o.imagery
-    uniform.terrainReady = this.state.terrainGpuReady
-    uniform.nativeDepth = Boolean(sceneFrame)
-    uniform.earthReady = this.state.earthReady
-    uniform.earthTilesReady = this.state.earthTiles?.ready ? tileFade : 0
-    uniform.poleHeights = this.state.poleHeights
-    uniform.meshRelief = activeMeshRelief
-    uniform.lonShift = peakLonShift
-    uniform.sunDirection = earthSun
-    uniform.eyePos = earthEye
-    return uniform
+  ) {
+    const { sceneFrame, solar } = view
+    const { earthEye, earthMorph, activeMeshRelief } = earth
+    const { options: o, uniformValues: out, poleHeights } = this.state
+    const { offsets } = SURFACE_UNIFORMS_LAYOUT
+    out.set(s.anchors, offsets.anchors)
+    out[offsets.cutoff] = s.cutoff
+    out[offsets.contrast] = s.contrast
+    out[offsets.topRange] = s.topRange
+    out[offsets.emission] = o.emission * s.emissionScale
+    out[offsets.contextFloor] = o.contextFloor
+    out[offsets.contextOpacity] = o.contextOpacity
+    out[offsets.minimumScore] = o.minimumScore
+    out[offsets.highlightOpacity] = o.opacity
+    out[offsets.morph] = earthMorph
+    out[offsets.relief] = o.relief
+    out[offsets.bestScore] = s.best
+    out[offsets.scoreMipCount] = scoreMipCount
+    out[offsets.landContourInterval] = o.contourInterval
+    out[offsets.depthContourInterval] = o.depthInterval
+    out[offsets.contourOpacity] = o.contourOpacity
+    out[offsets.hdr] = Number(hdr)
+    out[offsets.autoPalette] = Number(s.kind === 'auto')
+    out[offsets.showGrid] = Number(o.grid)
+    out[offsets.preservePeaks] = Number(o.peaks)
+    out[offsets.showImagery] = Number(o.imagery)
+    out[offsets.terrainReady] = Number(this.state.terrainGpuReady)
+    out[offsets.nativeDepth] = Number(Boolean(sceneFrame))
+    out[offsets.earthReady] = Number(this.state.earthReady)
+    out[offsets.earthTilesReady] = this.state.earthTiles?.ready ? tileFade : 0
+    out[offsets.southPoleHeight] = poleHeights[0]
+    out[offsets.northPoleHeight] = poleHeights[1]
+    out[offsets.meshRelief] = activeMeshRelief
+    out[offsets.lonShift] = this.state.loupe.longitudeShift
+    out.set(sceneFrame && solar ? solar.sunlight('earth') : this.state.sun.direction, offsets.sunDirection)
+    out.set(earthEye, offsets.eyePos)
   }
 
   private recordFrameCamera(frame: RenderFrame) {
@@ -562,6 +519,7 @@ export class SurfaceFrameLoop {
   private completeFrame(frame: RenderFrame) {
     const canvas = this.state.canvas
     const { peakLoupeAnimating, peakCmChanged } = frame
+    this.completeSolarFrame(frame)
     if (peakLoupeAnimating && this.state.phase === 'live' && !this.state.heroPaused && !document.hidden) {
       if (peakCmChanged) this.invalidate(false)
       else this.invalidateOverlay()
@@ -571,5 +529,21 @@ export class SurfaceFrameLoop {
       for (const resolve of this.frameWaiters) resolve()
       this.frameWaiters.clear()
     }
+  }
+
+  private completeSolarFrame({ view: { solar }, renderEarth, redraw, hero }: RenderFrame) {
+    if (!redraw || !solar) return
+    const { solarFocus, options, earthReady, terrain, computed } = this.state
+    const needsSolarTerrain = Boolean(hero) || solarFocus === 'moon' || solarFocus === 'mars'
+    const settled =
+      renderEarth &&
+      (!options.imagery || earthReady) &&
+      terrain &&
+      solar.skySettled &&
+      (!needsSolarTerrain || solar.terrainReady) &&
+      (!hero || Boolean(computed))
+    this.state.display.writeFrameSource(Boolean(settled))
+    // Defer planetary uploads until Earth's first settled frame has been submitted.
+    if (settled && !solar.terrainReady) solar.loadTerrain()
   }
 }

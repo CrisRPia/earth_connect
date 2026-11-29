@@ -24,7 +24,6 @@ export type PlanetTerrainDrawArgs = {
 export type PlanetTerrainAnnotationArgs = {
   matrix: Float32Array
   reliefFade?: number
-  includeCoverage?: boolean
   width?: number
   height?: number
   isSmall?: boolean

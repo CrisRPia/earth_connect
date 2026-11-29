@@ -115,15 +115,3 @@ struct BodyAnnotation {
   let hit = evalBodyRay(input, sampleIdx);
   return BodyAnnotation(vec4f(0., 0., -1., 0.), hit.depth, hit.mask);
 }
-
-struct BodyAnnotationCoverage {
-  @location(0) geo: vec4f,
-  @location(1) coverage: vec2f,
-  @builtin(frag_depth) depth: f32,
-  @builtin(sample_mask) mask: u32,
-}
-
-@fragment fn bodyAnnotationCoverageFragment(input: Quad, @builtin(sample_index) sampleIdx: u32) -> BodyAnnotationCoverage {
-  let hit = evalBodyRay(input, sampleIdx);
-  return BodyAnnotationCoverage(vec4f(0., 0., -1., 0.), vec2f(0., 0.), hit.depth, hit.mask);
-}

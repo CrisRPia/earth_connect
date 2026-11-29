@@ -184,6 +184,26 @@ async function rasterizeDualTextCanvas(spec: DualCanvasSpec) {
   }
 }
 
+function pushCandidate(columns: CandidateColumns, x: number, y: number, weight: number) {
+  columns.x.push(x)
+  columns.y.push(y)
+  columns.weight.push(weight)
+}
+
+function createParticleWriter(home: Float32Array, state: Float32Array, stateStride: number) {
+  return (index: number, x: number, y: number, size: number, seed: number, kind: 0 | 1) => {
+    const homeOffset = index * 8
+    home[homeOffset] = x
+    home[homeOffset + 1] = y
+    home[homeOffset + 2] = size
+    home[homeOffset + 3] = seed
+    home[homeOffset + 7] = kind
+    const stateOffset = index * stateStride
+    state[stateOffset] = x
+    state[stateOffset + 1] = y
+  }
+}
+
 async function buildDustAssets(): Promise<TitleDustAssets> {
   const supersample = 2
   const glyphs = EARTH_CONNECT_WORDMARK.join('')
@@ -270,20 +290,12 @@ async function buildDustAssets(): Promise<TitleDustAssets> {
     },
   }
 
+  const writeParticle = createParticleWriter(dustHomeData, dustInitState, 8)
   let outIdx = 0
   const emitParticle = (vx: number, vy: number, coverage: number, kind: 0 | 1) => {
-    const hOff = outIdx * 8
-    writeStardustColor(dustHomeData, hOff + 4, vx, vy, coverage, shading)
-    dustHomeData[hOff] = vx
-    dustHomeData[hOff + 1] = vy
-    dustHomeData[hOff + 2] = kind === 0 ? 0.58 + rand() * 0.18 : 0.56 + rand() * 0.22
-    dustHomeData[hOff + 3] = rand()
-    dustHomeData[hOff + 7] = kind
-
-    const sOff = outIdx * 8
-    dustInitState[sOff] = vx
-    dustInitState[sOff + 1] = vy
-    outIdx++
+    writeStardustColor(dustHomeData, outIdx * 8 + 4, vx, vy, coverage, shading)
+    const size = kind === 0 ? 0.58 + rand() * 0.18 : 0.56 + rand() * 0.22
+    writeParticle(outIdx++, vx, vy, size, rand(), kind)
   }
 
   for (let i = 0; i < oPickedCount; i++) {
@@ -316,19 +328,13 @@ function collectTitleCandidates(
       const sA = strokePixels[pIdx + 3]
       const fA = fillPixels[pIdx + 3]
       if (sA >= 160) {
-        coreOutlineCand.x.push(x)
-        coreOutlineCand.y.push(y)
-        coreOutlineCand.weight.push(Math.min(1, sA / 235))
+        pushCandidate(coreOutlineCand, x, y, Math.min(1, sA / 235))
       } else if (sA > 78) {
-        edgeOutlineCand.x.push(x)
-        edgeOutlineCand.y.push(y)
-        edgeOutlineCand.weight.push((sA - 60) / 195)
+        pushCandidate(edgeOutlineCand, x, y, (sA - 60) / 195)
       } else if (fA > 150) {
         const sd = sampleBilinear(signedDist, FIELD_W, FIELD_H, ex, ey)
         if (sd < -0.35 && sd > -3.1) {
-          bevelCand.x.push(x)
-          bevelCand.y.push(y)
-          bevelCand.weight.push(Math.exp(sd / 1.9))
+          pushCandidate(bevelCand, x, y, Math.exp(sd / 1.9))
         }
       }
     }
@@ -401,13 +407,9 @@ function collectCtaCandidates(texW: number, texH: number, strokePixels: Uint8Cla
     for (let x = 0; x < texW; x++) {
       const sA = strokePixels[(y * texW + x) * 4 + 3]
       if (sA >= 155) {
-        coreCand.x.push(x)
-        coreCand.y.push(y)
-        coreCand.weight.push(Math.min(1, sA / 235))
+        pushCandidate(coreCand, x, y, Math.min(1, sA / 235))
       } else if (sA > 72) {
-        edgeCand.x.push(x)
-        edgeCand.y.push(y)
-        edgeCand.weight.push((sA - 55) / 195)
+        pushCandidate(edgeCand, x, y, (sA - 55) / 195)
       }
     }
   }
@@ -446,6 +448,7 @@ function fillCtaLetterParticles(
     },
   }
 
+  const writeParticle = createParticleWriter(dustHomeData, dustInitState, CTA_STATE_FLOATS)
   let minY = Infinity
   let maxY = -Infinity
   for (let i = 0; i < pickedCount; i++) {
@@ -455,17 +458,8 @@ function fillCtaLetterParticles(
     if (vy < minY) minY = vy
     if (vy > maxY) maxY = vy
 
-    const hOff = i * 8
-    writeStardustColor(dustHomeData, hOff + 4, vx, vy, cov, shading)
-    dustHomeData[hOff] = vx
-    dustHomeData[hOff + 1] = vy
-    dustHomeData[hOff + 2] = 0.46 + rand() * 0.14
-    dustHomeData[hOff + 3] = rand()
-    dustHomeData[hOff + 7] = 0
-
-    const sOff = i * CTA_STATE_FLOATS
-    dustInitState[sOff] = vx
-    dustInitState[sOff + 1] = vy
+    writeStardustColor(dustHomeData, i * 8 + 4, vx, vy, cov, shading)
+    writeParticle(i, vx, vy, 0.46 + rand() * 0.14, rand(), 0)
   }
   return { minY, maxY }
 }
@@ -487,6 +481,7 @@ function fillCtaStreamParticles(
   }
   const srcPool = lowerPool.length >= streamCount ? lowerPool : null
 
+  const writeParticle = createParticleWriter(dustHomeData, dustInitState, CTA_STATE_FLOATS)
   for (let m = 0; m < streamCount; m++) {
     const srcIdx = srcPool
       ? srcPool[Math.floor((m / streamCount) * srcPool.length)]
@@ -497,42 +492,25 @@ function fillCtaStreamParticles(
     const age = (m + rand()) / streamCount
 
     const idx = letterCount + m
+    writeParticle(idx, vx, vy, 0.34 + rand() * 0.16, seed, 1)
     const hOff = idx * 8
-    dustHomeData[hOff] = vx
-    dustHomeData[hOff + 1] = vy
-    dustHomeData[hOff + 2] = 0.34 + rand() * 0.16
-    dustHomeData[hOff + 3] = seed
     dustHomeData[hOff + 4] = 0.92
     dustHomeData[hOff + 5] = 0.86
     dustHomeData[hOff + 6] = 0.74
-    dustHomeData[hOff + 7] = 1
-
-    const sOff = idx * CTA_STATE_FLOATS
-    dustInitState[sOff] = vx
-    dustInitState[sOff + 1] = vy
-    dustInitState[sOff + 4] = age
+    dustInitState[idx * CTA_STATE_FLOATS + 4] = age
   }
 }
 
-let cachedTitleDustAssets: Promise<TitleDustAssets> | undefined
-let cachedCtaDustAssets: Promise<TitleDustAssets> | undefined
-
-export function getTitleDustAssets(): Promise<TitleDustAssets> {
-  if (!cachedTitleDustAssets) {
-    cachedTitleDustAssets = buildDustAssets().catch(err => {
-      cachedTitleDustAssets = undefined
+function cacheDustAssets(build: () => Promise<TitleDustAssets>) {
+  let cached: Promise<TitleDustAssets> | undefined
+  return () => {
+    cached ??= build().catch(err => {
+      cached = undefined
       throw err
     })
+    return cached
   }
-  return cachedTitleDustAssets
 }
 
-export function getCtaDustAssets(): Promise<TitleDustAssets> {
-  if (!cachedCtaDustAssets) {
-    cachedCtaDustAssets = buildCtaDustAssets().catch(err => {
-      cachedCtaDustAssets = undefined
-      throw err
-    })
-  }
-  return cachedCtaDustAssets
-}
+export const getTitleDustAssets = cacheDustAssets(buildDustAssets)
+export const getCtaDustAssets = cacheDustAssets(buildCtaDustAssets)

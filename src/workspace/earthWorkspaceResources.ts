@@ -1,12 +1,12 @@
 import { settleBestEffort } from '../bestEffort.ts'
+import { raceAbort } from '../earth-score/abort.ts'
 import { loadEarthScore, type EarthScore, type EarthScoreOptions } from '../earth-score/index.ts'
+import { canonicalPoint } from '../earth-score/planetaryCoordinates.ts'
 import { samplePoint } from '../earthIndexApi.ts'
-import { raceAbort } from '../shader-test/gpu.ts'
 import { createSurfaceDevicePool } from '../shader-test/surface-device.ts'
 import type { TerrainPackFormat } from '../shader-test/terrain.ts'
 import { loadPreparedTerrain, type PreparedTerrain } from '../shader-test/terrain-loader.ts'
 import {
-  canonicalPoint,
   coordinatesValid,
   createPlanetaryPointCache,
   pointKey,

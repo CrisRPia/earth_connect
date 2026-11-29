@@ -2,6 +2,7 @@ import { strict as assert } from 'node:assert'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { gunzipSync, zstdDecompressSync } from 'node:zlib'
+import { createMesh } from '../src/shader-test/geometry.ts'
 import { decodeTerrain, decodeTerrainEct2Payload } from '../src/shader-test/terrain.ts'
 import { buildPlanetTerrain, type TerrainBody } from '../src/workspace/planetTerrainMesh.ts'
 import { bodyRadius } from '../src/workspace/solarSystem.ts'
@@ -36,12 +37,14 @@ test('the LOLA overview joins the antimeridian and closes the poles', () => {
   assert.deepEqual(moon.positionAt(0, Math.PI / 2), moon.positionAt(2, Math.PI / 2))
 })
 
-test('the mesh and coordinates use the solar scene radius and displayed relief', () => {
+test('planet picking shares Earth grid topology and uses each body’s radius and relief', () => {
+  const { indices } = createMesh()
   for (const [body, exaggeration] of [
     ['moon', 2.2],
     ['mars', 3.0],
   ] as const) {
     const mesh = sceneTerrain(body)
+    assert.equal(mesh.indices, indices)
     assert.equal(mesh.radius, bodyRadius(body))
     const atPrimeMeridian = mesh.positionAt(0, 0)
     const expectedRadius = mesh.radius + (mesh.elevationAt(0, 0) * exaggeration) / 1000

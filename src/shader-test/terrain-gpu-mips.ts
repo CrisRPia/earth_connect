@@ -1,4 +1,4 @@
-import { joinWgsl, writeTextureChunkedAsync } from './gpu.ts'
+import { createDeviceCache, joinWgsl, writeTextureChunkedAsync } from './gpu.ts'
 import fullscreenWgsl from './shaders/fullscreen.wgsl?raw'
 import terrainMipsWgsl from './shaders/terrain-mips.wgsl?raw'
 import type { Terrain } from './terrain.ts'
@@ -18,44 +18,37 @@ type MipChainPipelines = {
   closePoles: GPURenderPipeline
 }
 
-const pipelineCache = new WeakMap<GPUDevice, TerrainMipPipelines>()
-
-function getTerrainMipPipelines(device: GPUDevice): TerrainMipPipelines {
-  let cached = pipelineCache.get(device)
-  if (!cached) {
-    const module = device.createShaderModule({ label: 'Numeric terrain mipmap generator', code: terrainMipShader })
-    const makeRender = (label: string, entryPoint: string, format: GPUTextureFormat) =>
-      device.createRenderPipeline({
-        label,
+const getTerrainMipPipelines = createDeviceCache<TerrainMipPipelines>(device => {
+  const module = device.createShaderModule({ label: 'Numeric terrain mipmap generator', code: terrainMipShader })
+  const makeRender = (label: string, entryPoint: string, format: GPUTextureFormat) =>
+    device.createRenderPipeline({
+      label,
+      layout: 'auto',
+      vertex: { module, entryPoint: 'screenVertex' },
+      fragment: { module, entryPoint, targets: [{ format }] },
+    })
+  return {
+    unpackRg32: makeRender('Unpack terrain rg32float', 'unpackRg32Float', 'rg32float'),
+    rg32float: {
+      downsample: makeRender('Downsample terrain rg32float', 'downsampleRg32Float', 'rg32float'),
+      reducePoles: device.createComputePipeline({
+        label: 'Reduce terrain poles rg32float',
         layout: 'auto',
-        vertex: { module, entryPoint: 'screenVertex' },
-        fragment: { module, entryPoint, targets: [{ format }] },
-      })
-    cached = {
-      unpackRg32: makeRender('Unpack terrain rg32float', 'unpackRg32Float', 'rg32float'),
-      rg32float: {
-        downsample: makeRender('Downsample terrain rg32float', 'downsampleRg32Float', 'rg32float'),
-        reducePoles: device.createComputePipeline({
-          label: 'Reduce terrain poles rg32float',
-          layout: 'auto',
-          compute: { module, entryPoint: 'reducePolesRg32Float' },
-        }),
-        closePoles: makeRender('Close terrain poles rg32float', 'closePoleRow', 'rg32float'),
-      },
-      rg8unorm: {
-        downsample: makeRender('Downsample terrain rg8unorm', 'downsampleRg8Unorm', 'rg8unorm'),
-        reducePoles: device.createComputePipeline({
-          label: 'Reduce terrain poles rg8unorm',
-          layout: 'auto',
-          compute: { module, entryPoint: 'reducePolesRg8Unorm' },
-        }),
-        closePoles: makeRender('Close terrain poles rg8unorm', 'closePoleRow', 'rg8unorm'),
-      },
-    }
-    pipelineCache.set(device, cached)
+        compute: { module, entryPoint: 'reducePolesRg32Float' },
+      }),
+      closePoles: makeRender('Close terrain poles rg32float', 'closePoleRow', 'rg32float'),
+    },
+    rg8unorm: {
+      downsample: makeRender('Downsample terrain rg8unorm', 'downsampleRg8Unorm', 'rg8unorm'),
+      reducePoles: device.createComputePipeline({
+        label: 'Reduce terrain poles rg8unorm',
+        layout: 'auto',
+        compute: { module, entryPoint: 'reducePolesRg8Unorm' },
+      }),
+      closePoles: makeRender('Close terrain poles rg8unorm', 'closePoleRow', 'rg8unorm'),
+    },
   }
-  return cached
-}
+})
 
 function poleAverages(terrain: Terrain): {
   northElev: number

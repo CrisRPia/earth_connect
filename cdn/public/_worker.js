@@ -27,9 +27,7 @@ function parseQueryRange(param) {
   if (!match) return 'invalid'
   const offset = Number(match[1])
   const length = Number(match[2])
-  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || length <= 0 || length > 4 * 1024 * 1024) {
-    return 'invalid'
-  }
+  if (!Number.isSafeInteger(offset) || !(length > 0 && length <= maxCacheableChunkBytes)) return 'invalid'
   return { offset, length }
 }
 
@@ -58,8 +56,8 @@ function sendObject(request, headers, body) {
   return new Response(request.method === 'HEAD' ? null : body, { headers })
 }
 
-function ecv3Headers(object, cacheControl, length = object.size) {
-  return new Headers({
+function ecv3Headers(object, cacheControl, length = object.size, offset) {
+  const headers = new Headers({
     ...cors,
     'Content-Type': 'application/octet-stream',
     ETag: object.httpEtag,
@@ -67,6 +65,8 @@ function ecv3Headers(object, cacheControl, length = object.size) {
     'Content-Length': String(length),
     'Cache-Control': cacheControl,
   })
+  if (offset !== undefined) headers.set('Content-Range', `bytes ${offset}-${offset + length - 1}/${object.size}`)
+  return headers
 }
 
 function unsatisfiableRange(request, size) {
@@ -86,9 +86,7 @@ async function handleEcv3Head(request, bucket, key, cacheControl, range, viaQuer
   if (offset >= head.size) return unsatisfiableRange(request, head.size)
   const available = head.size - offset
   const length = Math.min(range.length ?? available, available)
-  const headers = ecv3Headers(head, cacheControl, length)
-  headers.set('Content-Range', `bytes ${offset}-${offset + length - 1}/${head.size}`)
-  return ecv3RangeResponse(null, headers, viaQuery)
+  return ecv3RangeResponse(null, ecv3Headers(head, cacheControl, length, offset), viaQuery)
 }
 
 function ecv3RangeCacheKey(url, { offset, length }) {
@@ -126,8 +124,7 @@ async function handleEcv3Range(request, bucket, key, context, { range, viaQuery,
     if (object.body) context.waitUntil(object.body.cancel().catch(() => {}))
     return unsatisfiableRange(request, object.size)
   }
-  const headers = ecv3Headers(object, cacheControl, length)
-  headers.set('Content-Range', `bytes ${offset}-${offset + length - 1}/${object.size}`)
+  const headers = ecv3Headers(object, cacheControl, length, offset)
   if (!cacheKey) return ecv3RangeResponse(object.body, headers, viaQuery)
 
   const [clientStream, cacheStream] = object.body.tee()

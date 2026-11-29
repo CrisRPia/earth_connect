@@ -39,7 +39,7 @@ export class SurfaceView {
     if (options.imagery && !this.state.earthImageRequested) this.state.resources.requestEarthImage()
     if (['colorMode', 'base', 'focus', 'topRange', 'emphasis'].some(key => keys.includes(key as keyof Options)))
       this.state.style = resolveScoreStyle(this.state.distribution, this.state.options, this.state.style)
-    const surface = keys.some(key => !['exposure', 'bloom', 'dataBoundary'].includes(key))
+    const surface = keys.some(key => !['exposure', 'bloom'].includes(key))
     if (surface) {
       this.state.heroBackdrop = null
       this.state.frameLoop.invalidate(keys.some(key => ['morph', 'relief', 'peaks'].includes(key)))

@@ -1,3 +1,5 @@
+import { canonicalPoint } from './planetaryCoordinates.ts'
+
 // Numeric projection of the planetary SamplePoint catalogue. Keep this
 // structural type independent of the transport so the standalone scorer can
 // receive the same decoded measurements as the workspace.
@@ -389,9 +391,7 @@ function normalizedPoint(sample: PlanetaryShaderSample) {
   if (!(Math.abs(sample.latitude) <= 90 && Math.abs(sample.longitude) <= 180)) {
     throw new Error('Planetary coordinates must be finite and within ±90° latitude and ±180° longitude.')
   }
-  const latitude = Math.fround(sample.latitude) || 0
-  const lon = Math.fround(sample.longitude) || 0
-  const longitude = Math.abs(latitude) === 90 ? 0 : lon === 180 ? -180 : lon
+  const { latitude, longitude } = canonicalPoint(sample)
   const schema = bodies[sample.body]
   const values = schema.fields.map(({ id, units }) => {
     const measurement = sample.measurements.find(

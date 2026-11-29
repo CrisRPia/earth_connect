@@ -18,11 +18,8 @@ export type RenderBank = {
   depth: TextureTarget
   geographyView: GPUTextureView
   annotations?: { geography: TextureTarget; depth: TextureTarget }
-  coverage?: { stable: TextureTarget; msaa: TextureTarget }
-  boundCoverageView: GPUTextureView
   backdrop?: TextureTarget & { group: GPUBindGroup }
   backdropValid: boolean
-  coverageValid: boolean
   annotationsValid: boolean
   annotationsUpdated: boolean
   bloomValid: boolean
@@ -59,7 +56,6 @@ type LoupeTargets = {
 }
 
 export class PostTargets {
-  readonly emptyCoverage: TextureTarget
   readonly emptyOrbitMsaa: TextureTarget
   private readonly emptyGeographyMsaa: TextureTarget
   private readonly sampler: GPUSampler
@@ -73,7 +69,6 @@ export class PostTargets {
     private readonly uniforms: PostUniforms,
   ) {
     this.sampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear' })
-    this.emptyCoverage = this.placeholder('Unused coverage binding', 'rg8unorm', 1)
     this.emptyOrbitMsaa = this.placeholder('Unused 4x MSAA orbit binding', 'rgba16float', 4)
     this.emptyGeographyMsaa = this.placeholder('Unused 4x MSAA geography binding', 'rgba16float', 4)
   }
@@ -166,7 +161,6 @@ export class PostTargets {
     const multisample = this.target(`${label} 4x MSAA HDR scene`, width, height, 'rgba16float', 4, true)
     const depth = this.target(`${label} 4x MSAA surface depth`, width, height, this.depthFormat, 4, this.reverseDepth)
     const geographyView = this.emptyGeographyMsaa.view
-    const coverageView = this.emptyCoverage.view
     const scale = Math.min(0.5, 1024 / Math.max(width, height))
     const bloomWidth = Math.max(1, Math.ceil(width * scale))
     const bloomHeight = Math.max(1, Math.ceil(height * scale))
@@ -180,9 +174,7 @@ export class PostTargets {
       multisample,
       depth,
       geographyView,
-      boundCoverageView: coverageView,
       backdropValid: false,
-      coverageValid: false,
       annotationsValid: false,
       annotationsUpdated: false,
       bloomValid: false,
@@ -190,7 +182,7 @@ export class PostTargets {
       lastOrbitView: null,
       bloom: [bloom0, bloom1],
       bloomBlurGroups: [this.bloomBinding(pipelines, bloom0.view, 1), this.bloomBinding(pipelines, bloom1.view, 2)],
-      baseSource: this.sceneBindings(pipelines, scene.view, bloom0.view, coverageView),
+      baseSource: this.sceneBindings(pipelines, scene.view, bloom0.view),
       presentationGroup: this.presentationBinding(pipelines, displayView, geographyView, multisample.view, bloom0.view),
     }
   }
@@ -206,12 +198,7 @@ export class PostTargets {
     })
   }
 
-  private compositionBinding(
-    pipelines: PostPipelines,
-    sourceView: GPUTextureView,
-    bloomView: GPUTextureView,
-    coverageView: GPUTextureView,
-  ) {
+  private compositionBinding(pipelines: PostPipelines, sourceView: GPUTextureView, bloomView: GPUTextureView) {
     return this.device.createBindGroup({
       layout: pipelines.composition.getBindGroupLayout(0),
       entries: [
@@ -219,21 +206,15 @@ export class PostTargets {
         { binding: 1, resource: sourceView },
         { binding: 2, resource: this.sampler },
         { binding: 3, resource: bloomView },
-        { binding: 4, resource: coverageView },
       ],
     })
   }
 
-  private sceneBindings(
-    pipelines: PostPipelines,
-    view: GPUTextureView,
-    bloomView: GPUTextureView,
-    coverageView: GPUTextureView,
-  ): SceneBindings {
+  private sceneBindings(pipelines: PostPipelines, view: GPUTextureView, bloomView: GPUTextureView): SceneBindings {
     return {
       view,
       bloomGroup: this.bloomBinding(pipelines, view, 0),
-      compositionGroup: this.compositionBinding(pipelines, view, bloomView, coverageView),
+      compositionGroup: this.compositionBinding(pipelines, view, bloomView),
     }
   }
 
@@ -275,39 +256,18 @@ export class PostTargets {
     return (bank.annotations = { geography, depth })
   }
 
-  ensureCoverage(bank: RenderBank) {
-    if (bank.coverage) return bank.coverage
-    const { label, width, height } = bank
-    const stable = this.target(`${label} Score coverage`, width, height, 'rg8unorm')
-    const msaa = this.target(`${label} 4x MSAA Score coverage`, width, height, 'rg8unorm', 4, false)
-    return (bank.coverage = { stable, msaa })
-  }
-
-  bindCoverage(pipelines: PostPipelines, bank: RenderBank, view: GPUTextureView) {
-    if (bank.boundCoverageView === view) return
-    const bloom = bank.bloom[0].view
-    const { baseSource, motion, postScene } = bank
-    const baseGroup = this.compositionBinding(pipelines, baseSource.view, bloom, view)
-    const motionGroup = motion && this.compositionBinding(pipelines, motion.view, bloom, view)
-    const postSceneGroup = postScene && this.compositionBinding(pipelines, postScene.view, bloom, view)
-    bank.boundCoverageView = view
-    baseSource.compositionGroup = baseGroup
-    if (motion && motionGroup) motion.compositionGroup = motionGroup
-    if (postScene && postSceneGroup) postScene.compositionGroup = postSceneGroup
-  }
-
   ensureMotion(pipelines: PostPipelines, bank: RenderBank) {
     if (bank.motion) return bank.motion
     const target = this.target(`${bank.label} Motion-filtered HDR scene`, bank.width, bank.height)
     return (bank.motion = {
-      ...this.sceneBindings(pipelines, target.view, bank.bloom[0].view, bank.boundCoverageView),
+      ...this.sceneBindings(pipelines, target.view, bank.bloom[0].view),
       texture: target.texture,
     })
   }
 
   bindPostScene(pipelines: PostPipelines, bank: RenderBank, view: GPUTextureView) {
     if (bank.postScene?.view === view) return bank.postScene
-    return (bank.postScene = this.sceneBindings(pipelines, view, bank.bloom[0].view, bank.boundCoverageView))
+    return (bank.postScene = this.sceneBindings(pipelines, view, bank.bloom[0].view))
   }
 
   ensureBackdrop(bank: RenderBank, pipeline: GPURenderPipeline | undefined) {
@@ -343,8 +303,6 @@ export class PostTargets {
     bank.annotations?.geography.texture.destroy()
     bank.annotations?.depth.texture.destroy()
     bank.backdrop?.texture.destroy()
-    bank.coverage?.stable.texture.destroy()
-    bank.coverage?.msaa.texture.destroy()
     for (const target of bank.bloom) target.texture.destroy()
     bank.motion?.texture.destroy()
   }
@@ -364,7 +322,6 @@ export class PostTargets {
     this.loupe?.multisample.texture.destroy()
     this.loupe?.depth.texture.destroy()
     this.loupe = undefined
-    this.emptyCoverage.texture.destroy()
     this.emptyOrbitMsaa.texture.destroy()
     this.emptyGeographyMsaa.texture.destroy()
   }

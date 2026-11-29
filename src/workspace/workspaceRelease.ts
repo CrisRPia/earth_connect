@@ -1,7 +1,7 @@
 import type { DBSchema, IDBPDatabase } from 'idb'
 import * as v from 'valibot'
 import { settleBestEffort } from '../bestEffort.ts'
-import { raceAbort } from '../shader-test/gpu.ts'
+import { raceAbort } from '../earth-score/abort.ts'
 import { openWorkspaceDatabase } from './openWorkspaceDatabase.ts'
 import { workspaceAssets, type WorkspaceAssets } from './workspaceAssets.ts'
 
@@ -167,6 +167,12 @@ async function pruneCache(db: ReleaseCache, release: Release) {
   }
 }
 
+async function commitRelease(cache: ReleaseCache | undefined, release: Release, exclusive: boolean) {
+  if (!cache || !(await writeCache(cache, 'releases', manifestUrl, release))) return false
+  if (exclusive) await pruneCache(cache, release)
+  return true
+}
+
 async function downloadBytes(asset: Asset, signal: AbortSignal, count: (bytes: number) => void) {
   const lifetime = AbortSignal.any([signal, AbortSignal.timeout(300_000)])
   const response = await fetch(new URL(asset.key, manifestUrl), {
@@ -205,6 +211,14 @@ async function verifyAsset(asset: Asset, bytes: Uint8Array<ArrayBuffer>, signal:
   return new Blob([bytes], { type: asset.contentType })
 }
 
+function worldChunkIndex(release: Release) {
+  const chunks = new Map<string, Asset>()
+  for (const [path, asset] of Object.entries(release.files)) {
+    if (path.startsWith(world) && path !== scorePath) chunks.set(asset.key, asset)
+  }
+  return chunks
+}
+
 async function validateScoreManifest(blob: Blob, worldFiles: ReadonlyMap<string, Asset>) {
   const score = await new Response(blob).json()
   const remaining = new Map(worldFiles)
@@ -227,7 +241,7 @@ async function validateScoreManifest(blob: Blob, worldFiles: ReadonlyMap<string,
 
 function releaseSource(release: Release, lifetime: AbortSignal) {
   const slots = new Map<string, { blob?: Blob; pending?: Promise<Blob>; resolve?: (blob: Blob) => void }>()
-  const worldFiles = new Map<string, Asset>()
+  const worldFiles = worldChunkIndex(release)
   for (const [path, asset] of Object.entries(release.files)) {
     if (ignoredPaths.has(path)) continue
     let resolve!: (blob: Blob) => void
@@ -236,10 +250,7 @@ function releaseSource(release: Release, lifetime: AbortSignal) {
     })
     const slot = { pending, resolve }
     slots.set(path, slot)
-    if (path.startsWith(world) && path !== scorePath) {
-      slots.set(asset.key, slot)
-      worldFiles.set(asset.key, asset)
-    }
+    if (worldFiles.has(asset.key)) slots.set(asset.key, slot)
   }
   const localDevUrlCache = import.meta.env.DEV ? new Map<string, Promise<string | undefined>>() : undefined
   const resolveLocalDevTextureUrl = (path: string, signal: AbortSignal) => {
@@ -306,22 +317,30 @@ type ReleaseOptions = {
   onAssets?: (assets: WorkspaceAssets) => void
 }
 
-type ReleaseEntry = readonly [string, Asset]
+type ReleaseInspection = Awaited<ReturnType<typeof inspectReleaseCache>>
 
-async function readCachedBlobs(db: ReleaseCache | undefined, entries: readonly ReleaseEntry[]) {
-  const found = new Map<string, Blob>()
-  if (!db || !entries.length) return found
-  try {
-    const tx = db.transaction('files')
-    const reads = entries.map(async ([path, asset]) => {
-      const blob = await tx.store.get(asset.sha256)
-      if (blob instanceof Blob && blob.size === asset.bytes) found.set(path, blob)
-    })
-    await Promise.all([...reads, tx.done])
-  } catch {
-    // Keep any blobs that were read before the transaction failed.
+async function inspectReleaseCache(cache: ReleaseCache | undefined, release: Release) {
+  const entries = orderedPaths(release.files).map(path => [path, release.files[path]] as const)
+  const existing = new Map<string, Blob>()
+  if (cache) {
+    try {
+      const tx = cache.transaction('files')
+      await Promise.all([
+        ...entries.map(async ([path, asset]) => {
+          const blob = await tx.store.get(asset.sha256)
+          if (blob instanceof Blob && blob.size === asset.bytes) existing.set(path, blob)
+        }),
+        tx.done,
+      ])
+    } catch {
+      // Keep any blobs that were read before the transaction failed.
+    }
   }
-  return found
+  return { existing, missing: entries.filter(([path]) => !existing.has(path)) }
+}
+
+function publishCached(source: ReturnType<typeof releaseSource>, existing: ReadonlyMap<string, Blob>) {
+  return Promise.all(Array.from(existing, ([path, blob]) => source.publish(path, blob)))
 }
 
 const downloadConcurrency = 8
@@ -343,10 +362,6 @@ function orderedPaths(files: Record<string, Asset>) {
   ].filter(path => Object.hasOwn(files, path))
   const chunks = Object.keys(files).filter(path => !priority.includes(path) && !ignoredPaths.has(path))
   return [...priority, ...chunks]
-}
-
-function releaseEntries(release: Release): ReleaseEntry[] {
-  return orderedPaths(release.files).map(path => [path, release.files[path]])
 }
 
 function stripIgnoredFiles(release: Release): { release: Release; changed: boolean } {
@@ -394,10 +409,6 @@ async function revalidateInBackground(saved: Release) {
     if (response.status === 304 || !response.ok) return
     const next = parseRelease(await response.json(), response.headers.get('ETag'))
     if (sameRelease(next, saved)) return
-    const worldFiles = new Map<string, Asset>()
-    for (const [path, asset] of Object.entries(next.files)) {
-      if (path.startsWith(world) && path !== scorePath) worldFiles.set(asset.key, asset)
-    }
     const update = async (exclusive: boolean) => {
       const cache = await openCache()
       if (!cache) return
@@ -406,10 +417,8 @@ async function revalidateInBackground(saved: Release) {
         const active = await readCache(cache, 'releases', manifestUrl)
         if (!sameRelease(active, saved)) return
 
-        const entries = releaseEntries(next)
-        const existing = await readCachedBlobs(cache, entries)
+        const { existing, missing } = await inspectReleaseCache(cache, next)
         let scoreBlob = existing.get(scorePath)
-        const missing = entries.filter(([path]) => !existing.has(path))
         let cursor = 0
         let persisted = true
         const workers = Array.from({ length: Math.min(4, missing.length) }, async () => {
@@ -429,10 +438,8 @@ async function revalidateInBackground(saved: Release) {
           throw error
         }
         if (!scoreBlob) throw new Error('The Earth scoring release is missing its score manifest.')
-        await validateScoreManifest(scoreBlob, worldFiles)
-        if (persisted && (await writeCache(cache, 'releases', manifestUrl, next)) && exclusive) {
-          await pruneCache(cache, next)
-        }
+        await validateScoreManifest(scoreBlob, worldChunkIndex(next))
+        if (persisted) await commitRelease(cache, next, exclusive)
       } finally {
         cache.close()
       }
@@ -448,28 +455,20 @@ async function revalidateInBackground(saved: Release) {
 }
 
 async function trySavedRelease(
-  cache: ReleaseCache | undefined,
   saved: Release,
+  { existing, missing }: ReleaseInspection,
   signal: AbortSignal,
   progress: (state: DownloadProgress) => void,
   onAssets: ReleaseOptions['onAssets'],
 ) {
   // A complete saved release opens from disk without waiting for revalidation.
-  const entries = releaseEntries(saved)
-  const existing = await readCachedBlobs(cache, entries)
   signal.throwIfAborted()
-  if (existing.size !== entries.length) return undefined
+  if (missing.length) return
   const source = releaseSource(saved, signal)
   onAssets?.(source.assets)
   progress({ downloaded: 0, total: 0, fallback: false })
   try {
-    await Promise.all(
-      entries.map(async ([path]) => {
-        const blob = existing.get(path)
-        if (!blob) throw new Error(`Saved workspace data is missing ${path}.`)
-        await source.publish(path, blob)
-      }),
-    )
+    await publishCached(source, existing)
     signal.throwIfAborted()
     void revalidateInBackground(saved)
     return { assets: source.assets, saved: true, downloadedBytes: 0 }
@@ -500,12 +499,13 @@ type PrepareAssetsOptions = {
   onAssets: ReleaseOptions['onAssets']
   exclusive: boolean
   cachedOnly: boolean
-  reloading: boolean
+  reloading?: boolean
+  inspection?: ReleaseInspection
 }
 
 async function prepareReleaseAssets(
   current: Release,
-  { cache, saved, signal, progress, onAssets, exclusive, cachedOnly, reloading }: PrepareAssetsOptions,
+  { cache, saved, signal, progress, onAssets, exclusive, cachedOnly, reloading, inspection }: PrepareAssetsOptions,
 ) {
   const controller = new AbortController()
   const transfer = AbortSignal.any([signal, controller.signal])
@@ -536,17 +536,9 @@ async function prepareReleaseAssets(
     writes.add(write)
   }
   try {
-    const entries = releaseEntries(current)
-    const existing = reloading ? new Map<string, Blob>() : await readCachedBlobs(cache, entries)
+    const { existing, missing } = inspection ?? (await inspectReleaseCache(reloading ? undefined : cache, current))
     transfer.throwIfAborted()
-    const missing: ReleaseEntry[] = []
-    const publications: Promise<void>[] = []
-    for (const entry of entries) {
-      const blob = existing.get(entry[0])
-      if (blob) publications.push(source.publish(entry[0], blob))
-      else missing.push(entry)
-    }
-    await Promise.all(publications)
+    await publishCached(source, existing)
     transfer.throwIfAborted()
     if (cachedOnly && missing.length)
       throw new Error('The saved Earth data is incomplete. Connect to the internet and retry.')
@@ -588,9 +580,7 @@ async function prepareReleaseAssets(
     await Promise.all(writes)
     transfer.throwIfAborted()
     if (persisted && current !== saved) {
-      persisted = await writeCache(cache, 'releases', manifestUrl, current)
-      // A staged or failed update must leave the previous release intact.
-      if (persisted && cache && exclusive) await pruneCache(cache, current)
+      persisted = await commitRelease(cache, current, exclusive)
     }
     transfer.throwIfAborted()
     return { assets: source.assets, saved: persisted, downloadedBytes: total }
@@ -615,23 +605,28 @@ async function prepareRelease(
     const rawSaved = refresh ? undefined : await readCache(cache, 'releases', manifestUrl)
     const cleanedSaved = rawSaved ? stripIgnoredFiles(rawSaved) : undefined
     const saved = cleanedSaved?.release
+    let inspection: ReleaseInspection | undefined
     if (saved) {
-      if (cleanedSaved.changed && cache && exclusive && (await writeCache(cache, 'releases', manifestUrl, saved))) {
-        await pruneCache(cache, saved)
-      }
-      const ready = await trySavedRelease(cache, saved, signal, progress, onAssets)
+      if (cleanedSaved.changed && exclusive) await commitRelease(cache, saved, exclusive)
+      inspection = await inspectReleaseCache(cache, saved)
+      const ready = await trySavedRelease(saved, inspection, signal, progress, onAssets)
       if (ready) return ready
     }
 
     const { release, fallback } = await fetchCurrentRelease(signal, saved)
     const options = { cache, saved, signal, progress, onAssets, exclusive }
     try {
-      return await prepareReleaseAssets(release, { ...options, cachedOnly: fallback, reloading: !!refresh })
+      return await prepareReleaseAssets(release, {
+        ...options,
+        cachedOnly: fallback,
+        reloading: refresh,
+        inspection: release === saved ? inspection : undefined,
+      })
     } catch (error) {
       signal.throwIfAborted()
       if (!saved || saved === release) throw error
       try {
-        return await prepareReleaseAssets(saved, { ...options, cachedOnly: true, reloading: false })
+        return await prepareReleaseAssets(saved, { ...options, cachedOnly: true })
       } catch {
         signal.throwIfAborted()
         throw error

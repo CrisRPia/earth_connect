@@ -133,7 +133,7 @@ fn finishLinear(s: vec4f, uv: vec2f) -> vec3f {
   if (all(h0 == l0) && all(h1 == l1) && all(h2 == l2) && all(h3 == l3)) { return scene; }
   let hoverAvg = (h0 + h1 + h2 + h3) * .25;
   let hoverCol = finishLinear(hoverAvg, input.uv);
-  let direct = !isMotion && p.showDataBoundary < .5 && p.hasOrbits < .5 && sameRes;
+  let direct = !isMotion && p.hasOrbits < .5 && sameRes;
   if (direct) { return vec4f(hoverCol * scene.a, scene.a); }
   let base = scene.rgb / max(scene.a, .0001);
   let plainCol = finishLinear(plainAvg, input.uv);

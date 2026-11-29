@@ -1,15 +1,6 @@
-import { Bc7TileEncoder } from './bc7-gpu.ts'
-import { HeightToNormalEncoder } from './ecv3.ts'
-import {
-  ECV3_CDN_BASE,
-  ECV3_TILE_MIPS,
-  Ecv3TileCacheBase,
-  uploadEcv3TileLayer,
-  type Ecv3BodyState,
-  type Ecv3TileLoupe,
-} from './ecv3-tile-cache.ts'
+import { ECV3_CDN_BASE, Ecv3TileCacheBase, type Ecv3BodyState, type Ecv3TileLoupe } from './ecv3-tile-cache.ts'
 import { cameraBasis, equalEarthInverse, type Camera } from './geometry.ts'
-import { intersectUnitSphere, VIRTUAL_TILE_SIZE, type TileVec3 } from './virtual-tiles.ts'
+import { intersectUnitSphere, type TileVec3 } from './virtual-tiles.ts'
 
 const EARTH_RADIUS_M = 6_371_008.8
 const EARTH_TILE_PACKS = 512 // 16 latitude bands x 32 longitude blocks (11.25° x 11.25° squares)
@@ -33,12 +24,6 @@ const LEVEL_COUNT = 6 // L0 (32x16) .. L5 (1024x512, ~61 m global land)
 const EARTH_DEM_RELIEF = 2.6
 
 export class EarthTileCache extends Ecv3TileCacheBase<'earth'> {
-  private bc7SrgbEncoder: Bc7TileEncoder | null = null
-  private bc7LinearEncoder: Bc7TileEncoder | null = null
-
-  poolTexture: GPUTexture
-  normalPoolTexture: GPUTexture
-
   constructor(device: GPUDevice) {
     const slotCapacity = device.features.has('texture-compression-bc') ? EARTH_TILE_SLOTS_BC7 : EARTH_TILE_SLOTS_RGBA
     super(device, {
@@ -50,21 +35,15 @@ export class EarthTileCache extends Ecv3TileCacheBase<'earth'> {
       slotCapacity,
       fadeStride: EARTH_TILE_SLOTS_BC7,
       labelPrefix: 'Earth',
+      storage: 'separate',
     })
-    this.poolTexture = device.createTexture({
-      label: 'Earth ECV3 albedo pool placeholder',
-      size: [1, 1, 1],
-      format: 'rgba8unorm-srgb',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    })
-    device.queue.writeTexture({ texture: this.poolTexture }, new Uint8Array([18, 30, 42, 255]), {}, [1, 1, 1])
-    this.normalPoolTexture = device.createTexture({
-      label: 'Earth ECV3 normal pool placeholder',
-      size: [1, 1, 1],
-      format: 'rgba8unorm',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    })
-    device.queue.writeTexture({ texture: this.normalPoolTexture }, new Uint8Array([128, 128, 255, 255]), {}, [1, 1, 1])
+  }
+
+  get normalPoolTexture(): GPUTexture {
+    return this.gpuPool.normalPoolTexture
+  }
+  set normalPoolTexture(texture: GPUTexture) {
+    this.gpuPool.normalPoolTexture = texture
   }
 
   get pageTexture(): GPUTexture {
@@ -104,56 +83,6 @@ export class EarthTileCache extends Ecv3TileCacheBase<'earth'> {
     return state.viewMaxLevel
   }
 
-  protected ensureGpuPool() {
-    if (this.poolAllocated || this.destroyed) return
-    this.poolAllocated = true
-    const device = this.device
-    const oldTextures = [...this.allocatePageTextures(), this.poolTexture, this.normalPoolTexture]
-    const poolUsage = this.useBc7
-      ? GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
-      : GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT
-    this.poolTexture = device.createTexture({
-      label: this.useBc7
-        ? 'Earth ECV3 61m albedo virtual tile cache (BC7)'
-        : 'Earth ECV3 61m albedo virtual tile cache',
-      size: [VIRTUAL_TILE_SIZE, VIRTUAL_TILE_SIZE, this.slotCapacity],
-      mipLevelCount: ECV3_TILE_MIPS,
-      format: this.useBc7 ? 'bc7-rgba-unorm-srgb' : 'rgba8unorm-srgb',
-      usage: poolUsage,
-    })
-    this.normalPoolTexture = device.createTexture({
-      label: this.useBc7
-        ? 'Earth ECV3 60m DEM normal virtual tile cache (BC7)'
-        : 'Earth ECV3 60m DEM normal virtual tile cache',
-      size: [VIRTUAL_TILE_SIZE, VIRTUAL_TILE_SIZE, this.slotCapacity],
-      mipLevelCount: ECV3_TILE_MIPS,
-      format: this.useBc7 ? 'bc7-rgba-unorm' : 'rgba8unorm',
-      usage: poolUsage,
-    })
-    if (this.useBc7) {
-      this.bc7SrgbEncoder = new Bc7TileEncoder(device, VIRTUAL_TILE_SIZE, ECV3_TILE_MIPS, 'rgba8unorm-srgb')
-      this.bc7LinearEncoder = new Bc7TileEncoder(device, VIRTUAL_TILE_SIZE, ECV3_TILE_MIPS, 'rgba8unorm')
-    }
-    this.heightEncoder = new HeightToNormalEncoder(device, VIRTUAL_TILE_SIZE)
-    this.notifyTexturesChanged()
-    this.retireOldTextures(oldTextures)
-  }
-
-  protected uploadAlbedoSlot(slotIndex: number, bitmap: ImageBitmap) {
-    uploadEcv3TileLayer(this.device, this.bc7SrgbEncoder, this.poolTexture, slotIndex, bitmap, {
-      mipLabel: 'Earth ECV3 albedo mipmaps',
-      bc7Label: 'Earth ECV3 albedo BC7 upload',
-    })
-  }
-
-  protected uploadNormalSlot(slotIndex: number, encoder: GPUCommandEncoder, normalSrc: GPUTexture) {
-    uploadEcv3TileLayer(this.device, this.bc7LinearEncoder, this.normalPoolTexture, slotIndex, normalSrc, {
-      mipLabel: 'Earth ECV3 normal mipmaps',
-      bc7Label: 'Earth ECV3 normal BC7 upload',
-      encoder,
-    })
-  }
-
   /**
    * Determine which Earth ECV3 tiles (61 m Sentinel-2 RGB+Alpha + 60 m Copernicus 10-bit DEM)
    * intersect the current camera (and optional loupe), lazily load visible 11.25°×11.25° packs,
@@ -178,18 +107,6 @@ export class EarthTileCache extends Ecv3TileCacheBase<'earth'> {
       metresPerPixel,
       loupe,
     )
-  }
-
-  destroy() {
-    if (this.destroyed) return
-    this.destroyed = true
-    this.destroyBase()
-    this.bc7SrgbEncoder?.destroy()
-    this.bc7SrgbEncoder = null
-    this.bc7LinearEncoder?.destroy()
-    this.bc7LinearEncoder = null
-    this.poolTexture.destroy()
-    this.normalPoolTexture.destroy()
   }
 }
 

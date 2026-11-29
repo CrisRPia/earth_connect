@@ -1,3 +1,4 @@
+import { createUniformBuffer } from './gpu.ts'
 import type { LoupeOverlay, MarkerUniform, PostMarkers, Presentation } from './postprocess.ts'
 import {
   BLOOM_UNIFORMS_LAYOUT,
@@ -43,24 +44,21 @@ export class PostUniforms {
   private readonly loupeScratch = new Float32Array(LOUPE_UNIFORMS_LAYOUT.floatSize)
 
   constructor(private readonly device: GPUDevice) {
-    this.bloom = [0, 1, 2].map(i => this.create(`Bloom parameters ${i}`, BLOOM_UNIFORMS_LAYOUT.byteSize))
-    this.composite = this.create('Display parameters', POST_UNIFORMS_LAYOUT.byteSize)
-    this.cursor = this.create('Space cursor parameters', CURSOR_UNIFORMS_LAYOUT.byteSize)
-    this.loupe = this.create('Optical loupe parameters', LOUPE_UNIFORMS_LAYOUT.byteSize)
-  }
-
-  private create(label: string, size: number) {
-    return this.device.createBuffer({ label, size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+    this.bloom = [0, 1, 2].map(i =>
+      createUniformBuffer(this.device, `Bloom parameters ${i}`, BLOOM_UNIFORMS_LAYOUT.byteSize),
+    )
+    this.composite = createUniformBuffer(this.device, 'Display parameters', POST_UNIFORMS_LAYOUT.byteSize)
+    this.cursor = createUniformBuffer(this.device, 'Space cursor parameters', CURSOR_UNIFORMS_LAYOUT.byteSize)
+    this.loupe = createUniformBuffer(this.device, 'Optical loupe parameters', LOUPE_UNIFORMS_LAYOUT.byteSize)
   }
 
   motionBuffer() {
-    return (this.motion ??= this.create('Camera motion parameters', MOTION_LAYOUT.byteSize))
+    return (this.motion ??= createUniformBuffer(this.device, 'Camera motion parameters', MOTION_LAYOUT.byteSize))
   }
 
   writePresentation(
     p: Presentation,
     viewport: Viewport,
-    coverageValid: boolean,
     displayOnlyHover: boolean,
     bakedMode: 0 | 1 | 2,
     hasOrbits: boolean,
@@ -74,7 +72,6 @@ export class PostUniforms {
     out[fields.exposure] = p.exposure
     out[fields.bloomGlow] = p.hdr ? p.glow : 0
     out[fields.pixelRatio] = p.ratio
-    out[fields.showDataBoundary] = Number(p.dataBoundary && coverageValid)
     out[fields.displayOnlyHover] = Number(displayOnlyHover)
     out[fields.hoverBody] = p.hoverBody
     out[fields.outSizePx] = viewport.width

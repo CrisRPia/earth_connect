@@ -1,11 +1,10 @@
-import { joinWgsl, shaderModule } from '../shader-test/gpu.ts'
+import { createAsyncDeviceCache, joinWgsl, shaderModule } from '../shader-test/gpu.ts'
 import { getPipelineCompileQueue } from '../shader-test/pipeline-queue.ts'
 import { CUBE_INSTANCE_FLOATS } from '../shader-test/quadtreeLod.ts'
 import colorWgsl from '../shader-test/shaders/color.wgsl?raw'
 import contoursWgsl from '../shader-test/shaders/contours.wgsl?raw'
 import quadWgsl from '../shader-test/shaders/quad.wgsl?raw'
 import { VIRTUAL_TILE_GUTTER, VIRTUAL_TILE_INNER, VIRTUAL_TILE_SIZE } from '../shader-test/virtual-tiles.ts'
-import { getPlanetCache } from './planetTerrainAssets.ts'
 import { PLANET_TILE_BASE_COLS, PLANET_TILE_BASE_ROWS, planetTilePairCapacity } from './planetTiles.ts'
 import planetAnnotationWgsl from './shaders/planet-annotation.wgsl?raw'
 import planetCommonWgsl from './shaders/planet-common.wgsl?raw'
@@ -20,21 +19,11 @@ export type PlanetPipelines = {
   smallAnnotationLayout: GPUBindGroupLayout
   surface: GPURenderPipeline
   getSurfaceSmall: () => GPURenderPipeline
-  getAnnotation: (includeCoverage: boolean) => GPURenderPipeline
-  getAnnotationSmall: (includeCoverage: boolean) => GPURenderPipeline
+  getAnnotation: () => GPURenderPipeline
+  getAnnotationSmall: () => GPURenderPipeline
 }
 
-export function getPlanetPipelines(device: GPUDevice): Promise<PlanetPipelines> {
-  const cache = getPlanetCache(device)
-  if (!cache.pipelines) {
-    const pending = compilePlanetPipelines(device)
-    cache.pipelines = pending
-    void pending.catch(() => {
-      if (cache.pipelines === pending) cache.pipelines = undefined
-    })
-  }
-  return cache.pipelines
-}
+export const getPlanetPipelines = createAsyncDeviceCache(compilePlanetPipelines)
 
 function createPlanetPipelineLayouts(device: GPUDevice) {
   const vertexBuffers: GPUVertexBufferLayout[] = [
@@ -186,39 +175,8 @@ function registerPlanetAnnotations(
     multisample: { count: 4 },
     depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
   }))
-  const annotationCoverageDeferred = compileQueue.register(82, () => {
-    const annMod = getAnnotationModule()
-    return {
-      label: 'Planetary DEM annotations with coverage mask',
-      layout: annotationPipelineLayout,
-      vertex: { module: annMod, entryPoint: 'vertexMain', buffers: vertexBuffers },
-      fragment: {
-        module: annMod,
-        entryPoint: 'fragmentCoverageMain',
-        targets: [{ format: 'rgba16float' }, { format: 'rg8unorm' }],
-      },
-      primitive: { topology: 'triangle-list', cullMode: 'back' },
-      multisample: { count: 4 },
-      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
-    }
-  })
-  const annotationSmallCoverageDeferred = compileQueue.register(84, () => ({
-    label: 'Planetary DEM small per-sample annotations with coverage mask',
-    layout: smallAnnotationPipelineLayout,
-    vertex: { module, entryPoint: 'smallVertex' },
-    fragment: {
-      module,
-      entryPoint: 'smallAnnotationCoverageFragment',
-      targets: [{ format: 'rgba16float' }, { format: 'rg8unorm' }],
-    },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
-    multisample: { count: 4 },
-    depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
-  }))
   return {
-    getAnnotationSmall: (includeCoverage: boolean) =>
-      includeCoverage ? annotationSmallCoverageDeferred.get() : annotationSmallDeferred.get(),
-    getAnnotation: (includeCoverage: boolean) =>
-      includeCoverage ? annotationCoverageDeferred.get() : annotationDeferred.get(),
+    getAnnotationSmall: () => annotationSmallDeferred.get(),
+    getAnnotation: () => annotationDeferred.get(),
   }
 }

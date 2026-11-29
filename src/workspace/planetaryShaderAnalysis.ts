@@ -1,5 +1,6 @@
 import { PLANET_SHADER_RESERVED_NAMES } from '../earth-score/planetShaderSchema.ts'
-import { canonicalPoint } from './planetaryPointCache.ts'
+import { canonicalPoint } from '../earth-score/planetaryCoordinates.ts'
+import { wgslTokens } from '../earth-score/wgslLex.ts'
 import { startWgslLanguageServer } from './wgslLanguageServer.ts'
 
 const functions = { moon_point: 'moon', mars_point: 'mars' } as const
@@ -28,51 +29,14 @@ type Point = readonly [offset: number, line: number, column: number]
 type Ast = { kind: string; type: 'Node' | 'Token'; start: Point; end: Point; children?: Ast[] }
 type NumberValue = { value: number; type: 'abstract' | 'f32' | 'other' }
 const runtimeBindings = new Set(['ConstantDeclaration', 'LetDeclaration', 'VariableDeclaration', 'OverrideDeclaration'])
-const startIdentifier = /[_\p{XID_Start}]/u
-const continueIdentifier = /[_\p{XID_Continue}]/u
-const lineBreak = /[\n\v\f\r\u0085\u2028\u2029]/
 
 // A lexical gate only: the AST determines whether a name is a call or binding.
 export function mentionsPlanetaryName(source: string) {
   if (!source.includes('moon_point') && !source.includes('mars_point')) return -1
-  let blockDepth = 0
-  let identifier = ''
-  let first = -1
-  function finish(offset: number) {
-    if (Object.hasOwn(functions, identifier)) first = offset - identifier.length
-    identifier = ''
+  for (const { text, offset } of wgslTokens(source)) {
+    if (Object.hasOwn(functions, text)) return offset
   }
-  for (let index = 0; index < source.length; ) {
-    const pair = source.slice(index, index + 2)
-    if (pair === '/*') {
-      finish(index)
-      if (first >= 0) break
-      blockDepth++
-      index += 2
-    } else if (blockDepth > 0) {
-      if (pair === '*/') {
-        blockDepth--
-        index += 2
-      } else index++
-    } else if (pair === '//') {
-      finish(index)
-      if (first >= 0) break
-      while (index < source.length && !lineBreak.test(source[index])) index++
-    } else {
-      const codePoint = source.codePointAt(index)
-      if (codePoint === undefined) break
-      const char = String.fromCodePoint(codePoint)
-      if ((identifier ? continueIdentifier : startIdentifier).test(char)) {
-        identifier += char
-      } else {
-        finish(index)
-        if (first >= 0) break
-      }
-      index += char.length
-    }
-  }
-  if (first < 0) finish(source.length)
-  return first
+  return -1
 }
 
 function children(node: Ast | undefined) {

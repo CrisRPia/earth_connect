@@ -10,7 +10,9 @@ import { hydrateAssets } from './hydrate-assets.mjs'
 const root = fileURLToPath(new URL('../', import.meta.url))
 const args = process.argv.slice(2)
 const offline = args.includes('--offline')
-if (offline) await hydrateAssets()
+if (offline) {
+  for (const group of ['render', 'world']) await hydrateAssets(group)
+}
 const destination = resolve(
   root,
   args.find(arg => arg !== '--offline') || `exports/earth-connect-workspace${offline ? '-offline' : ''}.html`,

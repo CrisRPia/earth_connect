@@ -1,10 +1,11 @@
+import { createUniformBuffer } from '../shader-test/gpu.ts'
 import { ORBIT_BATCH_LAYOUT } from '../shader-test/wgslLayouts.generated.ts'
 import { colors, ids } from './solarBodies.ts'
 import type { SolarFrame } from './solarCamera.ts'
 import type { SolarPipelines } from './solarPipelines.ts'
 import { OrbitGeometry } from './solarSceneOrbitGeometry.ts'
 import { orbitPolyline, type BodyId, type Vec3 } from './solarSystem.ts'
-import { createUniformBuffer, writeFloat4 } from './solarUniforms.ts'
+import { writeFloat4 } from './solarUniforms.ts'
 
 type OrbitTargets = {
   width: number

@@ -4,18 +4,17 @@ See public/textures/CREDITS.txt for dataset citations and source URLs.
 """
 
 import argparse
-import struct
-import subprocess
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-Image.MAX_IMAGE_PIXELS = None
+try:
+    from .ect_terrain import encode_ect2 as encode_ect2_codes
+except ImportError:
+    from ect_terrain import encode_ect2 as encode_ect2_codes
 
-ECT2_MAGIC = 0x45435432
-ECT2_FLAG_DELTA_SHUFFLE = 1
-ECT2_FLAG_POLAR_SMOOTHED = 2
+Image.MAX_IMAGE_PIXELS = None
 
 
 def area_resample_dem(
@@ -94,39 +93,9 @@ def encode_ect2(elevations: np.ndarray, output: Path, zstd_level: int = 19) -> N
         raise ValueError(f"Elevation range {rounded.min()}..{rounded.max()} exceeds int16 metres")
     codes = (rounded + 32768).astype(np.uint16)
 
-    # 2D predictor: pred(0,0)=32768, pred(0,x)=left, pred(y,0)=above, pred(y,x)=(left+above)>>1
-    pred = np.empty_like(codes, dtype=np.int32)
-    pred[0, 0] = 32768
-    pred[0, 1:] = codes[0, :-1]
-    pred[1:, 0] = codes[:-1, 0]
-    pred[1:, 1:] = (codes[1:, :-1].astype(np.int32) + codes[:-1, 1:].astype(np.int32)) >> 1
-
-    delta = (codes.astype(np.int32) - pred) & 0xFFFF
-    signed = np.where(delta >= 32768, delta - 65536, delta).astype(np.int32)
-    zigzag = ((signed << 1) ^ (signed >> 31)) & 0xFFFF
-    hi = (zigzag >> 8).astype(np.uint8).tobytes()
-    lo = (zigzag & 0xFF).astype(np.uint8).tobytes()
-    payload = hi + lo
-
-    proc = subprocess.run(
-        [
-            "zstd",
-            f"-{zstd_level}",
-            "-T0",
-            "--content-size",
-            f"--stream-size={len(payload)}",
-            "-q",
-            "-c",
-        ],
-        input=payload,
-        capture_output=True,
-        check=True,
-    )
-    header = struct.pack(">I", ECT2_MAGIC) + struct.pack(
-        "<III", w, h, ECT2_FLAG_DELTA_SHUFFLE | ECT2_FLAG_POLAR_SMOOTHED
-    )
-    output.write_bytes(header + proc.stdout)
-    size_mb = (len(header) + len(proc.stdout)) / (1024 * 1024)
+    data = encode_ect2_codes(codes, zstd_level, polar_smoothed=True)
+    output.write_bytes(data)
+    size_mb = len(data) / (1024 * 1024)
     print(f"{output}: {w} × {h} ECT2, {rounded.min()}..{rounded.max()} m, {size_mb:.2f} MiB")
 
 

@@ -1,5 +1,6 @@
 import { createSurfaceDevicePool, WEBGPU_UNAVAILABLE_MESSAGE } from '../shader-test/surface-device.ts'
 import { createBootGraph } from './bootGraph.ts'
+import { loadPagesWorkspace, routeFromLocation } from './sharedSkyPagesNavigation.ts'
 import type { WorkspaceAssets } from './workspaceAssets.ts'
 import type { WorkspacePrewarm } from './workspacePrewarm.ts'
 import { type DownloadProgress, loadWorkspaceRelease } from './workspaceRelease.ts'
@@ -90,11 +91,8 @@ if (!navigator.gpu) {
     }
   }
 
-  // Only eager-fetch the heavy Monaco / WGSL workspace bundle when landing directly on /find.
-  // On the landing page (/), defer it until the user opens the workspace so startup stays lean.
-  const path = location.pathname.replace(/\/+$/, '') || '/'
-  if (path === '/find' || path.startsWith('/find/')) {
-    boot.task('workspace-js', { run: () => import('./SharedSkyWorkspace.tsx') })
+  if (routeFromLocation() === 'workspace') {
+    boot.task('workspace-js', { run: loadPagesWorkspace })
   }
 
   void boot

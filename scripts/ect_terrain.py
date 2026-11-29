@@ -11,6 +11,7 @@ import numpy as np
 
 ECT2_MAGIC = 0x45435432
 ECT2_FLAG_DELTA_SHUFFLE = 1
+ECT2_FLAG_POLAR_SMOOTHED = 2
 ECT2_FLAG_COAST = 4
 
 
@@ -56,10 +57,18 @@ def _undelta_zigzag_u8(buf: bytes, height: int, width: int) -> np.ndarray:
     return out
 
 
-def encode_ect2_with_coast(code: np.ndarray, coast_u8: np.ndarray, zstd_level: int = 19) -> bytes:
-    """Encode uint16 (elevation+32768) + uint8 coast distance as lossless ECT2+coast (flags=5)."""
+def encode_ect2(
+    code: np.ndarray, zstd_level: int = 19, *, coast_u8: np.ndarray | None = None, polar_smoothed: bool = False
+) -> bytes:
+    """Encode uint16 elevation codes (metres + 32768) and an optional uint8 coast channel."""
     height, width = code.shape
-    payload = _delta_zigzag_u16(code) + _delta_zigzag_u8(coast_u8)
+    flags = ECT2_FLAG_DELTA_SHUFFLE
+    payload = _delta_zigzag_u16(code)
+    if coast_u8 is not None:
+        flags |= ECT2_FLAG_COAST
+        payload += _delta_zigzag_u8(coast_u8)
+    if polar_smoothed:
+        flags |= ECT2_FLAG_POLAR_SMOOTHED
     proc = subprocess.run(
         [
             "zstd",
@@ -74,10 +83,12 @@ def encode_ect2_with_coast(code: np.ndarray, coast_u8: np.ndarray, zstd_level: i
         capture_output=True,
         check=True,
     )
-    header = struct.pack(">I", ECT2_MAGIC) + struct.pack(
-        "<III", width, height, ECT2_FLAG_DELTA_SHUFFLE | ECT2_FLAG_COAST
-    )
+    header = struct.pack(">I", ECT2_MAGIC) + struct.pack("<III", width, height, flags)
     return header + proc.stdout
+
+
+def encode_ect2_with_coast(code: np.ndarray, coast_u8: np.ndarray, zstd_level: int = 19) -> bytes:
+    return encode_ect2(code, zstd_level, coast_u8=coast_u8)
 
 
 def load_earth_coast(terrain_bin: Path) -> np.ndarray:

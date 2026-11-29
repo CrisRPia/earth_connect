@@ -1,6 +1,6 @@
 import { resolveScoreStyle } from './score-style.ts'
 import { PostProcess } from './postprocess.ts'
-import { raceAbort } from './gpu.ts'
+import { createSolidTexture, createUniformBuffer, raceAbort } from './gpu.ts'
 import { getSharedTerrainNormals } from './terrain-normals.ts'
 import { type Vec3 } from './geometry.ts'
 import { MISSING } from './world-grid.ts'
@@ -39,7 +39,6 @@ export class SurfaceResources {
   private terrainNormalsOwned = true
   private terrainRequest = new AbortController()
   private preparedTerrain: PreparedTerrain<'rg32float'> | null = null
-  private geographicSampler!: GPUSampler
   private observer?: ResizeObserver
 
   private readonly acquireDevice: NonNullable<RendererSettings['acquireDevice']>
@@ -262,16 +261,9 @@ export class SurfaceResources {
   }
 
   private createSurfaceResources(device: GPUDevice, banks: number) {
-    this.state.uniformBuffer = device.createBuffer({
-      label: 'Surface parameters',
-      size: this.state.uniformValues.byteLength,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    })
-    this.state.loupeUniform = device.createBuffer({
-      label: 'Optical loupe surface parameters',
-      size: this.state.uniformValues.byteLength,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    })
+    const uniformBytes = this.state.uniformValues.byteLength
+    this.state.uniformBuffer = createUniformBuffer(device, 'Surface parameters', uniformBytes)
+    this.state.loupeUniform = createUniformBuffer(device, 'Optical loupe surface parameters', uniformBytes)
     this.state.patchInstanceBuffer = device.createBuffer({
       label: 'Earth quadtree patch instances',
       size: this.state.patchInstances.byteLength,
@@ -282,20 +274,16 @@ export class SurfaceResources {
       size: this.state.loupePatchInstances.byteLength,
       usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
     })
-    const sharedGpu = getSharedMeshGpu(device)
-    this.state.vertexBuffer = sharedGpu.vertexBuffer
-    this.state.indexBuffer = sharedGpu.indexBuffer
-    this.geographicSampler = sharedGpu.geographicSampler
+    this.state.meshGpu = getSharedMeshGpu(device)
     this.state.scoreMap = createScoreTextures(device, this.state.bankSize, banks, 0)
     writeScoreLookup(device, this.state.scoreMap, new Uint16Array(36 * 18).fill(MISSING))
-    this.earthTexture = device.createTexture({
-      label: 'Earth imagery placeholder',
-      size: [1, 1],
-      format: 'rgba8unorm-srgb',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    })
+    this.earthTexture = createSolidTexture(
+      device,
+      'Earth imagery placeholder',
+      'rgba8unorm-srgb',
+      new Uint8Array([18, 30, 42, 255]),
+    )
     this.earthOwned = true
-    device.queue.writeTexture({ texture: this.earthTexture }, new Uint8Array([18, 30, 42, 255]), {}, [1, 1])
     const surfaceDeviceCache = getSurfaceCache(device)
     const earthTiles = (surfaceDeviceCache.earthTiles ??= new EarthTileCache(device))
     this.state.earthTiles = earthTiles
@@ -311,22 +299,15 @@ export class SurfaceResources {
       },
     )
     earthTiles.attachPacks()
-    this.terrainTexture = device.createTexture({
-      label: 'Terrain placeholder',
-      size: [1, 1],
-      format: 'rg32float',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    })
+    this.terrainTexture = createSolidTexture(device, 'Terrain placeholder', 'rg32float', new Float32Array([0, 32]))
     this.terrainOwned = true
-    device.queue.writeTexture({ texture: this.terrainTexture }, new Float32Array([0, 32]), {}, [1, 1])
-    this.terrainNormalsTexture = device.createTexture({
-      label: 'Terrain normals placeholder',
-      size: [1, 1],
-      format: 'rgba8unorm',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    })
+    this.terrainNormalsTexture = createSolidTexture(
+      device,
+      'Terrain normals placeholder',
+      'rgba8unorm',
+      new Uint8Array([128, 128, 255, 128]),
+    )
     this.terrainNormalsOwned = true
-    device.queue.writeTexture({ texture: this.terrainNormalsTexture }, new Uint8Array([128, 128, 255, 128]), {}, [1, 1])
   }
 
   private writeDeviceTelemetry(sunlight: Vec3 | undefined, filterable: boolean) {
@@ -354,7 +335,7 @@ export class SurfaceResources {
       { binding: 1, resource: map.lookup.createView() },
       { binding: 2, resource: this.earthTexture.createView() },
       { binding: 3, resource: this.terrainTexture.createView() },
-      { binding: 4, resource: this.geographicSampler },
+      { binding: 4, resource: this.state.meshGpu.geographicSampler },
       { binding: 5, resource: this.terrainNormalsTexture.createView() },
       ...map.banks.map((texture, i) => ({
         binding: 6 + i,

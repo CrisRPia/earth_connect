@@ -1,12 +1,9 @@
-import { warmBc7Pipeline } from './bc7-gpu.ts'
 import {
   Av1Height10Decoder,
   Ecv3ChunkCache,
-  HeightToNormalEncoder,
   loadEcv3PackIndex,
   reassembleEcv3AvifBlob,
   unpackEcv3HeightBounds,
-  warmHeightPipelines,
   type DecodedHeight10,
   type Ecv3Pack,
   type Ecv3TileEntry,
@@ -16,9 +13,8 @@ import { Ecv3TileScheduler, type Ecv3TileLoupe, type Ecv3ViewCamera } from './ec
 import type { Ecv3BodyState, Ecv3TileCacheConfig, Ecv3TileJob, Ecv3TileSlot } from './ecv3TileTypes.ts'
 import { createTileSampler, toPackHandle, VIRTUAL_TILE_SIZE } from './virtual-tiles.ts'
 
-export { ECV3_TILE_MIPS, uploadEcv3TileLayer } from './ecv3TileGpuPool.ts'
 export type { Ecv3TileLoupe } from './ecv3TileScheduler.ts'
-export type { Ecv3BodyState, Ecv3TileCacheConfig, Ecv3TileJob, Ecv3TileSlot } from './ecv3TileTypes.ts'
+export type { Ecv3BodyState } from './ecv3TileTypes.ts'
 
 export const ECV3_CDN_BASE = 'https://earth-connect-assets.pages.dev'
 const MAX_CONCURRENT_ECV3_DECODES = 24
@@ -40,19 +36,15 @@ type ReadyUpload<B extends string> = {
  * paced rAF uploads, and coalesced stacked rgba8uint page-table flushes.
  */
 export abstract class Ecv3TileCacheBase<B extends string> {
-  protected readonly device: GPUDevice
-  protected readonly useBc7: boolean
   protected readonly baseCols: number
   protected readonly baseRows: number
-  protected readonly slotCapacity: number
   protected readonly bodyIds: readonly B[]
   protected readonly bodies: Record<B, Ecv3BodyState>
   protected readonly controller = new AbortController()
-  private readonly gpuPool: Ecv3TileGpuPool<B>
+  protected readonly gpuPool: Ecv3TileGpuPool<B>
   private readonly scheduler: Ecv3TileScheduler<B>
   protected readonly albedoSlots: (Ecv3TileSlot<B> | null)[]
   protected readonly normalSlots: (Ecv3TileSlot<B> | null)[]
-  protected heightEncoder: HeightToNormalEncoder | null = null
   protected readonly height10Decoder = new Av1Height10Decoder(VIRTUAL_TILE_SIZE, 4)
   protected readonly chunkCache = new Ecv3ChunkCache()
   private readonly heightNormalParams = { spanM: 0, relief: 0, radiusMeters: 0, cols: 0, rows: 0, ty: 0 }
@@ -65,7 +57,6 @@ export abstract class Ecv3TileCacheBase<B extends string> {
   protected _revision = 0
   protected pausedForFlight = false
   protected destroyed = false
-  protected poolAllocated = false
   protected packsAttached = false
   private readonly tileListeners = new Set<() => void>()
   private readonly textureListeners = new Set<() => void>()
@@ -74,13 +65,8 @@ export abstract class Ecv3TileCacheBase<B extends string> {
   readonly sampler: GPUSampler
 
   protected constructor(device: GPUDevice, cfg: Ecv3TileCacheConfig<B>) {
-    this.device = device
-    this.useBc7 = device.features.has('texture-compression-bc')
-    if (this.useBc7) warmBc7Pipeline(device)
-    warmHeightPipelines(device)
     this.baseCols = cfg.baseCols
     this.baseRows = cfg.baseRows
-    this.slotCapacity = cfg.slotCapacity
     this.bodyIds = cfg.bodies
     this.albedoSlots = Array(cfg.slotCapacity).fill(null)
     this.normalSlots = Array(cfg.slotCapacity).fill(null)
@@ -128,11 +114,19 @@ export abstract class Ecv3TileCacheBase<B extends string> {
   protected abstract hasPack(body: B, packId: number): boolean
   protected abstract packIdForTile(level: number, tx: number, ty: number): number
   protected abstract packUrl(body: B, packId: number): string
-  protected abstract ensureGpuPool(): void
-  protected abstract uploadAlbedoSlot(slotIndex: number, bitmap: ImageBitmap): void
-  protected abstract uploadNormalSlot(slotIndex: number, encoder: GPUCommandEncoder, normalSrc: GPUTexture): void
   protected abstract demParams(body: B): { relief: number; radiusMeters: number }
   protected abstract maxPaintLevel(state: Ecv3BodyState): number
+
+  get poolTexture(): GPUTexture {
+    return this.gpuPool.poolTexture
+  }
+  set poolTexture(texture: GPUTexture) {
+    this.gpuPool.poolTexture = texture
+  }
+
+  protected get poolAllocated() {
+    return this.gpuPool.allocated
+  }
 
   get revision() {
     return this._revision
@@ -149,10 +143,6 @@ export abstract class Ecv3TileCacheBase<B extends string> {
 
   protected notifyTileReady() {
     for (const listener of this.tileListeners) listener()
-  }
-
-  protected notifyTexturesChanged() {
-    for (const listener of this.textureListeners) listener()
   }
 
   attachPacks() {
@@ -201,12 +191,11 @@ export abstract class Ecv3TileCacheBase<B extends string> {
     return anyFading
   }
 
-  protected allocatePageTextures(): GPUTexture[] {
-    return this.gpuPool.allocatePageTextures(this.bodies)
-  }
-
-  protected retireOldTextures(oldTextures: GPUTexture[]) {
-    this.gpuPool.retireOldTextures(oldTextures)
+  private ensureGpuPool() {
+    if (this.destroyed) return
+    this.gpuPool.ensureAllocated(this.bodies, () => {
+      for (const listener of this.textureListeners) listener()
+    })
   }
 
   protected ensurePackLoaded(body: B, packId: number) {
@@ -368,59 +357,41 @@ export abstract class Ecv3TileCacheBase<B extends string> {
     try {
       if (!this.activeDemand.has(`${job.body}:${job.key}`)) return
       this.ensureGpuPool()
-      if (job.kind === 0) {
-        if (!bitmap) return
-        this.scheduler.touchParentSlot(job)
-        const slotIndex = this.scheduler.allocateSlot(0)
-        this.uploadAlbedoSlot(slotIndex, bitmap)
-        this.albedoSlots[slotIndex] = {
-          body: job.body,
-          kind: 0,
-          key: job.key,
-          level: job.level,
-          tx: job.tx,
-          ty: job.ty,
-          lastUsed: this.scheduler.frameCounter,
-          readyAt: now,
-        }
-        state.residentAlbedo.set(job.key, slotIndex)
-        this.gpuPool.beginFade(0, slotIndex)
-        state.albedoPageDirty = true
+      const { kind, key, level, tx, ty } = job
+      const source = kind === 0 ? bitmap : (decoded10 ?? bitmap)
+      if (this.destroyed || !source) return
+      this.scheduler.touchParentSlot(job)
+      const slotIndex = this.scheduler.allocateSlot(kind)
+      if (kind === 0 && bitmap) {
+        this.gpuPool.uploadAlbedoSlot(slotIndex, bitmap)
       } else {
-        if (!this.heightEncoder || (!decoded10 && !bitmap)) return
-        this.scheduler.touchParentSlot(job)
         const { spanM } = unpackEcv3HeightBounds(entry.aux)
         const { relief, radiusMeters } = this.demParams(job.body)
         const params = this.heightNormalParams
         params.spanM = spanM
         params.relief = relief
         params.radiusMeters = radiusMeters
-        params.cols = this.baseCols << job.level
-        params.rows = this.baseRows << job.level
-        params.ty = job.ty
-        const slotIndex = this.scheduler.allocateSlot(1)
-        const encoder = this.device.createCommandEncoder({ label: 'ECV3 height->normal upload' })
-        if (decoded10) {
-          this.heightEncoder.encodeFromHeight10(encoder, decoded10, params)
-        } else if (bitmap) {
-          this.heightEncoder.encodeFromBitmap(encoder, bitmap, params)
-        }
-        this.uploadNormalSlot(slotIndex, encoder, this.heightEncoder.outputTexture)
-        this.device.queue.submit([encoder.finish()])
-        this.normalSlots[slotIndex] = {
-          body: job.body,
-          kind: 1,
-          key: job.key,
-          level: job.level,
-          tx: job.tx,
-          ty: job.ty,
-          lastUsed: this.scheduler.frameCounter,
-          readyAt: now,
-        }
-        state.residentNormal.set(job.key, slotIndex)
-        this.gpuPool.beginFade(1, slotIndex)
-        state.normalPageDirty = true
+        params.cols = this.baseCols << level
+        params.rows = this.baseRows << level
+        params.ty = ty
+        this.gpuPool.uploadNormalSlot(slotIndex, source, params)
       }
+      const slots = kind === 0 ? this.albedoSlots : this.normalSlots
+      const resident = kind === 0 ? state.residentAlbedo : state.residentNormal
+      slots[slotIndex] = {
+        body: job.body,
+        kind,
+        key,
+        level,
+        tx,
+        ty,
+        lastUsed: this.scheduler.frameCounter,
+        readyAt: now,
+      }
+      resident.set(key, slotIndex)
+      this.gpuPool.beginFade(kind, slotIndex)
+      if (kind === 0) state.albedoPageDirty = true
+      else state.normalPageDirty = true
     } catch {
       // Transient upload error degrades gracefully to coarser levels or base textures.
     } finally {
@@ -466,7 +437,9 @@ export abstract class Ecv3TileCacheBase<B extends string> {
     return wrote
   }
 
-  protected destroyBase() {
+  destroy() {
+    if (this.destroyed) return
+    this.destroyed = true
     if (this.flushFrame) {
       cancelAnimationFrame(this.flushFrame)
       this.flushFrame = 0
@@ -476,8 +449,6 @@ export abstract class Ecv3TileCacheBase<B extends string> {
     this.controller.abort()
     this.chunkCache.clear()
     this.height10Decoder.destroy()
-    this.heightEncoder?.destroy()
-    this.heightEncoder = null
     this.pendingQueue.length = 0
     this.activeDemand.clear()
     this.tileListeners.clear()
@@ -488,8 +459,7 @@ export abstract class Ecv3TileCacheBase<B extends string> {
       state.residentNormal.clear()
       state.inFlight.clear()
       state.index.clear()
-      state.pageTexture.destroy()
     }
-    this.slotFadeBuffer.destroy()
+    this.gpuPool.destroy(this.bodies)
   }
 }

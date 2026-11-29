@@ -478,9 +478,8 @@ export const POST_UNIFORMS_LAYOUT = {
     exposure: 4,
     bloomGlow: 5,
     pixelRatio: 6,
-    showDataBoundary: 7,
-    displayOnlyHover: 8,
-    hoverBody: 9,
+    displayOnlyHover: 7,
+    hoverBody: 8,
     outSizePx: 10,
     hover: 12,
     earthMorph: 16,
@@ -498,9 +497,8 @@ export const POST_UNIFORMS_LAYOUT = {
     exposure: 16, // f32
     bloomGlow: 20, // f32
     pixelRatio: 24, // f32
-    showDataBoundary: 28, // f32
-    displayOnlyHover: 32, // f32
-    hoverBody: 36, // f32
+    displayOnlyHover: 28, // f32
+    hoverBody: 32, // f32
     outSizePx: 40, // vec2f
     hover: 48, // MarkerRecord
     earthMorph: 64, // f32

@@ -11,8 +11,6 @@ type DecodedValue = null | boolean | number | string | Uint8Array | DecodedValue
 export type SampleMeasurement = PointMeasurement & { decoded: DecodedValue }
 export type SampleResult = { measurements: SampleMeasurement[]; partial: boolean; cached: boolean }
 
-export { applySample, criteriaFor, loadDatasource } from './earthIndexCriteria'
-
 function errorText(error: unknown) {
   if (error instanceof Error) return error.message
   return String(error)

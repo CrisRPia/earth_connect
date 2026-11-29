@@ -1,3 +1,4 @@
+import { createUniformBuffer } from '../shader-test/gpu.ts'
 import { FOV } from '../shader-test/geometry.ts'
 import { PLANET_ATMO_LAYOUT } from '../shader-test/wgslLayouts.generated.ts'
 import type { PlanetTerrainRenderer } from './planetTerrain.ts'
@@ -6,7 +7,7 @@ import { dot, length, relativeToEye, subtract, toView, type SolarBodies, type So
 import type { SolarPipelines } from './solarPipelines.ts'
 import type { SolarPostMotionAtmoArgs } from './solarScene.ts'
 import type { Vec3 } from './solarSystem.ts'
-import { bindSceneBuffers, createUniformBuffer } from './solarUniforms.ts'
+import { bindSceneBuffers } from './solarUniforms.ts'
 
 const EARTH_POLAR_STRETCH = 1 / Math.sqrt(1 - 0.0066943799901413165) - 1
 const offsets = PLANET_ATMO_LAYOUT.offsets
@@ -180,7 +181,7 @@ export class SolarAtmosphere {
     const showEarth =
       renderEarth && earthMorph > 0.001 && this.prepareEarth(bodies, frame, earthMorph, clientHeight, earthSmall)
     const showMars =
-      Boolean(terrain?.getTerrain('mars')) &&
+      Boolean(terrain?.hasBody('mars')) &&
       detailed(bodies, frame, 'mars', clientHeight) &&
       this.prepareMars(bodies, frame, clientHeight, marsSmall)
     if (!showEarth && !showMars) return

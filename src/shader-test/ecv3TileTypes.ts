@@ -50,4 +50,5 @@ export type Ecv3TileCacheConfig<B extends string> = {
   slotCapacity: number
   fadeStride: number
   labelPrefix: string
+  storage: 'separate' | 'combined'
 }

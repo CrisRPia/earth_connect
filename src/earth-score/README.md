@@ -31,14 +31,25 @@ Use the default WebGPU device limits for the bundled world. Loading allocates ap
 
 `earth.dispatchShader(...)` awaits pipeline compilation before its first submission and can split chunk work across multiple submissions. Always `await earth.dispatchShader(...)` and enqueue your consumer pass on the same queue before starting another dispatch. Every dispatch overwrites the shared score buffers. Consume the results before destroying the instance. Destroy is idempotent and releases the module's buffers while the device remains available to its caller. Pass an `AbortSignal` to cancel a load and release partially allocated resources.
 
-## Query with a Mars or Moon sample
+## Build a criteria query
 
-Import `buildEarthQuery` from `src/earth-score/index.ts` in the app or from `earth-score.mjs` in the standalone build. Pass the current explorer `Criterion[]` after applying the coordinate sample and any user edits.
+Import `buildEarthQuery` from `src/earth-score/index.ts` in the app or from `earth-score.mjs` in the standalone build. Pass an array of `EarthQueryCriterion` objects with the Earth field names, targets, and scoring settings.
 
 ```ts
-const sample = await samplePoint(body, latitude, longitude, signal)
-const sampledCriteria = applySample(criteria, body, sample)
-const query = buildEarthQuery(sampledCriteria)
+const query = buildEarthQuery([
+  {
+    key: 'elevation_median_m',
+    label: 'Median elevation',
+    group: 'terrain',
+    enabled: true,
+    target: 3000,
+    tolerance: 1000,
+    weight: 1,
+    min: null,
+    max: null,
+    qualityKey: 'terrain_valid_fraction',
+  },
+])
 await earth.dispatchShader(earth.queryShaderSource(query), signal)
 // Use earth.chunks[i].scores and earth.layout for the map.
 ```

@@ -1,3 +1,5 @@
+import { createDeviceCache } from './gpuCache.ts'
+
 export type DeferredHandle<P> = {
   /** Return the compiled pipeline if ready; otherwise compile synchronously once. */
   get: () => P
@@ -222,13 +224,4 @@ export class PipelineCompileQueue {
   }
 }
 
-const deviceQueues = new WeakMap<GPUDevice, PipelineCompileQueue>()
-
-export function getPipelineCompileQueue(device: GPUDevice): PipelineCompileQueue {
-  let queue = deviceQueues.get(device)
-  if (!queue) {
-    queue = new PipelineCompileQueue(device)
-    deviceQueues.set(device, queue)
-  }
-  return queue
-}
+export const getPipelineCompileQueue = createDeviceCache(device => new PipelineCompileQueue(device))

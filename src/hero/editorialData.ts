@@ -90,7 +90,6 @@ export type SiteConfig = {
   body: 'Mars' | 'Moon'
   lat: number
   lon: number
-  coords: string
   question: string
   subline: string
 }
@@ -102,7 +101,6 @@ export const SITES: readonly SiteConfig[] = [
     body: 'Mars',
     lat: HERO_MARS_SITE.latitude,
     lon: HERO_MARS_SITE.longitude,
-    coords: formatCoord(HERO_MARS_SITE.latitude, HERO_MARS_SITE.longitude),
     question: 'Where on Earth feels like Jezero Crater?',
     subline: 'Gently rolling basin floor inside rugged regional relief.',
   },
@@ -112,7 +110,6 @@ export const SITES: readonly SiteConfig[] = [
     body: 'Moon',
     lat: HERO_MOON_SITE.latitude,
     lon: HERO_MOON_SITE.longitude,
-    coords: formatCoord(HERO_MOON_SITE.latitude, HERO_MOON_SITE.longitude),
     question: 'Which plains resemble Tranquility Base?',
     subline: 'Low-slope mare plains around the Apollo 11 ellipse.',
   },
@@ -122,7 +119,6 @@ export const SITES: readonly SiteConfig[] = [
     body: 'Moon',
     lat: -41.9,
     lon: -11.2,
-    coords: '41.90°S, 11.20°W',
     question: "Which ridges rise like Tycho's north rim?",
     subline: 'Steep highland crater wall rising sharply over 21 km.',
   },

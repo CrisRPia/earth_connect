@@ -150,8 +150,7 @@
   gap: 0.45rem;
 }
 
-.atlas-toggle-label,
-.atlas-readout-label {
+.atlas-toggle-label {
   font-family: "DM Sans", system-ui, sans-serif;
   font-weight: 500;
   font-size: 0.74rem;
@@ -395,7 +394,6 @@
   .ed-tab-rail-indicator,
   .atlas-segment-indicator,
   .atlas-plane-canvas,
-  .crew-tab-indicator,
   .atlas-code-panel,
   .ed-tooltip-popup {
     transition: none;
@@ -403,23 +401,6 @@
   .atlas-peak[data-state="pending"] {
     animation: none;
   }
-}
-
-.atlas-code-meta {
-  margin: 0;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0.4rem 1.4rem;
-  font-family: "DM Sans", system-ui, sans-serif;
-  font-size: 0.82rem;
-  color: var(--ed-quiet);
-}
-
-.atlas-code-file {
-  font-family: var(--ed-mono);
-  font-weight: 500;
-  color: var(--ed-gold-hi);
 }
 
 .atlas-code-pre {

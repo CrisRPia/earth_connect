@@ -480,91 +480,47 @@ export class Epb2GpuUnpacker {
   private readonly pipelines: Epb2Pipelines
   private readonly paramsBuffer: GPUBuffer
   private readonly retiredBuffers: GPUBuffer[] = []
-  private srcBuffer: GPUBuffer | null = null
-  private srcCapacity = 0
-  private scratchBuffer: GPUBuffer | null = null
-  private scratchCapacity = 0
-  private blockConfigsBuffer: GPUBuffer | null = null
-  private blockWordCountsBuffer: GPUBuffer | null = null
-  private blockOffsetsBuffer: GPUBuffer | null = null
-  private blocksCapacity = 0
-  private groupSumsBuffer: GPUBuffer | null = null
-  private groupsCapacity = 0
+  private srcBuffer: GPUBuffer
+  private readonly scratchBuffer: GPUBuffer
+  private readonly blockConfigsBuffer: GPUBuffer
+  private readonly blockWordCountsBuffer: GPUBuffer
+  private readonly blockOffsetsBuffer: GPUBuffer
+  private readonly groupSumsBuffer: GPUBuffer
   private destroyed = false
 
-  constructor(device: GPUDevice, maxRows: number, fields: number) {
+  private readonly maxRows: number
+  private readonly maxFields: number
+
+  constructor(device: GPUDevice, maxRows: number, maxFields: number) {
     this.device = device
+    this.maxRows = maxRows
+    this.maxFields = maxFields
     this.pipelines = getPipelines(device)
     this.paramsBuffer = device.createBuffer({
       label: 'EPB2 unpack params',
       size: 80,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     })
-    const maxBlocks = Math.ceil(maxRows / BLOCK_SIZE)
-    const maxTotalBlocks = fields * maxBlocks
+    const maxTotalBlocks = maxFields * Math.ceil(maxRows / BLOCK_SIZE)
     const maxGroups = Math.ceil(maxTotalBlocks / 256)
-    const maxScratchBytes = fields * ((maxRows + 1) >> 1) * 4
-    // Pre-size source buffer generously (header + lo + ~15% escape headroom + blockEscapeOffsets)
-    // so typical chunks never trigger a mid-stream buffer reallocation.
-    const estSrcBytes = EPB2_HEADER_BYTES + Math.ceil(fields * maxRows * 1.3) + maxTotalBlocks * 4
-    this.ensureScratch(estSrcBytes, maxScratchBytes, maxTotalBlocks, maxGroups)
+    const scratch = (label: string, size: number) => device.createBuffer({ label, size, usage: GPUBufferUsage.STORAGE })
+    const blockBytes = Math.max(256, Math.ceil(maxTotalBlocks / 1024) * 1024) * 4
+    const pairBytes = maxFields * ((maxRows + 1) >> 1) * 4
+    this.scratchBuffer = scratch('EPB2 u16 scratch', Math.ceil(pairBytes / 4096) * 4096)
+    this.blockConfigsBuffer = scratch('EPB2 block configs', blockBytes)
+    this.blockWordCountsBuffer = scratch('EPB2 block word counts', blockBytes)
+    this.blockOffsetsBuffer = scratch('EPB2 block offsets', blockBytes)
+    this.groupSumsBuffer = scratch('EPB2 group sums', Math.max(16, Math.ceil(maxGroups / 64) * 64) * 4)
+    // Reserve escape headroom so typical chunks reuse this buffer.
+    this.srcBuffer = this.allocateSource(EPB2_HEADER_BYTES + Math.ceil(maxFields * maxRows * 1.3) + maxTotalBlocks * 4)
   }
 
-  private retire(buf: GPUBuffer | null) {
-    if (buf) this.retiredBuffers.push(buf)
-  }
-
-  private ensureScratch(srcBytes: number, scratchBytes: number, totalBlocks: number, numGroups: number) {
-    const device = this.device
-    if (!this.srcBuffer || srcBytes > this.srcCapacity) {
-      this.retire(this.srcBuffer)
-      this.srcCapacity = Math.ceil(srcBytes / 4096) * 4096
-      this.srcBuffer = device.createBuffer({
-        label: 'EPB2 source scratch',
-        size: this.srcCapacity,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      })
-    }
-    if (!this.scratchBuffer || scratchBytes > this.scratchCapacity) {
-      this.retire(this.scratchBuffer)
-      this.scratchCapacity = Math.ceil(scratchBytes / 4096) * 4096
-      this.scratchBuffer = device.createBuffer({
-        label: 'EPB2 u16 scratch',
-        size: this.scratchCapacity,
-        usage: GPUBufferUsage.STORAGE,
-      })
-    }
-    if (!this.blockConfigsBuffer || totalBlocks > this.blocksCapacity) {
-      this.retire(this.blockConfigsBuffer)
-      this.retire(this.blockWordCountsBuffer)
-      this.retire(this.blockOffsetsBuffer)
-      this.blocksCapacity = Math.max(256, Math.ceil(totalBlocks / 1024) * 1024)
-      const bytes = this.blocksCapacity * 4
-      this.blockConfigsBuffer = device.createBuffer({
-        label: 'EPB2 block configs',
-        size: bytes,
-        usage: GPUBufferUsage.STORAGE,
-      })
-      this.blockWordCountsBuffer = device.createBuffer({
-        label: 'EPB2 block word counts',
-        size: bytes,
-        usage: GPUBufferUsage.STORAGE,
-      })
-      this.blockOffsetsBuffer = device.createBuffer({
-        label: 'EPB2 block offsets',
-        size: bytes,
-        usage: GPUBufferUsage.STORAGE,
-      })
-    }
-    if (!this.groupSumsBuffer || numGroups > this.groupsCapacity) {
-      this.retire(this.groupSumsBuffer)
-      this.groupsCapacity = Math.max(16, Math.ceil(numGroups / 64) * 64)
-      this.groupSumsBuffer = device.createBuffer({
-        label: 'EPB2 group sums',
-        size: this.groupsCapacity * 4,
-        usage: GPUBufferUsage.STORAGE,
-      })
-    }
+  private allocateSource(bytes: number) {
+    return this.device.createBuffer({
+      label: 'EPB2 source scratch',
+      size: Math.ceil(bytes / 4096) * 4096,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    })
   }
 
   /**
@@ -583,11 +539,12 @@ export class Epb2GpuUnpacker {
     const escapeCount = header[7]
     if (blockSize !== BLOCK_SIZE) throw new Error(`Unsupported EPB2 block size ${blockSize}.`)
 
+    if (rows > this.maxRows || fields > this.maxFields) throw new Error('EPB2 chunk exceeds unpacker capacity.')
+
     const blocks = Math.ceil(rows / BLOCK_SIZE)
     const totalBlocks = fields * blocks
     const numGroups = Math.ceil(totalBlocks / 256)
     const fieldStridePairs = (rows + 1) >> 1
-    const scratchBytes = fields * fieldStridePairs * 4
 
     const loAlignedBytes = (loBytes + 3) & ~3
     const hiAlignedBytes = (escapeCount * 2 + 3) & ~3
@@ -599,19 +556,13 @@ export class Epb2GpuUnpacker {
       throw new Error('Truncated EPB2 buffer.')
     }
 
-    this.ensureScratch(payloadBytes, scratchBytes, totalBlocks, numGroups)
+    if (payloadBytes > this.srcBuffer.size) {
+      const next = this.allocateSource(payloadBytes)
+      this.retiredBuffers.push(this.srcBuffer)
+      this.srcBuffer = next
+    }
     const { srcBuffer, scratchBuffer, blockConfigsBuffer, blockWordCountsBuffer, blockOffsetsBuffer, groupSumsBuffer } =
       this
-    if (
-      !srcBuffer ||
-      !scratchBuffer ||
-      !blockConfigsBuffer ||
-      !blockWordCountsBuffer ||
-      !blockOffsetsBuffer ||
-      !groupSumsBuffer
-    ) {
-      throw new Error('EPB2 scratch buffers were not allocated.')
-    }
 
     const params = new Uint32Array(20)
     params[0] = rows
@@ -678,12 +629,12 @@ export class Epb2GpuUnpacker {
     if (this.destroyed) return
     this.destroyed = true
     this.paramsBuffer.destroy()
-    this.srcBuffer?.destroy()
-    this.scratchBuffer?.destroy()
-    this.blockConfigsBuffer?.destroy()
-    this.blockWordCountsBuffer?.destroy()
-    this.blockOffsetsBuffer?.destroy()
-    this.groupSumsBuffer?.destroy()
+    this.srcBuffer.destroy()
+    this.scratchBuffer.destroy()
+    this.blockConfigsBuffer.destroy()
+    this.blockWordCountsBuffer.destroy()
+    this.blockOffsetsBuffer.destroy()
+    this.groupSumsBuffer.destroy()
     for (const buf of this.retiredBuffers) buf.destroy()
     this.retiredBuffers.length = 0
   }

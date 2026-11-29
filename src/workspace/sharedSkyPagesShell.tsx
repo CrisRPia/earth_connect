@@ -3,12 +3,11 @@ import { BridgeHero } from '../hero/BridgeHero.tsx'
 import type { EarthWorkspaceResources } from './earthWorkspaceResources.ts'
 import type { ShaderProject } from './shaderProject.ts'
 import {
-  loadSavedProject,
-  loadWorkspaceModule,
+  loadPagesWorkspace,
   prefetchWorkspaceAssets,
   routeFromLocation,
   type AppRoute,
-  type SharedSkyWorkspaceComponent,
+  type PagesWorkspace,
 } from './sharedSkyPagesNavigation.ts'
 import type { WorkspaceAssets } from './workspaceAssets.ts'
 
@@ -53,43 +52,37 @@ function WorkspaceLoadError({
 function usePagesWorkspace(
   route: AppRoute,
   heroReady: boolean,
-  initialWorkspaceComponent: SharedSkyWorkspaceComponent | null,
-  initialProject: ShaderProject | null,
+  initialWorkspace: PagesWorkspace | undefined,
   workspaceLoadAttempt: number,
   setWorkspaceLoadError: (error: string | null) => void,
 ) {
-  const [workspaceComponent, setWorkspaceComponent] = useState<SharedSkyWorkspaceComponent | null>(
-    () => initialWorkspaceComponent,
-  )
-  const [project, setProject] = useState<ShaderProject | null>(() => initialProject)
+  const [workspace, setWorkspace] = useState(initialWorkspace)
+  const setProject = useCallback((project: ShaderProject) => {
+    setWorkspace(previous => previous && { ...previous, project })
+  }, [])
 
-  // Load workspace bundle + saved WGSL project on demand when navigating into /find.
   useEffect(() => {
-    if (route !== 'workspace' || (workspaceComponent && project)) return
+    if (route !== 'workspace' || workspace) return
     let cancelled = false
-    void Promise.all([
-      workspaceComponent ? Promise.resolve({ default: workspaceComponent }) : loadWorkspaceModule(),
-      project ? Promise.resolve(project) : loadSavedProject(),
-    ])
-      .then(([mod, loadedProject]) => {
-        if (cancelled) return
-        setWorkspaceLoadError(null)
-        setWorkspaceComponent(() => mod.default)
-        setProject(loadedProject)
+    void loadPagesWorkspace()
+      .then(loaded => {
+        if (!cancelled) {
+          setWorkspaceLoadError(null)
+          setWorkspace(loaded)
+        }
       })
       .catch(error => {
-        if (cancelled) return
-        setWorkspaceLoadError(error instanceof Error ? error.message : 'Could not load the workspace.')
+        if (!cancelled) setWorkspaceLoadError(error instanceof Error ? error.message : 'Could not load the workspace.')
       })
     return () => {
       cancelled = true
     }
-  }, [route, workspaceComponent, project, workspaceLoadAttempt, setWorkspaceLoadError])
+  }, [route, workspace, workspaceLoadAttempt, setWorkspaceLoadError])
 
   // Silently warm the workspace bundle after the hero has revealed and settled,
   // so clicking Explore doesn't wait to download & parse Monaco from scratch.
   useEffect(() => {
-    if (!heroReady || route !== 'hero' || workspaceComponent) return
+    if (!heroReady || route !== 'hero' || workspace) return
     let idleId: number | undefined
     const timer = window.setTimeout(() => {
       const ric = (window as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number })
@@ -106,9 +99,9 @@ function usePagesWorkspace(
         ;(window as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback?.(idleId)
       }
     }
-  }, [heroReady, route, workspaceComponent])
+  }, [heroReady, route, workspace])
 
-  return { workspaceComponent, project, setProject }
+  return { workspace, setProject }
 }
 
 function useRouteSnapshot(route: AppRoute, heroMounted: boolean) {
@@ -134,16 +127,14 @@ function useActiveRouteReady(activeRouteReady: boolean, onReadyChange: (ready: b
 }
 
 export function EarthConnectShell({
-  initialWorkspaceComponent,
+  initialWorkspace,
   assets,
   resources,
-  initialProject,
   onReadyChange,
 }: {
-  initialWorkspaceComponent: SharedSkyWorkspaceComponent | null
+  initialWorkspace?: PagesWorkspace
   assets: WorkspaceAssets
   resources: EarthWorkspaceResources
-  initialProject: ShaderProject | null
   onReadyChange: (ready: boolean) => void
 }) {
   const [route, setRoute] = useState<AppRoute>(routeFromLocation)
@@ -156,18 +147,14 @@ export function EarthConnectShell({
   const activeRouteReady = route === 'hero' ? heroReady : workspaceReady || Boolean(workspaceLoadError)
   const lastReportedReady = useActiveRouteReady(activeRouteReady, onReadyChange)
 
-  const {
-    workspaceComponent: Workspace,
-    project,
-    setProject,
-  } = usePagesWorkspace(
+  const { workspace, setProject } = usePagesWorkspace(
     route,
     heroReady,
-    initialWorkspaceComponent,
-    initialProject,
+    initialWorkspace,
     workspaceLoadAttempt,
     setWorkspaceLoadError,
   )
+  const Workspace = workspace?.Workspace
 
   const openWorkspace = useCallback(() => {
     if (route === 'workspace' && !workspaceLoadError) return
@@ -208,12 +195,12 @@ export function EarthConnectShell({
   const openingWorkspace = route === 'workspace' && !workspaceReady && !workspaceLoadError
   return (
     <>
-      {route === 'workspace' && Workspace && project && (
+      {route === 'workspace' && Workspace && workspace && (
         <div>
           <Workspace
             assets={assets}
             resources={resources}
-            initialProject={project}
+            initialProject={workspace.project}
             onProjectChange={setProject}
             onReady={handleWorkspaceReady}
           />

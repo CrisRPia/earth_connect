@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert'
 import test from 'node:test'
-import { ignoreRejection, runBestEffort, settleBestEffort } from '../src/bestEffort.ts'
+import { ignoreRejection, settleBestEffort } from '../src/bestEffort.ts'
 import { CanvasTelemetry } from '../src/shader-test/surfaceTelemetry.ts'
 
 function fixture(initial: DOMStringMap = {}) {
@@ -104,18 +104,4 @@ test('ignoreRejection consumes native and thenable rejections and accepts absent
 test('settleBestEffort preserves fulfilled values and returns undefined on rejection', async () => {
   assert.equal(await settleBestEffort(Promise.resolve(42)), 42)
   assert.equal(await settleBestEffort(Promise.reject(new Error('optional operation failed'))), undefined)
-})
-
-test('runBestEffort runs the callback and absorbs synchronous failures', () => {
-  let calls = 0
-  runBestEffort(() => {
-    calls++
-  })
-  assert.doesNotThrow(() =>
-    runBestEffort(() => {
-      calls++
-      throw new Error('optional operation failed')
-    }),
-  )
-  assert.equal(calls, 2)
 })

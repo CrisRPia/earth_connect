@@ -20,24 +20,11 @@ struct Vertex {
   return Vertex(view.camera * vec4f(pos, 1.), pos);
 }
 
-fn evalPlanetAnnotation(input: Vertex) -> vec4f {
+@fragment fn fragmentMain(input: Vertex) -> @location(0) vec4f {
   let p = normalize(input.local);
   let lon = atan2(p.x, p.z);
   let lat = atan2(p.y, length(p.xz));
   let u = lon / (2. * PLANET_PI) + .5 + view.bodyUOffset;
   let v = lat / PLANET_PI + .5;
   return vec4f(packSplit16(u), packSplit16(v));
-}
-
-@fragment fn fragmentMain(input: Vertex) -> @location(0) vec4f {
-  return evalPlanetAnnotation(input);
-}
-
-struct CoverageAnnotationOut {
-  @location(0) geo: vec4f,
-  @location(1) coverage: vec2f,
-}
-
-@fragment fn fragmentCoverageMain(input: Vertex) -> CoverageAnnotationOut {
-  return CoverageAnnotationOut(evalPlanetAnnotation(input), vec2f(0., 0.));
 }

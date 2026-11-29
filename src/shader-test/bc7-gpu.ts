@@ -1,4 +1,5 @@
-import { getPipelineCompileQueue, type DeferredComputePipeline } from './pipeline-queue.ts'
+import { createDeviceCache } from './gpuCache.ts'
+import { getPipelineCompileQueue } from './pipeline-queue.ts'
 import bc7EncodeWgsl from './shaders/bc7-encode.wgsl?raw'
 
 type Bc7MipLevel = {
@@ -23,24 +24,17 @@ type Bc7MipLayout = {
   mips: Bc7MipLevel[]
 }
 
-const bc7Pipelines = new WeakMap<GPUDevice, DeferredComputePipeline>()
-
-/** Queue async compilation of the BC7 Mode 6 compute encoder so first tile upload never stalls. */
-export function warmBc7Pipeline(device: GPUDevice): DeferredComputePipeline {
-  let handle = bc7Pipelines.get(device)
-  if (!handle) {
-    handle = getPipelineCompileQueue(device).registerCompute(15, () => ({
-      label: 'BC7 Mode 6 compute pipeline',
-      layout: 'auto',
-      compute: {
-        module: device.createShaderModule({ label: 'BC7 Mode 6 compute encoder', code: bc7EncodeWgsl }),
-        entryPoint: 'encodeBc7Mode6',
-      },
-    }))
-    bc7Pipelines.set(device, handle)
-  }
-  return handle
-}
+// Queue async compilation before the first BC7 tile upload.
+export const warmBc7Pipeline = createDeviceCache(device =>
+  getPipelineCompileQueue(device).registerCompute(15, () => ({
+    label: 'BC7 Mode 6 compute pipeline',
+    layout: 'auto',
+    compute: {
+      module: device.createShaderModule({ label: 'BC7 Mode 6 compute encoder', code: bc7EncodeWgsl }),
+      entryPoint: 'encodeBc7Mode6',
+    },
+  })),
+)
 
 function getBc7Pipeline(device: GPUDevice): GPUComputePipeline {
   return warmBc7Pipeline(device).get()

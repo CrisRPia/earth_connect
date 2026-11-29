@@ -1,8 +1,7 @@
-import { cameraBasis, EARTH_AXIS, ease, SurfacePicker } from './geometry.ts'
+import { createMesh, cameraBasis, EARTH_AXIS, ease, SurfacePicker } from './geometry.ts'
 import { elevationAt } from './terrain.ts'
 import type { SourceBody } from '../workspace/solarCamera.ts'
 import type { SourcePoint } from '../workspace/solarScene.ts'
-import { getSharedMesh } from './surfacePipelines.ts'
 import type { SurfaceState } from './surfaceState.ts'
 
 export class SurfacePicking {
@@ -29,7 +28,7 @@ export class SurfacePicking {
   }
 
   private getPicker() {
-    const picker = (this.picker ??= new SurfacePicker(getSharedMesh()))
+    const picker = (this.picker ??= new SurfacePicker(createMesh()))
     picker.setSurface(
       ease(this.state.options.morph),
       this.state.terrain ? { heightAt: this.terrainHeight, exaggeration: this.state.displayedMeshRelief } : undefined,

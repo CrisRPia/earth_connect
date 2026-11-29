@@ -1,25 +1,15 @@
+import { createSolidTexture, createUniformBuffer } from '../shader-test/gpu.ts'
 import { FOV } from '../shader-test/geometry.ts'
 import { HALO_PARAMS_LAYOUT, SOLAR_COMMON_VIEW_LAYOUT } from '../shader-test/wgslLayouts.generated.ts'
 import { EARTH_EQUATORIAL_KM, ids } from './solarBodies.ts'
 import { dot, length, relativeToEye, scale, subtract, type SolarBodies, type SolarFrame } from './solarCamera.ts'
 import type { SolarPipelines } from './solarPipelines.ts'
-import { bindSceneBuffers, createUniformBuffer } from './solarUniforms.ts'
+import { bindSceneBuffers } from './solarUniforms.ts'
 
 const TAN_HALF_FOV = Math.tan(FOV / 2)
 const viewOffsets = SOLAR_COMMON_VIEW_LAYOUT.offsets
 const haloOffsets = HALO_PARAMS_LAYOUT.offsets
 const fullView = { centerX: 0, centerY: 0, scaleX: 1, scaleY: 1 }
-
-function createSkyPlaceholder(device: GPUDevice) {
-  const texture = device.createTexture({
-    label: 'Dark sky placeholder',
-    size: [1, 1],
-    format: 'rgba8unorm-srgb',
-    usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
-  })
-  device.queue.writeTexture({ texture: texture }, new Uint8Array([6, 6, 7, 255]), {}, [1, 1])
-  return texture
-}
 
 export class SolarView {
   readonly viewBuffer: GPUBuffer
@@ -53,7 +43,12 @@ export class SolarView {
       mipmapFilter: 'linear',
       maxAnisotropy: 4,
     })
-    this.skyPlaceholder = createSkyPlaceholder(device)
+    this.skyPlaceholder = createSolidTexture(
+      device,
+      'Dark sky placeholder',
+      'rgba8unorm-srgb',
+      new Uint8Array([6, 6, 7, 255]),
+    )
     this.skyGroup = this.bindSky(this.viewBuffer, this.skyPlaceholder)
     this.loupeSkyGroup = this.bindSky(this.loupeViewBuffer, this.skyPlaceholder)
     this.haloGroup = bindSceneBuffers(

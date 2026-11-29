@@ -10,6 +10,7 @@ import {
 } from './planetShaderSchema.ts'
 import { TILE_SIZE, WORKGROUP_SIZE, type ScoreManifest } from './manifest.ts'
 import { SCORE_MAX, SCORE_MISSING, scoreLookupLayout, sourceCodeWGSL } from './scoring.ts'
+import { wgslTokens } from './wgslLex.ts'
 
 export type ScoreShaderFieldDescriptor = Readonly<{
   name: string
@@ -27,170 +28,44 @@ export type EarthCellFieldDescriptor = Readonly<{
   description: string
 }>
 
+function measurement<Name extends string, Unit extends string, Description extends string>(
+  name: Name,
+  unit: Unit,
+  description: Description,
+) {
+  return { name, type: 'f32', kind: 'measurement', unit, description } as const
+}
+
+function coverage<Name extends string, Description extends string>(name: Name, description: Description) {
+  return { name, type: 'f32', kind: 'coverage', unit: '0–1', description } as const
+}
+
 export const SCORE_SHADER_FIELDS = [
-  { name: 'elevation_median_m', type: 'f32', kind: 'measurement', unit: 'm', description: 'Median terrain elevation' },
-  { name: 'slope_mean_deg', type: 'f32', kind: 'measurement', unit: '°', description: 'Mean terrain slope' },
-  {
-    name: 'relief_5km_m',
-    type: 'f32',
-    kind: 'measurement',
-    unit: 'm',
-    description: 'Elevation range across a 5 km neighborhood',
-  },
-  {
-    name: 'relief_21km_m',
-    type: 'f32',
-    kind: 'measurement',
-    unit: 'm',
-    description: 'Elevation range across a 21 km neighborhood',
-  },
-  {
-    name: 'tpi_5km_m',
-    type: 'f32',
-    kind: 'measurement',
-    unit: 'm',
-    description: 'Elevation relative to the surrounding 5 km terrain',
-  },
-  {
-    name: 'tpi_21km_m',
-    type: 'f32',
-    kind: 'measurement',
-    unit: 'm',
-    description: 'Elevation relative to the surrounding 21 km terrain',
-  },
-  {
-    name: 'annual_precip_mm',
-    type: 'f32',
-    kind: 'measurement',
-    unit: 'mm/year',
-    description: 'Annual total precipitation',
-  },
-  {
-    name: 'coldest_month_air_c',
-    type: 'f32',
-    kind: 'measurement',
-    unit: '°C',
-    description: 'Mean air temperature in the coldest month',
-  },
-  {
-    name: 'warmest_month_air_c',
-    type: 'f32',
-    kind: 'measurement',
-    unit: '°C',
-    description: 'Mean air temperature in the warmest month',
-  },
-  {
-    name: 'bare_fraction',
-    type: 'f32',
-    kind: 'measurement',
-    unit: '0–1',
-    description: 'Fraction of the cell with bare ground',
-  },
-  {
-    name: 'permanent_snow_ice_fraction',
-    type: 'f32',
-    kind: 'measurement',
-    unit: '0–1',
-    description: 'Fraction with permanent snow or ice',
-  },
-  {
-    name: 'permafrost_fraction',
-    type: 'f32',
-    kind: 'measurement',
-    unit: '0–1',
-    description: 'Fraction with mapped permafrost',
-  },
-  {
-    name: 'dominant_lithology_code',
-    type: 'f32',
-    kind: 'measurement',
-    unit: 'category code',
-    description: 'Dominant lithology class. Compare codes for equality.',
-  },
-  {
-    name: 'surface_day_c',
-    type: 'f32',
-    kind: 'measurement',
-    unit: '°C',
-    description: 'Daytime land surface temperature',
-  },
-  {
-    name: 'surface_night_c',
-    type: 'f32',
-    kind: 'measurement',
-    unit: '°C',
-    description: 'Nighttime land surface temperature',
-  },
-  {
-    name: 'surface_mean_c',
-    type: 'f32',
-    kind: 'measurement',
-    unit: '°C',
-    description: 'Mean land surface temperature',
-  },
-  {
-    name: 'surface_low_c',
-    type: 'f32',
-    kind: 'measurement',
-    unit: '°C',
-    description: 'Coldest land surface temperature composite',
-  },
-  {
-    name: 'surface_high_c',
-    type: 'f32',
-    kind: 'measurement',
-    unit: '°C',
-    description: 'Hottest land surface temperature composite',
-  },
-  {
-    name: 'surface_range_c',
-    type: 'f32',
-    kind: 'measurement',
-    unit: '°C',
-    description: 'Land surface temperature range',
-  },
-  {
-    name: 'landcover_valid_fraction',
-    type: 'f32',
-    kind: 'coverage',
-    unit: '0–1',
-    description: 'Valid land-cover observations',
-  },
-  {
-    name: 'terrain_valid_fraction',
-    type: 'f32',
-    kind: 'coverage',
-    unit: '0–1',
-    description: 'Valid terrain observations',
-  },
-  {
-    name: 'permafrost_valid_fraction',
-    type: 'f32',
-    kind: 'coverage',
-    unit: '0–1',
-    description: 'Valid permafrost observations',
-  },
-  {
-    name: 'surface_day_valid_fraction',
-    type: 'f32',
-    kind: 'coverage',
-    unit: '0–1',
-    description: 'Valid daytime surface temperature observations',
-  },
-  {
-    name: 'surface_night_valid_fraction',
-    type: 'f32',
-    kind: 'coverage',
-    unit: '0–1',
-    description: 'Valid nighttime surface temperature observations',
-  },
-  {
-    name: 'surface_paired_valid_fraction',
-    type: 'f32',
-    kind: 'coverage',
-    unit: '0–1',
-    description: 'Valid paired daytime and nighttime observations',
-  },
+  measurement('elevation_median_m', 'm', 'Median terrain elevation'),
+  measurement('slope_mean_deg', '°', 'Mean terrain slope'),
+  measurement('relief_5km_m', 'm', 'Elevation range across a 5 km neighborhood'),
+  measurement('relief_21km_m', 'm', 'Elevation range across a 21 km neighborhood'),
+  measurement('tpi_5km_m', 'm', 'Elevation relative to the surrounding 5 km terrain'),
+  measurement('tpi_21km_m', 'm', 'Elevation relative to the surrounding 21 km terrain'),
+  measurement('annual_precip_mm', 'mm/year', 'Annual total precipitation'),
+  measurement('coldest_month_air_c', '°C', 'Mean air temperature in the coldest month'),
+  measurement('warmest_month_air_c', '°C', 'Mean air temperature in the warmest month'),
+  measurement('bare_fraction', '0–1', 'Fraction of the cell with bare ground'),
+  measurement('permanent_snow_ice_fraction', '0–1', 'Fraction with permanent snow or ice'),
+  measurement('permafrost_fraction', '0–1', 'Fraction with mapped permafrost'),
+  measurement('dominant_lithology_code', 'category code', 'Dominant lithology class. Compare codes for equality.'),
+  measurement('surface_day_c', '°C', 'Daytime land surface temperature'),
+  measurement('surface_night_c', '°C', 'Nighttime land surface temperature'),
+  measurement('surface_mean_c', '°C', 'Mean land surface temperature'),
+  measurement('surface_low_c', '°C', 'Coldest land surface temperature composite'),
+  measurement('surface_high_c', '°C', 'Hottest land surface temperature composite'),
+  measurement('surface_range_c', '°C', 'Land surface temperature range'),
+  coverage('landcover_valid_fraction', 'Valid land-cover observations'),
+  coverage('terrain_valid_fraction', 'Valid terrain observations'),
+  coverage('permafrost_valid_fraction', 'Valid permafrost observations'),
+  coverage('surface_day_valid_fraction', 'Valid daytime surface temperature observations'),
+  coverage('surface_night_valid_fraction', 'Valid nighttime surface temperature observations'),
+  coverage('surface_paired_valid_fraction', 'Valid paired daytime and nighttime observations'),
 ] as const satisfies readonly ScoreShaderFieldDescriptor[]
 
 export const SCORE_MEASUREMENT_FIELDS: ReadonlySet<string> = new Set(
@@ -328,37 +203,22 @@ function sourceLocation(source: string, offset: number, length: number) {
 }
 
 function inspectSource(source: string) {
-  const lex = /\s+|\/\/[^\n]*|\/\*|[\p{ID_Start}_][\p{ID_Continue}_]*|[^]/gu
   let previous = ''
   let scoreLocation: ReturnType<typeof sourceLocation> | undefined
   const identifiers = new Set<string>()
-  for (let match = lex.exec(source); match; match = lex.exec(source)) {
-    const text = match[0]
-    if (text.startsWith('//') || /^\s/u.test(text)) continue
-    if (text === '/*') {
-      const comments = /\/\*|\*\//g
-      comments.lastIndex = lex.lastIndex
-      let depth = 1
-      for (let next = comments.exec(source); next; next = comments.exec(source)) {
-        depth += next[0] === '/*' ? 1 : -1
-        if (!depth) break
-      }
-      if (depth) break // Report the syntax error through the WGSL compiler.
-      lex.lastIndex = comments.lastIndex
-      continue
-    }
+  for (const { text, offset, identifier } of wgslTokens(source)) {
     if (previous === '@' && (text === 'group' || text === 'binding')) {
       throw new ScoreShaderError([
         {
-          ...sourceLocation(source, match.index, text.length),
+          ...sourceLocation(source, offset, text.length),
           message:
             'GPU resource bindings are supplied by the score engine. Use the EarthCell argument to access the data.',
           severity: 'error',
         },
       ])
     }
-    if (previous === 'fn' && text === 'score') scoreLocation = sourceLocation(source, match.index, text.length)
-    if (text.length > 1 || /[\p{ID_Start}_]/u.test(text)) identifiers.add(text)
+    if (previous === 'fn' && text === 'score') scoreLocation = sourceLocation(source, offset, text.length)
+    if (identifier) identifiers.add(text)
     previous = text
   }
   return { scoreLocation, identifiers }

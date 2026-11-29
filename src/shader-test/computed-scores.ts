@@ -8,12 +8,12 @@ import {
   tileCells,
   type ScoreBatch as Batch,
 } from './computed-score-layout.ts'
-import { uploadBuffer } from './gpu.ts'
+import { createAsyncDeviceCache, createDeviceCache, uploadBuffer } from './gpu.ts'
 import computedScoresWgsl from './shaders/computed-scores.wgsl?raw'
 import { BATCH_PARAMS_LAYOUT } from './wgslLayouts.generated.ts'
 import { MISSING, SIZE } from './world-grid.ts'
 
-export { computedScoreLayout, scoreMipCount }
+export { scoreMipCount }
 
 const bins = MISSING
 const histogramShards = 16
@@ -67,7 +67,6 @@ export function writeScoreLookup(device: GPUDevice, map: ScoreTextures, lookup: 
 }
 
 type Pipelines = { base: GPUComputePipeline; mip: GPUComputePipeline; summarize: GPUComputePipeline }
-const pipelines = new WeakMap<GPUDevice, Promise<Pipelines>>()
 
 type Scratch = {
   pack: GPUBuffer
@@ -77,7 +76,6 @@ type Scratch = {
   packBytes: number
   peakBytes: number
 }
-const scratchPools = new WeakMap<GPUDevice, Scratch[]>()
 
 function destroyScratch(scratch: Scratch) {
   scratch.pack.destroy()
@@ -86,16 +84,13 @@ function destroyScratch(scratch: Scratch) {
   scratch.summary.destroy()
 }
 
-function getScratchPool(device: GPUDevice) {
-  const cached = scratchPools.get(device)
-  if (cached) return cached
+const getScratchPool = createDeviceCache(device => {
   const pool: Scratch[] = []
-  scratchPools.set(device, pool)
   void device.lost.then(() => {
     for (const item of pool.splice(0)) destroyScratch(item)
   })
   return pool
-}
+})
 
 function acquireScratch(device: GPUDevice, packBytes: number, peakBytes: number): Scratch {
   const pool = getScratchPool(device)
@@ -128,10 +123,8 @@ function acquireScratch(device: GPUDevice, packBytes: number, peakBytes: number)
   }
 }
 
-function scorePipelines(device: GPUDevice) {
-  const cached = pipelines.get(device)
-  if (cached) return cached
-  const pending = checkedGpu(
+const scorePipelines = createAsyncDeviceCache<Pipelines>(device =>
+  checkedGpu(
     device,
     () => {
       const module = device.createShaderModule({ label: 'Native score tiles and max LODs', code: computedScoresWgsl })
@@ -159,13 +152,8 @@ function scorePipelines(device: GPUDevice) {
     base: await base,
     mip: await mip,
     summarize: await summarize,
-  }))
-  pipelines.set(device, pending)
-  void pending.catch(() => {
-    pipelines.delete(device)
-  })
-  return pending
-}
+  })),
+)
 
 export function warmComputedScorePipelines(device: GPUDevice) {
   ignoreRejection(scorePipelines(device))

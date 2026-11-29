@@ -21,7 +21,6 @@ import multiprocessing as mp
 import os
 import struct
 import time
-import urllib.error
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -39,10 +38,10 @@ from ecv3_format import (
     ecv3_tile_key,
     encode_height10_tile,
     encode_visual_tile_ecv32,
-    strip_avif_header,
     verify_ecv3_pack,
     write_ecv3_pack,
 )
+from r2_client import PLANET_R2
 
 Image.MAX_IMAGE_PIXELS = None
 
@@ -381,51 +380,6 @@ def _worker_dem(job):
     return key, half, res
 
 
-def remote_exists(upload_url: str, token: str, key: str) -> bool:
-    url = f"{upload_url.rstrip('/')}/{key.lstrip('/')}"
-    req = urllib.request.Request(
-        url,
-        method="HEAD",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "User-Agent": "EarthConnect-ECV3-Packer/1.0",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            return r.status == 200
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return False
-        raise
-
-
-def upload_file(path: Path, upload_url: str, token: str, key: str) -> None:
-    url = f"{upload_url.rstrip('/')}/{key.lstrip('/')}"
-    data = path.read_bytes()
-    for attempt in range(4):
-        try:
-            req = urllib.request.Request(
-                url,
-                data=data,
-                method="PUT",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "User-Agent": "EarthConnect-ECV3-Packer/1.0",
-                    "Content-Type": "application/octet-stream",
-                    "Content-Length": str(len(data)),
-                },
-            )
-            with urllib.request.urlopen(req, timeout=180) as r:
-                if 200 <= r.status < 300:
-                    return
-                raise IOError(f"Upload HTTP {r.status}")
-        except Exception:
-            if attempt == 3:
-                raise
-            time.sleep(2.0 * (attempt + 1))
-
-
 def _build_band_mips(
     fine: np.ndarray,
     pad_top: int,
@@ -520,16 +474,9 @@ def _encode_albedo_band(
                     continue
                 kept_v += 1
                 tpl_id, avif_b, grain_u8, used_q = res
-                hdr, obu, ioff, moff = strip_avif_header(avif_b)
-                if tpl_id not in templates_by_half[half]:
-                    templates_by_half[half][tpl_id] = (hdr, ioff, moff)
                 records_by_half[half].append(
-                    Ecv3Record(
-                        key=key,
-                        tpl_id=tpl_id,
-                        obu=obu,
-                        grain_u8=grain_u8,
-                        quality=used_q,
+                    Ecv3Record.from_avif(
+                        templates_by_half[half], key, tpl_id, avif_b, grain_u8=grain_u8, quality=used_q
                     )
                 )
         _G_BAND = _G_UP = None
@@ -637,17 +584,8 @@ def _encode_dem_band(
                     continue
                 kept_d += 1
                 avif_b, aux, used_q = res
-                hdr, obu, ioff, moff = strip_avif_header(avif_b)
-                if TPL_HEIGHT10 not in templates_by_half[half]:
-                    templates_by_half[half][TPL_HEIGHT10] = (hdr, ioff, moff)
                 records_by_half[half].append(
-                    Ecv3Record(
-                        key=key,
-                        tpl_id=TPL_HEIGHT10,
-                        obu=obu,
-                        quality=used_q,
-                        aux=aux,
-                    )
+                    Ecv3Record.from_avif(templates_by_half[half], key, TPL_HEIGHT10, avif_b, quality=used_q, aux=aux)
                 )
         _G_BAND = _G_UP = None
         del up_arr, band_arr
@@ -680,7 +618,7 @@ def pack_band(
 
     if not force:
         if upload_url and upload_token:
-            if all(remote_exists(upload_url, upload_token, k) for k in remote_keys):
+            if all(PLANET_R2.exists(upload_url, upload_token, key) for key in remote_keys):
                 print(
                     f"[{body} band {band_idx:02d}] Already uploaded to R2, skipping.",
                     flush=True,
@@ -732,7 +670,7 @@ def pack_band(
         )
         if upload_url and upload_token:
             t_up = time.time()
-            upload_file(out_p, upload_url, upload_token, remote_keys[half])
+            PLANET_R2.upload(upload_url, upload_token, remote_keys[half], out_p)
             print(
                 f"  Uploaded {remote_keys[half]} in {time.time() - t_up:.1f}s",
                 flush=True,

@@ -12,9 +12,7 @@ import {
   EQUAL_EARTH_HALF_WIDTH,
   equalEarthInverse,
   equalEarthProject,
-  FOV,
   grabCenter,
-  grabRotation,
   orbitRotation,
   pickSurface,
   SurfacePicker,
@@ -48,6 +46,7 @@ import {
   unpackEcv3HeightBounds,
 } from '../src/shader-test/ecv3.ts'
 import { paintTilePageTable, toPackHandle } from '../src/shader-test/virtual-tiles.ts'
+import { getCachedResource } from '../src/shader-test/gpuCache.ts'
 import { PipelineCompileQueue } from '../src/shader-test/pipeline-queue.ts'
 import { contourDetail } from '../src/shader-test/contours.ts'
 import { CELL, MISSING, RADIUS, SIZE, cellAddress, tileRow, tileX, worldTiles } from '../src/shader-test/world-grid.ts'
@@ -68,6 +67,20 @@ const camera: Camera = { yaw: 0, pitch: 0, distance: 6, aspect: 1.5 }
 const mesh = createMesh()
 const close = (actual: number, expected: number, tolerance = 1e-5) =>
   assert.ok(Math.abs(actual - expected) < tolerance, `${actual} ≠ ${expected}`)
+
+test('GPU resource waits can abort independently and failed work can retry', async () => {
+  const cache = new Map<string, Promise<number>>()
+  const work = Promise.withResolvers<number>()
+  const controller = new AbortController()
+  const aborted = getCachedResource(cache, 'resource', () => work.promise, controller.signal)
+  controller.abort()
+  await assert.rejects(aborted, { name: 'AbortError' })
+  const shared = getCachedResource(cache, 'resource', () => Promise.resolve(0))
+  assert.equal(shared, work.promise)
+  work.reject(new Error('upload failed'))
+  await assert.rejects(shared, /upload failed/)
+  assert.equal(await getCachedResource(cache, 'resource', () => Promise.resolve(1)), 1)
+})
 
 test('GPU score tile batches honor manifest address order across texture banks', () => {
   const manifest = parseManifest(
@@ -345,30 +358,6 @@ test('keyboard orbit follows screen directions through poles, upside down and af
       0,
       1e-12,
     )
-})
-
-test('arcball keeps a grabbed terrain point attached and restores its starting orientation after a loop', () => {
-  const smallMesh = createMesh(96, 48)
-  for (const distance of [1.035, 1.3, 3.8, 9])
-    for (const pitch of [-Math.PI, -Math.PI / 2, 0, Math.PI / 2, 1.8, Math.PI]) {
-      const start = { ...camera, distance, rotation: orbitRotation(orbitRotation([0, 0, 0, 1], 0.7, 0), 0, pitch) }
-      const extent = Math.min(0.7, 0.75 / (Math.tan(FOV / 2) * Math.sqrt(distance * distance - 1)))
-      const terrain = { heightAt: () => 1300, exaggeration: 20 }
-      const anchor = pickSurface((extent * 0.2) / start.aspect, extent * 0.1, start, 1, smallMesh, terrain)
-      assert.ok(anchor)
-      for (const [x, y] of [
-        [0.3, -0.4],
-        [-0.6, 0.2],
-        [0.6, 0.3],
-        [0.2, 0.1],
-      ]) {
-        const target = [(extent * x) / start.aspect, extent * y]
-        const view = { ...start, rotation: grabRotation(start, anchor.position, target[0], target[1]) }
-        const projected = project(anchor.position, view)
-        projected.forEach((value, i) => close(value, target[i], 2e-5))
-        if (x === 0.2 && y === 0.1) view.rotation.forEach((value, i) => close(value, start.rotation[i], 1e-10))
-      }
-    }
 })
 
 test('production globe drag scales with altitude and restores orientation on return to grab point', () => {

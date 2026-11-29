@@ -11,7 +11,6 @@ struct PostUniforms {
   exposure: f32,
   bloomGlow: f32,
   pixelRatio: f32,
-  showDataBoundary: f32,
   displayOnlyHover: f32,
   hoverBody: f32,
   outSizePx: vec2f,

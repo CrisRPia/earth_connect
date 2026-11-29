@@ -1,3 +1,4 @@
+import { canonicalPoint } from '../earth-score/planetaryCoordinates.ts'
 import {
   freezePlanetaryShaderPoint,
   type PlanetaryShaderData,
@@ -10,7 +11,7 @@ import { SurfaceRenderer } from '../shader-test/renderer.ts'
 import { scoreManifestUrl, type WorkspaceAssets } from './workspaceAssets.ts'
 import type { SolarFocus } from './solarCamera.ts'
 import { SolarScene } from './solarScene.ts'
-import { canonicalPoint, coordinatesValid, pointKey } from './planetaryPointCache.ts'
+import { coordinatesValid, pointKey } from './planetaryPointCache.ts'
 import { createEarthWorkspaceResources, type EarthWorkspaceResources } from './earthWorkspaceResources.ts'
 import type { PlanetaryCall } from './planetaryShaderAnalysis.ts'
 import { endStartupSpan, startStartupSpan } from './startupTiming.ts'

@@ -7,6 +7,7 @@ import { EARTH_CONNECT_WORDMARK } from './constellationData.ts'
 import { CrewPortraitStage } from './CrewPortraitStage.tsx'
 import { formatCoord, TEAM_MEMBERS, type TeamMember } from './editorialData.ts'
 import { CoordFlow, EdTooltip } from './editorialUi.tsx'
+import { observeSection } from './sectionVisibility.ts'
 
 const BIO_VARIANTS = {
   enter: (dir: number) => ({ opacity: 0, x: dir * 16 }),
@@ -56,30 +57,18 @@ function useCrewVisibility(scrollerRef: React.RefObject<HTMLElement | null>) {
       removeScroll = () => scroller.removeEventListener('scroll', onScroll)
     }
 
-    if (!el || typeof IntersectionObserver === 'undefined') {
-      setMounted(true)
+    const disconnect = observeSection(el, scroller, '400px 0px', visible => {
+      if (visible) mountStage()
+      setVisible(visible)
+    })
+    if (!disconnect) {
+      mountStage()
       setVisible(true)
-      return () => {
-        cancelIdle?.()
-        removeScroll?.()
-      }
     }
-    const io = new IntersectionObserver(
-      entries => {
-        for (const entry of entries) {
-          if (entry.target === el) {
-            if (entry.isIntersecting) mountStage()
-            setVisible(entry.isIntersecting)
-          }
-        }
-      },
-      { root: scroller, rootMargin: '400px 0px 400px 0px', threshold: 0.01 },
-    )
-    io.observe(el)
     return () => {
       cancelIdle?.()
       removeScroll?.()
-      io.disconnect()
+      disconnect?.()
     }
   }, [scrollerRef])
 

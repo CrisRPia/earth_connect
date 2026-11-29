@@ -79,9 +79,9 @@ export class SurfaceDisplay {
   }
 
   finishFrame(encoder: GPUCommandEncoder, frame: RenderFrame, rect: DOMRect, loupeOverlay: LoupeOverlay | null) {
-    const { hero, hdr, redraw, display, annotations, drawSystemOrbits } = frame
+    const { hero, hdr, redraw, display, drawSystemOrbits } = frame
     const { sceneFrame, motion } = frame.view
-    const { hover, earthBoundary } = frame.interaction
+    const { hover } = frame.interaction
     const { ratio } = frame.size
     const { useLowRes, tile } = frame.resolution
     const { options, solarFocus, context, post } = this.state
@@ -97,7 +97,6 @@ export class SurfaceDisplay {
           exposure: options.exposure,
           glow: options.bloom,
           ratio,
-          dataBoundary: options.dataBoundary && solarFocus === 'earth',
           cursor: hover ? null : cursorScreen,
           hoverScreen: hover ? cursorScreen : null,
           hoverBody,
@@ -111,7 +110,7 @@ export class SurfaceDisplay {
           postScene: sceneFrame && hero?.postScene ? this.postScene : undefined,
         },
         redraw,
-        display || (annotations && earthBoundary),
+        display,
       )
     } finally {
       this.presenting = undefined
@@ -213,19 +212,16 @@ export class SurfaceDisplay {
 
   writeDrawTelemetry(frame: RenderFrame, built: FrameBuilds) {
     const { telemetry } = this.state
-    const { detail, redraw, annotations, hero, renderEarth } = frame
+    const { detail, redraw, annotations } = frame
     const { width, height } = frame.size
-    const { sceneFrame, solar, flying } = frame.view
+    const { sceneFrame, flying } = frame.view
     const { skipAnnotations } = frame.interaction
     telemetry.set('contourDetail', `${detail[0].toFixed(3)},${detail[1].toFixed(3)}`)
     telemetry.set('samples', '4')
     if (sceneFrame) this.writeMotionTelemetry(built.motion, flying)
     telemetry.set('renderSize', `${width} × ${height}`)
     if (annotations && !skipAnnotations) telemetry.increment('annotationDraws')
-    if (redraw) {
-      telemetry.increment('sceneDraws')
-      if (solar) this.writeFrameSource(solar, hero, renderEarth)
-    }
+    if (redraw) telemetry.increment('sceneDraws')
   }
 
   private writeMotionTelemetry(motion: boolean, flying: boolean) {
@@ -238,20 +234,9 @@ export class SurfaceDisplay {
     }
   }
 
-  private writeFrameSource(solar: SolarScene, hero: HeroStage | undefined, renderEarth: boolean) {
+  writeFrameSource(settled: boolean) {
     const { telemetry } = this.state
-    const needsSolarTerrain = Boolean(hero) || this.state.solarFocus === 'moon' || this.state.solarFocus === 'mars'
-    const settled =
-      renderEarth &&
-      (!this.state.options.imagery || this.state.earthReady) &&
-      this.state.terrain &&
-      solar.skySettled &&
-      (!needsSolarTerrain || solar.terrainReady) &&
-      (!hero || Boolean(this.state.computed))
     telemetry.set('frameSource', settled ? telemetry.get('source') || 'surface' : '')
-    // Defer Moon & Mars terrain/8K albedo loading until Earth has settled its first frame
-    // so startup CPU cores and GPU queue fences stay dedicated to Earth + scoring.
-    if (settled && !solar.terrainReady) solar.loadTerrain()
   }
 
   writeDisplayTelemetry(frame: RenderFrame, built: FrameBuilds, loupeOverlay: LoupeOverlay | null) {

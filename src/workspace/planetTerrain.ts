@@ -1,9 +1,10 @@
+import { createUniformBuffer } from '../shader-test/gpu.ts'
 import type { Vec3 } from '../shader-test/geometry.ts'
 import { CUBE_INSTANCE_FLOATS, MAX_PATCH_INSTANCES, type PlanetPatchSelectArgs } from '../shader-test/quadtreeLod.ts'
 import type { ReadonlyVec3 } from '../shader-test/vec3.ts'
 import { ANNOTATION_VIEW_LAYOUT } from '../shader-test/wgslLayouts.generated.ts'
 import type { TerrainLoader } from './earthWorkspaceResources.ts'
-import { getPlanetCache, loadPlanetAssets, sharedPatchMesh, type SharedBodyTerrain } from './planetTerrainAssets.ts'
+import { getPlanetCache, loadPlanetAssets, type SharedBodyTerrain } from './planetTerrainAssets.ts'
 import { PLANET_TERRAIN_SETTINGS as settings, type TerrainBody } from './planetTerrainMesh.ts'
 import { getPlanetPipelines, type PlanetPipelines } from './planetTerrainPipelines.ts'
 import {
@@ -16,14 +17,6 @@ import {
 } from './planetTerrainUniforms.ts'
 import { PlanetTileCache, type PlanetTileView } from './planetTiles.ts'
 import type { WorkspaceAssets } from './workspaceAssets.ts'
-
-export {
-  buildPlanetPickingMesh,
-  buildPlanetTerrain,
-  type PlanetPickingMesh,
-  type PlanetTerrain,
-  type TerrainBody,
-} from './planetTerrainMesh.ts'
 
 type PlanetTerrainCreateArgs = {
   device: GPUDevice
@@ -38,23 +31,25 @@ type PlanetTerrainCreateArgs = {
 
 type PatchViewport = { matrix: Float32Array; width?: number; height?: number }
 
+type GpuTerrainView = {
+  parameters: Float32Array<ArrayBuffer>
+  uniform: GPUBuffer
+  bindGroup: GPUBindGroup
+  patchInstances: Float32Array<ArrayBuffer>
+  patchInstanceBuffer: GPUBuffer
+}
+
 type GpuTerrain = {
   shared: SharedBodyTerrain
   albedo: GPUTexture
   albedoSampler: GPUSampler
-  parameters: Float32Array<ArrayBuffer>
-  uniform: GPUBuffer
-  bindGroup: GPUBindGroup
-  loupeParameters: Float32Array<ArrayBuffer>
-  loupeUniform: GPUBuffer
-  loupeBindGroup: GPUBindGroup
+  main: GpuTerrainView
+  loupe: GpuTerrainView
   annotationUniform: GPUBuffer
   annotationBindGroup: GPUBindGroup
   smallAnnotationParameters: Float32Array<ArrayBuffer>
   smallAnnotationUniform: GPUBuffer
   smallAnnotationBindGroup: GPUBindGroup
-  patchInstances: Float32Array<ArrayBuffer>
-  patchInstanceBuffer: GPUBuffer
   lastPatchMatrix: Float32Array
   fallbackEye: Vec3
   lastPatchEye: [number, number, number]
@@ -62,15 +57,14 @@ type GpuTerrain = {
   lastPatchHeight: number
   lastPatchReliefFade: number
   lastPatchCount: number
-  loupePatchInstances: Float32Array<ArrayBuffer>
-  loupePatchInstanceBuffer: GPUBuffer
 }
 
 function drawPatches(pass: GPURenderPassEncoder, shared: SharedBodyTerrain, instances: GPUBuffer, count: number) {
-  pass.setVertexBuffer(0, shared.patchVertices)
+  const { vertexBuffer, indexBuffer, indexCount } = shared.patchMesh
+  pass.setVertexBuffer(0, vertexBuffer)
   pass.setVertexBuffer(1, instances)
-  pass.setIndexBuffer(shared.patchIndices, 'uint16')
-  pass.drawIndexed(sharedPatchMesh.indexCount, count)
+  pass.setIndexBuffer(indexBuffer, 'uint16')
+  pass.drawIndexed(indexCount, count)
 }
 
 async function loadPlanetBodies(
@@ -199,16 +193,30 @@ export class PlanetTerrainRenderer {
 
   private rebindAll() {
     if (this.destroyed) return
-    for (const [body, data] of this.bodies) {
-      data.bindGroup = this.createBodyBindGroup(body, data.uniform, data.shared, data.albedo, data.albedoSampler)
-      data.loupeBindGroup = this.createBodyBindGroup(
-        body,
-        data.loupeUniform,
-        data.shared,
-        data.albedo,
-        data.albedoSampler,
-      )
+    for (const [body, { main, loupe, shared, albedo, albedoSampler }] of this.bodies) {
+      for (const view of [main, loupe]) {
+        view.bindGroup = this.createBodyBindGroup(body, view.uniform, shared, albedo, albedoSampler)
+      }
     }
+  }
+
+  private createBodyView(
+    label: string,
+    body: TerrainBody,
+    shared: SharedBodyTerrain,
+    albedo: GPUTexture,
+    albedoSampler: GPUSampler,
+  ): GpuTerrainView {
+    const parameters = createPlanetTerrainParameters(body, shared.radius)
+    const uniform = createUniformBuffer(this.device, `${label} terrain parameters`, parameters.byteLength)
+    const bindGroup = this.createBodyBindGroup(body, uniform, shared, albedo, albedoSampler)
+    const patchInstances = new Float32Array(MAX_PATCH_INSTANCES * CUBE_INSTANCE_FLOATS)
+    const patchInstanceBuffer = this.device.createBuffer({
+      label: `${label} quadtree patch instances`,
+      size: patchInstances.byteLength,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    })
+    return { parameters, uniform, bindGroup, patchInstances, patchInstanceBuffer }
   }
 
   private attach(body: TerrainBody, shared: SharedBodyTerrain, albedo: GPUTexture) {
@@ -222,25 +230,9 @@ export class PlanetTerrainRenderer {
       minFilter: 'linear',
       mipmapFilter: 'linear',
     }))
-    const parameters = createPlanetTerrainParameters(body, shared.radius)
-    const uniform = device.createBuffer({
-      label: `${body} terrain parameters`,
-      size: parameters.byteLength,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    })
-    const bindGroup = this.createBodyBindGroup(body, uniform, shared, albedo, albedoSampler)
-    const loupeParameters = new Float32Array(parameters)
-    const loupeUniform = device.createBuffer({
-      label: `${body} loupe terrain parameters`,
-      size: loupeParameters.byteLength,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    })
-    const loupeBindGroup = this.createBodyBindGroup(body, loupeUniform, shared, albedo, albedoSampler)
-    const annotationUniform = device.createBuffer({
-      label: `${body} annotation camera`,
-      size: ANNOTATION_VIEW_LAYOUT.byteSize,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    })
+    const main = this.createBodyView(body, body, shared, albedo, albedoSampler)
+    const loupe = this.createBodyView(`${body} loupe`, body, shared, albedo, albedoSampler)
+    const annotationUniform = createUniformBuffer(device, `${body} annotation camera`, ANNOTATION_VIEW_LAYOUT.byteSize)
     const annotationBindGroup = device.createBindGroup({
       layout: this.annotationLayout,
       entries: [
@@ -249,45 +241,27 @@ export class PlanetTerrainRenderer {
         { binding: 2, resource: shared.sampler },
       ],
     })
-    const smallAnnotationParameters = new Float32Array(parameters)
-    const smallAnnotationUniform = device.createBuffer({
-      label: `${body} small annotation parameters`,
-      size: smallAnnotationParameters.byteLength,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    })
+    const smallAnnotationParameters = new Float32Array(main.parameters)
+    const smallAnnotationUniform = createUniformBuffer(
+      device,
+      `${body} small annotation parameters`,
+      smallAnnotationParameters.byteLength,
+    )
     const smallAnnotationBindGroup = device.createBindGroup({
       layout: this.smallAnnotationLayout,
       entries: [{ binding: 0, resource: { buffer: smallAnnotationUniform } }],
-    })
-    const patchInstances = new Float32Array(MAX_PATCH_INSTANCES * CUBE_INSTANCE_FLOATS)
-    const patchInstanceBuffer = device.createBuffer({
-      label: `${body} quadtree patch instances`,
-      size: patchInstances.byteLength,
-      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-    })
-    const loupePatchInstances = new Float32Array(MAX_PATCH_INSTANCES * CUBE_INSTANCE_FLOATS)
-    const loupePatchInstanceBuffer = device.createBuffer({
-      label: `${body} loupe quadtree patch instances`,
-      size: loupePatchInstances.byteLength,
-      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
     })
     this.bodies.set(body, {
       shared,
       albedo,
       albedoSampler,
-      parameters,
-      uniform,
-      bindGroup,
-      loupeParameters,
-      loupeUniform,
-      loupeBindGroup,
+      main,
+      loupe,
       annotationUniform,
       annotationBindGroup,
       smallAnnotationParameters,
       smallAnnotationUniform,
       smallAnnotationBindGroup,
-      patchInstances,
-      patchInstanceBuffer,
       lastPatchMatrix: new Float32Array(16),
       fallbackEye: [0, 0, shared.radius * 4],
       lastPatchEye: [NaN, NaN, NaN],
@@ -295,8 +269,6 @@ export class PlanetTerrainRenderer {
       lastPatchHeight: -1,
       lastPatchReliefFade: -1,
       lastPatchCount: 0,
-      loupePatchInstances,
-      loupePatchInstanceBuffer,
     })
   }
 
@@ -328,7 +300,11 @@ export class PlanetTerrainRenderer {
     return parts.join(' ')
   }
 
-  getTerrain(body: TerrainBody) {
+  hasBody(body: TerrainBody) {
+    return this.bodies.has(body)
+  }
+
+  getPickingMesh(body: TerrainBody) {
     return this.bodies.get(body)?.shared.getMesh()
   }
 
@@ -362,16 +338,8 @@ export class PlanetTerrainRenderer {
     if (same) return data.lastPatchCount
 
     this.setPatchView(view, eyeKm, settings[body].relief, reliefFade)
-    const patchCount = data.shared.quadtree.selectPatches(data.patchInstances, this.patchView)
-    if (patchCount > 0) {
-      this.device.queue.writeBuffer(
-        data.patchInstanceBuffer,
-        0,
-        data.patchInstances,
-        0,
-        patchCount * CUBE_INSTANCE_FLOATS,
-      )
-    }
+    const patchCount = data.shared.quadtree.selectPatches(data.main.patchInstances, this.patchView)
+    if (patchCount > 0) this.uploadPatchInstances(data.main, patchCount)
     data.lastPatchMatrix.set(matrix)
     data.lastPatchEye[0] = eyeKm[0]
     data.lastPatchEye[1] = eyeKm[1]
@@ -381,6 +349,10 @@ export class PlanetTerrainRenderer {
     data.lastPatchReliefFade = reliefFade
     data.lastPatchCount = patchCount
     return patchCount
+  }
+
+  private uploadPatchInstances({ patchInstanceBuffer, patchInstances }: GpuTerrainView, count: number) {
+    this.device.queue.writeBuffer(patchInstanceBuffer, 0, patchInstances, 0, count * CUBE_INSTANCE_FLOATS)
   }
 
   private setPatchView(
@@ -401,30 +373,30 @@ export class PlanetTerrainRenderer {
   drawAnnotation(pass: GPURenderPassEncoder, body: TerrainBody, args: PlanetTerrainAnnotationArgs) {
     const data = this.bodies.get(body)
     if (!data) return
-    const { matrix, reliefFade = 1, includeCoverage = false, isSmall, smallView, eye } = args
+    const { matrix, reliefFade = 1, isSmall, smallView, eye } = args
     if (isSmall && smallView) {
       const { smallAnnotationParameters, smallAnnotationUniform, smallAnnotationBindGroup } = data
       writePlanetViewUniform(smallAnnotationParameters, args)
       this.device.queue.writeBuffer(smallAnnotationUniform, 0, smallAnnotationParameters)
-      pass.setPipeline(this.pipelines.getAnnotationSmall(includeCoverage))
+      pass.setPipeline(this.pipelines.getAnnotationSmall())
       pass.setBindGroup(0, smallAnnotationBindGroup)
       pass.draw(6)
       return
     }
-    const { shared, annotationUniform, annotationBindGroup, patchInstanceBuffer } = data
+    const { shared, annotationUniform, annotationBindGroup, main } = data
     const patchCount = this.prepareMainPatches(data, body, args, eye ?? data.fallbackEye, reliefFade)
     if (!patchCount) return
     writePlanetAnnotationUniform(this.annotationScratch, body, matrix, shared.radius, reliefFade)
     this.device.queue.writeBuffer(annotationUniform, 0, this.annotationScratch)
-    pass.setPipeline(this.pipelines.getAnnotation(includeCoverage))
+    pass.setPipeline(this.pipelines.getAnnotation())
     pass.setBindGroup(0, annotationBindGroup)
-    drawPatches(pass, shared, patchInstanceBuffer, patchCount)
+    drawPatches(pass, shared, main.patchInstanceBuffer, patchCount)
   }
 
   draw(pass: GPURenderPassEncoder, body: TerrainBody, args: PlanetTerrainDrawArgs) {
     const data = this.bodies.get(body)
     if (!data) return
-    const { shared, parameters, uniform, bindGroup, patchInstanceBuffer } = data
+    const { parameters, uniform, bindGroup, patchInstanceBuffer } = data.main
     const { eye, isSmall, reliefFade = 1, tileFade = 1 } = args
     writePlanetSurfaceUniform(parameters, args, this.tiles.ready(body) ? tileFade : 0)
     this.device.queue.writeBuffer(uniform, 0, parameters)
@@ -438,48 +410,34 @@ export class PlanetTerrainRenderer {
     if (!patchCount) return
     pass.setPipeline(this.pipeline)
     pass.setBindGroup(0, bindGroup)
-    drawPatches(pass, shared, patchInstanceBuffer, patchCount)
+    drawPatches(pass, data.shared, patchInstanceBuffer, patchCount)
   }
 
   drawLoupe(pass: GPURenderPassEncoder, body: TerrainBody, args: PlanetTerrainDrawArgs) {
     const data = this.bodies.get(body)
     if (!data) return
-    const { shared, loupeParameters, loupeUniform, loupeBindGroup, loupePatchInstances, loupePatchInstanceBuffer } =
-      data
+    const { shared, loupe } = data
     this.setPatchView(args, args.eye, settings[body].relief, 1)
-    const patchCount = shared.quadtree.selectPatches(loupePatchInstances, this.patchView)
+    const patchCount = shared.quadtree.selectPatches(loupe.patchInstances, this.patchView)
     if (!patchCount) return
-    writePlanetSurfaceUniform(loupeParameters, args, Number(this.tiles.ready(body)))
-    this.device.queue.writeBuffer(loupeUniform, 0, loupeParameters)
-    this.device.queue.writeBuffer(
-      loupePatchInstanceBuffer,
-      0,
-      loupePatchInstances,
-      0,
-      patchCount * CUBE_INSTANCE_FLOATS,
-    )
+    writePlanetSurfaceUniform(loupe.parameters, args, Number(this.tiles.ready(body)))
+    this.device.queue.writeBuffer(loupe.uniform, 0, loupe.parameters)
+    this.uploadPatchInstances(loupe, patchCount)
     pass.setPipeline(this.pipeline)
-    pass.setBindGroup(0, loupeBindGroup)
-    drawPatches(pass, shared, loupePatchInstanceBuffer, patchCount)
+    pass.setBindGroup(0, loupe.bindGroup)
+    drawPatches(pass, shared, loupe.patchInstanceBuffer, patchCount)
   }
 
   destroy() {
     this.destroyed = true
     this.unsubscribeTiles()
-    for (const {
-      uniform,
-      loupeUniform,
-      annotationUniform,
-      smallAnnotationUniform,
-      patchInstanceBuffer,
-      loupePatchInstanceBuffer,
-    } of this.bodies.values()) {
-      uniform.destroy()
-      loupeUniform.destroy()
+    for (const { main, loupe, annotationUniform, smallAnnotationUniform } of this.bodies.values()) {
+      for (const view of [main, loupe]) {
+        view.uniform.destroy()
+        view.patchInstanceBuffer.destroy()
+      }
       annotationUniform.destroy()
       smallAnnotationUniform.destroy()
-      patchInstanceBuffer.destroy()
-      loupePatchInstanceBuffer.destroy()
     }
     this.bodies.clear()
   }

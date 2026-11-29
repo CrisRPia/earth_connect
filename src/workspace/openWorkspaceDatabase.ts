@@ -43,3 +43,24 @@ export function openWorkspaceDatabase<Schema extends DBSchema>(
     }
   })
 }
+
+export function createCachedWorkspaceDatabase<Schema extends DBSchema>(
+  name: string,
+  upgrade: OpenDBCallbacks<Schema>['upgrade'],
+) {
+  let cached: Promise<IDBPDatabase<Schema> | undefined> | undefined
+  return () => {
+    if (cached) return cached
+    const invalidate = () => {
+      if (cached === pending) cached = undefined
+    }
+    const pending = openWorkspaceDatabase<Schema>(name, upgrade, { blocking: invalidate, terminated: invalidate }).then(
+      db => {
+        if (!db) invalidate()
+        return db
+      },
+    )
+    cached = pending
+    return pending
+  }
+}

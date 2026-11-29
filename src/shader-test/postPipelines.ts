@@ -1,10 +1,9 @@
-import { joinWgsl, shaderModule } from './gpu.ts'
+import { createDeviceCache, getCachedResource, joinWgsl, shaderModule } from './gpu.ts'
 import { getPipelineCompileQueue } from './pipeline-queue.ts'
 import { motionBlurShader } from './motion-blur.ts'
 import bloomWgsl from './shaders/bloom.wgsl?raw'
 import colorWgsl from './shaders/color.wgsl?raw'
 import compositionWgsl from './shaders/composition.wgsl?raw'
-import coverageWgsl from './shaders/coverage.wgsl?raw'
 import cursorWgsl from './shaders/cursor.wgsl?raw'
 import equalEarthWgsl from './shaders/equal-earth.wgsl?raw'
 import fullscreenWgsl from './shaders/fullscreen.wgsl?raw'
@@ -15,7 +14,7 @@ import quadWgsl from './shaders/quad.wgsl?raw'
 import reticleWgsl from './shaders/reticle.wgsl?raw'
 
 const bloomShader = joinWgsl(fullscreenWgsl, bloomWgsl)
-const compositionShader = joinWgsl(fullscreenWgsl, postUniformsWgsl, colorWgsl, coverageWgsl, compositionWgsl)
+const compositionShader = joinWgsl(fullscreenWgsl, postUniformsWgsl, colorWgsl, compositionWgsl)
 const presentationShader = joinWgsl(
   fullscreenWgsl,
   postUniformsWgsl,
@@ -48,24 +47,16 @@ export type PostPipelines = {
   backdropBlit?: GPURenderPipeline
 }
 
-const postPipelines = new WeakMap<GPUDevice, Map<string, Promise<PostPipelines>>>()
+const postPipelines = createDeviceCache(() => new Map<string, Promise<PostPipelines>>())
 
 export function getPostPipelines(
   device: GPUDevice,
   format: GPUTextureFormat,
   reverseDepth: boolean,
 ): Promise<PostPipelines> {
-  const byKey = postPipelines.get(device) ?? new Map<string, Promise<PostPipelines>>()
-  postPipelines.set(device, byKey)
-  const key = `${format}:${reverseDepth}`
-  const cached = byKey.get(key)
-  if (cached) return cached
-  const pending = compilePostPipelines(device, format, reverseDepth)
-  byKey.set(key, pending)
-  void pending.catch(() => {
-    if (byKey.get(key) === pending) byKey.delete(key)
-  })
-  return pending
+  return getCachedResource(postPipelines(device), `${format}:${reverseDepth}`, () =>
+    compilePostPipelines(device, format, reverseDepth),
+  )
 }
 
 async function compilePostPipelines(
@@ -92,7 +83,7 @@ async function compilePostPipelines(
       fragment: { module: bloom, entryPoint: 'bloomFragment', targets: [{ format: 'rgba16float' }] },
     }),
     device.createRenderPipelineAsync({
-      label: 'Cached tone map and coverage',
+      label: 'Cached tone map',
       layout: 'auto',
       vertex: vertex(composition),
       fragment: { module: composition, entryPoint: 'compositeFragment', targets: [{ format }] },

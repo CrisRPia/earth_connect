@@ -2,14 +2,13 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import '../index.css'
 import type { createSurfaceDevicePool } from '../shader-test/surface-device.ts'
-import { readShaderProject, type ShaderProject } from './shaderProject.ts'
 import { WorkspaceStartup } from './WorkspaceStartup.tsx'
 import type { WorkspaceAssets } from './workspaceAssets.ts'
 import { startWorkspacePrewarm, type WorkspacePrewarm } from './workspacePrewarm.ts'
 import type { loadWorkspaceRelease } from './workspaceRelease.ts'
 
 import { EarthConnectShell } from './sharedSkyPagesShell.tsx'
-import { loadWorkspaceModule, routeFromLocation, type SharedSkyWorkspaceComponent } from './sharedSkyPagesNavigation.ts'
+import { loadPagesWorkspace, routeFromLocation } from './sharedSkyPagesNavigation.ts'
 
 function createOpener(
   devicePool?: ReturnType<typeof createSurfaceDevicePool>,
@@ -29,17 +28,8 @@ function createOpener(
     }
     signal.addEventListener('abort', prewarm.dispose, { once: true })
 
-    let initialWorkspaceComponent: SharedSkyWorkspaceComponent | null = null
-    let initialProject: ShaderProject | null = null
-    if (routeFromLocation() === 'workspace') {
-      const [{ default: SharedSkyWorkspace }, loadedProject] = await Promise.all([
-        loadWorkspaceModule(),
-        readShaderProject(),
-      ])
-      signal.throwIfAborted()
-      initialWorkspaceComponent = SharedSkyWorkspace
-      initialProject = loadedProject
-    }
+    const initialWorkspace = routeFromLocation() === 'workspace' ? await loadPagesWorkspace() : undefined
+    signal.throwIfAborted()
 
     const handleReadyChange = (ready: boolean) => {
       if (ready) prewarm.handoff()
@@ -47,10 +37,9 @@ function createOpener(
     }
     return (
       <EarthConnectShell
-        initialWorkspaceComponent={initialWorkspaceComponent}
+        initialWorkspace={initialWorkspace}
         assets={assets}
         resources={prewarm.resources}
-        initialProject={initialProject}
         onReadyChange={handleReadyChange}
       />
     )

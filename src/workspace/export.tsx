@@ -3,18 +3,23 @@ import { createRoot } from 'react-dom/client'
 import '../index.css'
 import { embeddedWorkspaceAssets } from './embeddedAssets.ts'
 import { WorkspaceStartup } from './WorkspaceStartup.tsx'
-import { readShaderProject } from './shaderProject.ts'
+import { helloWorldExample, helloWorldInitialView } from './helloWorldExample.ts'
+import { assembleShaderProject } from './shaderProject.ts'
 import type { WorkspaceAssets } from './workspaceAssets.ts'
 import './export.css'
+import './SharedSkyWorkspace.css'
 
 declare const WORKSPACE_OFFLINE: boolean
 
+const introShader = assembleShaderProject([helloWorldExample])
+
 async function openWorkspace(assets: WorkspaceAssets, onReady: () => void) {
-  const [{ default: SharedSkyWorkspace }, initialProject] = await Promise.all([
-    import('./SharedSkyWorkspace.tsx'),
-    import.meta.env.VITE_WORKSPACE_STANDALONE ? Promise.resolve(undefined) : readShaderProject(),
-  ])
-  return <SharedSkyWorkspace assets={assets} initialProject={initialProject} onReady={onReady} />
+  const { SkyScene } = await import('./sharedSkyScene.tsx')
+  return (
+    <main className="shared-sky">
+      <SkyScene assets={assets} assembled={introShader} onReady={onReady} initialView={helloWorldInitialView} />
+    </main>
+  )
 }
 
 const root = document.getElementById('root')

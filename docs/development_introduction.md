@@ -160,7 +160,7 @@ If you want to understand the repo from top to bottom, read it in this order:
 
 ### D. Planetary Sampling & WGSL Prelude
 
-11. [`src/earthIndexApi.ts`](../src/earthIndexApi.ts) — ConnectRPC client (`samplePoint`, `loadDatasource`) backed by generated stubs in [`vendor/earth-index/`](../vendor/earth-index/).
+11. [`src/earthIndexApi.ts`](../src/earthIndexApi.ts) — ConnectRPC point sampling (`samplePoint`) and user-facing error messages (`friendlyApiError`). Callers can also build Earth scoring queries directly with [`buildEarthQuery`](../src/earth-score/README.md#build-a-criteria-query).
 12. [`src/workspace/planetaryPointCache.ts`](../src/workspace/planetaryPointCache.ts) — Coordinate canonicalization and in-memory cache for Moon/Mars samples.
 13. [`src/workspace/planetaryShaderAnalysis.ts`](../src/workspace/planetaryShaderAnalysis.ts) — Static analyzer that parses `moon_point(lat, lon)` / `mars_point(lat, lon)` calls out of user WGSL so they can be fetched before GPU compilation.
 14. [`src/earth-score/planetShaderSchema.ts`](../src/earth-score/planetShaderSchema.ts) & [`src/earth-score/custom-shader.ts`](../src/earth-score/custom-shader.ts) — Defines the `EarthCell`, `MoonPoint`, and `MarsPoint` WGSL structs, generates the editor prelude (`SCORE_SHADER_PRELUDE`), and lowers `moon_point(...)`/`mars_point(...)` calls into constant structs injected into the compute shader.

@@ -52,7 +52,6 @@ export type Presentation = {
   exposure: number
   glow: number
   ratio: number
-  dataBoundary: boolean
   cursor: [number, number] | null
   hoverScreen?: [number, number] | null
   hoverBody: number
@@ -77,15 +76,12 @@ const bloomLabels = ['Bloom pass 0', 'Bloom pass 1', 'Bloom pass 2']
 class PostPasses {
   readonly color: GPURenderPassColorAttachment
   readonly depth: GPURenderPassDepthStencilAttachment
-  readonly coverage: GPURenderPassColorAttachment
   private readonly surfacePass: GPURenderPassDescriptor
-  private readonly coveragePass: GPURenderPassDescriptor
   private readonly fullscreenPass: GPURenderPassDescriptor
   private readonly fullscreenColor: GPURenderPassColorAttachment
 
   constructor(unusedView: GPUTextureView, reverseDepth: boolean) {
     this.color = { view: unusedView, loadOp: 'clear', storeOp: 'store' }
-    this.coverage = { view: unusedView, clearValue: transparentClear, loadOp: 'clear', storeOp: 'discard' }
     this.depth = {
       view: unusedView,
       depthClearValue: reverseDepth ? 0 : 1,
@@ -93,15 +89,13 @@ class PostPasses {
       depthStoreOp: 'store',
     }
     this.surfacePass = { colorAttachments: [this.color], depthStencilAttachment: this.depth }
-    this.coveragePass = { colorAttachments: [this.color, this.coverage], depthStencilAttachment: this.depth }
     this.fullscreenColor = { view: unusedView, loadOp: 'clear', storeOp: 'store' }
     this.fullscreenPass = { colorAttachments: [this.fullscreenColor] }
   }
 
-  beginSurface(encoder: GPUCommandEncoder, label: string, withCoverage = false) {
-    const descriptor = withCoverage ? this.coveragePass : this.surfacePass
-    descriptor.label = label
-    return encoder.beginRenderPass(descriptor)
+  beginSurface(encoder: GPUCommandEncoder, label: string) {
+    this.surfacePass.label = label
+    return encoder.beginRenderPass(this.surfacePass)
   }
 
   beginFullscreen(encoder: GPUCommandEncoder, label: string, view: GPUTextureView) {
@@ -111,8 +105,8 @@ class PostPasses {
   }
 
   reset(unusedView: GPUTextureView) {
-    this.fullscreenColor.view = this.color.view = this.depth.view = this.coverage.view = unusedView
-    this.color.resolveTarget = this.coverage.resolveTarget = undefined
+    this.fullscreenColor.view = this.color.view = this.depth.view = unusedView
+    this.color.resolveTarget = undefined
   }
 }
 
@@ -136,7 +130,7 @@ export class PostProcess {
   ) {
     this.uniforms = new PostUniforms(device)
     this.targets = new PostTargets(device, format, reverseDepth, this.uniforms)
-    this.passes = new PostPasses(this.targets.emptyCoverage.view, reverseDepth)
+    this.passes = new PostPasses(this.targets.emptyOrbitMsaa.view, reverseDepth)
   }
 
   async initialize() {
@@ -154,9 +148,6 @@ export class PostProcess {
     return true
   }
 
-  get hasCurrentCoverage() {
-    return this.targets.current?.active.coverageValid ?? false
-  }
   get isLowResActive() {
     const ready = this.targets.current
     return ready !== null && ready.active === ready.low
@@ -168,47 +159,26 @@ export class PostProcess {
     const ready = this.targets.current
     return (lowRes ? ready?.low?.annotationsValid : ready?.high.annotationsValid) ?? false
   }
-  get geography() {
-    return this.targets.requireReady().active.annotations?.geography.texture ?? null
-  }
-  get multisampleView() {
-    return this.targets.requireReady().active.multisample.view
-  }
-  get sceneView() {
-    return this.targets.requireReady().active.scene.view
-  }
-  get depthView() {
-    return this.targets.requireReady().active.depth.view
-  }
   get hasValidHeroBackdrop() {
     return this.targets.current?.high.backdropValid ?? false
   }
 
-  beginAnnotations(encoder: GPUCommandEncoder, includeCoverage: boolean, lowRes = false) {
+  beginAnnotations(encoder: GPUCommandEncoder, lowRes = false) {
     const ready = this.targets.requireReady()
     const bank = this.targets.surfaceBank(ready, lowRes)
     const annotations = this.targets.ensureAnnotations(ready, bank)
-    const { color, depth, coverage } = this.passes
+    const { color, depth } = this.passes
     color.view = annotations.geography.view
     color.resolveTarget = undefined
     color.clearValue = geographyClear
     color.loadOp = 'clear'
     color.storeOp = 'store'
-    if (includeCoverage) {
-      const { stable, msaa } = this.targets.ensureCoverage(bank)
-      this.targets.bindCoverage(ready.pipelines, bank, stable.view)
-      coverage.view = msaa.view
-      coverage.resolveTarget = stable.view
-    } else {
-      this.targets.bindCoverage(ready.pipelines, bank, this.targets.emptyCoverage.view)
-    }
-    bank.coverageValid = includeCoverage
     bank.annotationsValid = true
     bank.annotationsUpdated = true
     depth.view = annotations.depth.view
     depth.depthLoadOp = 'clear'
     depth.depthStoreOp = 'discard'
-    return this.passes.beginSurface(encoder, 'Geographic annotations', includeCoverage)
+    return this.passes.beginSurface(encoder, 'Geographic annotations')
   }
 
   beginLoupe(encoder: GPUCommandEncoder, hdr: boolean) {
@@ -313,14 +283,7 @@ export class PostProcess {
       // Show the last completed image while the high-res bank accumulates the next image.
       const bank = ready.active
       const bakedMode = this.displayedMotion ? 2 : this.bakedStaticMarkers ? 1 : 0
-      this.uniforms.writePresentation(
-        p,
-        ready.high,
-        bank.coverageValid,
-        bank === ready.high,
-        bakedMode,
-        Boolean(bank.lastOrbitView),
-      )
+      this.uniforms.writePresentation(p, ready.high, bank === ready.high, bakedMode, Boolean(bank.lastOrbitView))
       this.present(encoder, output, p, ready, 'Present cached surface during tile settle')
       return { bloom: false, composition: false, motion: false }
     }
@@ -380,7 +343,6 @@ export class PostProcess {
     this.uniforms.writePresentation(
       p,
       high,
-      bank.coverageValid,
       false,
       motionInput ? 2 : willBakeStaticMarkers ? 1 : 0,
       Boolean(activeOrbitView),
@@ -529,7 +491,7 @@ export class PostProcess {
   }
 
   private encodeComposition(encoder: GPUCommandEncoder, { display, pipelines }: ReadyTargets, source: SceneBindings) {
-    const pass = this.passes.beginFullscreen(encoder, 'Cache tone map and coverage', display.view)
+    const pass = this.passes.beginFullscreen(encoder, 'Cache tone map', display.view)
     pass.setPipeline(pipelines.composition)
     pass.setBindGroup(0, source.compositionGroup)
     pass.draw(3)
@@ -573,7 +535,7 @@ export class PostProcess {
   }
 
   private resetDisplay() {
-    this.passes.reset(this.targets.emptyCoverage.view)
+    this.passes.reset(this.targets.emptyOrbitMsaa.view)
     this.displayValid = false
     this.displayedMotion = false
     this.bakedStaticMarkers = false

@@ -322,16 +322,6 @@ fn loadScorePointTrilinear(address: vec2f, lodF: f32) -> ScorePointSample {
   return ScorePointSample(score, valid);
 }
 
-fn scoreCode(uv: vec2f) -> u32 {
-  let uvDx = wrappedGradient(dpdx(uv));
-  let uvDy = wrappedGradient(dpdy(uv));
-  let proj = projectScoreUv(uv, uvDx, uvDy);
-  if (u.preservePeaks <= .5) { return loadScore(proj.address, 0); }
-  let majorLength = max(length(proj.dx), length(proj.dy));
-  let singleLod = i32(clamp(floor(log2(max(1., majorLength * f32(TILE_SIZE)))), 0., u.scoreMipCount - 1.));
-  return loadScore(proj.address, singleLod);
-}
-
 fn sampleScore(uv: vec2f, uvDx: vec2f, uvDy: vec2f) -> ScoreSample {
   let proj = projectScoreUv(uv, uvDx, uvDy);
   let address = proj.address;
@@ -409,16 +399,6 @@ fn packSplit16(x: f32) -> vec2f {
 @fragment fn annotationFragment(input: AnnotationVertex) -> @location(0) vec4f {
   let uv = surfaceUvFrom(input.uv, input.geodetic);
   return vec4f(packSplit16(uv.x), packSplit16(uv.y));
-}
-
-struct AnnotationOutput {
-  @location(0) uv: vec4f,
-  @location(1) coverage: vec2f,
-}
-
-@fragment fn coverageAnnotationFragment(input: AnnotationVertex) -> AnnotationOutput {
-  let uv = surfaceUvFrom(input.uv, input.geodetic);
-  return AnnotationOutput(vec4f(packSplit16(uv.x), packSplit16(uv.y)), vec2f(1., select(1., 0., scoreCode(uv) == 65535u)));
 }
 
 struct EarthImagery {
@@ -1137,27 +1117,4 @@ struct SmallAnnotationOut {
   var clip = u.camera * vec4f(h0.worldPos, 1.);
   if (u.nativeDepth < .5) { clip.z = (clip.z + clip.w) * .5; }
   return SmallAnnotationOut(vec4f(packSplit16(h0.uv.x), packSplit16(h0.uv.y)), clip.z / clip.w, 1u << sampleIdx);
-}
-
-struct SmallCoverageAnnotationOut {
-  @location(0) uv: vec4f,
-  @location(1) coverage: vec2f,
-  @builtin(frag_depth) depth: f32,
-  @builtin(sample_mask) mask: u32,
-}
-
-@fragment fn smallCoverageAnnotationFragment(
-  input: SmallSurfaceVertex,
-  @builtin(sample_index) sampleIdx: u32,
-) -> SmallCoverageAnnotationOut {
-  let h0 = evalEarthRay(input.position.xy);
-  if (!h0.hit) { discard; }
-  var clip = u.camera * vec4f(h0.worldPos, 1.);
-  if (u.nativeDepth < .5) { clip.z = (clip.z + clip.w) * .5; }
-  return SmallCoverageAnnotationOut(
-    vec4f(packSplit16(h0.uv.x), packSplit16(h0.uv.y)),
-    vec2f(1., select(1., 0., scoreCode(h0.uv) == 65535u)),
-    clip.z / clip.w,
-    1u << sampleIdx,
-  );
 }

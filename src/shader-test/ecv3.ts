@@ -6,9 +6,6 @@ export { Av1Height10Decoder, HeightToNormalEncoder, warmHeightPipelines, type De
 export const ECV3_MAGIC = 0x33564345 // 'ECV3' little-endian
 export const ECV3_VERSION = 3
 
-export const ECV3_TPL_GRAY8 = 0
-export const ECV3_TPL_RGB8 = 1
-export const ECV3_TPL_RGBA8 = 2
 export const ECV3_TPL_HEIGHT10 = 3
 
 export type Ecv3Template = {

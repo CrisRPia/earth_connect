@@ -9,7 +9,6 @@ import { createSurfaceDevicePool } from './surface-device.ts'
 import type { TerrainLoader } from '../workspace/earthWorkspaceResources.ts'
 
 export type Options = {
-  dataBoundary: boolean
   contextFloor: number
   contextOpacity: number
   minimumScore: number

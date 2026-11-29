@@ -1,8 +1,10 @@
-import type { DBSchema, IDBPDatabase } from 'idb'
+import type { DBSchema } from 'idb'
 import { ignoreRejection, settleBestEffort } from '../bestEffort.ts'
+import { raceAbort } from '../earth-score/abort.ts'
+import { canonicalPoint } from '../earth-score/planetaryCoordinates.ts'
 import type { PlanetaryShaderMeasurement } from '../earth-score/planetShaderSchema.ts'
 import type { BodyId } from '../explorerData.ts'
-import { openWorkspaceDatabase } from './openWorkspaceDatabase.ts'
+import { createCachedWorkspaceDatabase } from './openWorkspaceDatabase.ts'
 
 export type CachedPlanetarySample = Readonly<{
   measurements: readonly PlanetaryShaderMeasurement[]
@@ -52,12 +54,6 @@ export function coordinatesValid(latitude: number, longitude: number) {
   )
 }
 
-export function canonicalPoint({ body, latitude, longitude }: PlanetaryCoordinates): PlanetaryCoordinates {
-  latitude = Math.fround(latitude) || 0
-  longitude = Math.fround(longitude) || 0
-  return { body, latitude, longitude: Math.abs(latitude) === 90 ? 0 : longitude === 180 ? -180 : longitude }
-}
-
 export function pointKey({ body, latitude, longitude }: PlanetaryCoordinates) {
   return `${body}/${latitude}/${longitude}`
 }
@@ -103,36 +99,10 @@ interface PointDatabase extends DBSchema {
   points: { key: string; value: PersistedPointRecord }
 }
 
-function createIndexedDbStorage(): PlanetaryPointStorage | null {
-  try {
-    if (typeof indexedDB === 'undefined') return null
-  } catch {
-    return null
-  }
-  let dbPromise: Promise<IDBPDatabase<PointDatabase> | undefined> | undefined
-  function openDb() {
-    if (!dbPromise) {
-      const pending = openWorkspaceDatabase<PointDatabase>(
-        DB_NAME,
-        db => {
-          if (!db.objectStoreNames.contains(STORE_NAME)) db.createObjectStore(STORE_NAME, { keyPath: 'key' })
-        },
-        {
-          blocking: () => {
-            if (dbPromise === pending) dbPromise = undefined
-          },
-          terminated: () => {
-            if (dbPromise === pending) dbPromise = undefined
-          },
-        },
-      ).then(db => {
-        if (!db && dbPromise === pending) dbPromise = undefined
-        return db
-      })
-      dbPromise = pending
-    }
-    return dbPromise
-  }
+function createIndexedDbStorage(): PlanetaryPointStorage {
+  const openDb = createCachedWorkspaceDatabase<PointDatabase>(DB_NAME, db => {
+    if (!db.objectStoreNames.contains(STORE_NAME)) db.createObjectStore(STORE_NAME, { keyPath: 'key' })
+  })
   return {
     async loadAll() {
       try {
@@ -264,16 +234,9 @@ function createCompletedCache(maxBytes: number, storage: PlanetaryPointStorage |
 async function consumePoint(active: Pending, signal: AbortSignal, onUnused: () => void) {
   clearTimeout(active.abortTimer)
   active.consumers++
-  let abort: () => void = () => {}
   try {
-    return await new Promise<CachedPlanetarySample>((resolve, reject) => {
-      abort = () => reject(signal.reason)
-      signal.addEventListener('abort', abort, { once: true })
-      if (signal.aborted) abort()
-      void active.request.then(resolve, reject)
-    })
+    return await raceAbort(active.request, signal)
   } finally {
-    signal.removeEventListener('abort', abort)
     if (--active.consumers === 0) onUnused()
   }
 }
@@ -321,7 +284,7 @@ export function createPlanetaryPointCache(
       throw new Error('Enter latitude from −90° to 90° and longitude from −180° to 180°.')
     }
     if (hydration) {
-      await hydration
+      await raceAbort(hydration, signal)
       signal.throwIfAborted()
       lifetime.throwIfAborted()
     }

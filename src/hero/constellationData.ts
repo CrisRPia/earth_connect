@@ -305,11 +305,11 @@ export function projectStar(
   parallax: { x: number; y: number },
   maxShiftX = MAX_PARALLAX_X,
   maxShiftY = MAX_PARALLAX_Y,
+  out = { x: 0, y: 0 },
 ) {
-  return {
-    x: star.x - parallax.x * star.z * maxShiftX,
-    y: star.y - parallax.y * star.z * maxShiftY,
-  }
+  out.x = star.x - parallax.x * star.z * maxShiftX
+  out.y = star.y - parallax.y * star.z * maxShiftY
+  return out
 }
 
 /** Trim a segment cleanly short of each star so stars float freely like a real star chart. */
