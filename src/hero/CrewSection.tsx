@@ -24,27 +24,67 @@ export function CrewSection({ scrollerRef }: { scrollerRef: React.RefObject<HTML
 
   const activeMember = TEAM_MEMBERS[crewIndex] ?? TEAM_MEMBERS[0]
 
-  // Mount lazily as the Crew section nears the viewport and pause rAF cleanly when offscreen.
+  // Pre-mount Crew portraits & floating prop once idle (or immediately on scroll) so fast scrolling never pops in,
+  // while IntersectionObserver keeps the WebGL2 animation loop paused until near the viewport.
   useEffect(() => {
+    const scroller = scrollerRef.current
     const el = sectionRef.current
+    const mountStage = () => setMounted(true)
+
+    let cancelIdle: (() => void) | undefined
+    if (scroller && scroller.scrollTop > 0) {
+      mountStage()
+    } else {
+      const idleWin = window as Window & {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number
+        cancelIdleCallback?: (id: number) => void
+      }
+      if (idleWin.requestIdleCallback) {
+        const id = idleWin.requestIdleCallback(mountStage, { timeout: 450 })
+        cancelIdle = () => idleWin.cancelIdleCallback?.(id)
+      } else {
+        const id = window.setTimeout(mountStage, 250)
+        cancelIdle = () => window.clearTimeout(id)
+      }
+    }
+
+    let removeScroll: (() => void) | undefined
+    if (scroller && scroller.scrollTop === 0) {
+      const onScroll = () => {
+        if (scroller.scrollTop > 0) {
+          mountStage()
+          scroller.removeEventListener('scroll', onScroll)
+        }
+      }
+      scroller.addEventListener('scroll', onScroll, { passive: true })
+      removeScroll = () => scroller.removeEventListener('scroll', onScroll)
+    }
+
     if (!el || typeof IntersectionObserver === 'undefined') {
       setMounted(true)
       setVisible(true)
-      return
+      return () => {
+        cancelIdle?.()
+        removeScroll?.()
+      }
     }
     const io = new IntersectionObserver(
       entries => {
         for (const entry of entries) {
           if (entry.target === el) {
-            if (entry.isIntersecting) setMounted(true)
+            if (entry.isIntersecting) mountStage()
             setVisible(entry.isIntersecting)
           }
         }
       },
-      { root: scrollerRef.current, rootMargin: '280px 0px 280px 0px', threshold: 0.01 },
+      { root: scroller, rootMargin: '400px 0px 400px 0px', threshold: 0.01 },
     )
     io.observe(el)
-    return () => io.disconnect()
+    return () => {
+      cancelIdle?.()
+      removeScroll?.()
+      io.disconnect()
+    }
   }, [scrollerRef])
 
   const selectCrew = (nextIdx: number) => {

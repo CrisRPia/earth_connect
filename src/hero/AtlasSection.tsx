@@ -117,23 +117,31 @@ export function AtlasSection({
     const el = sectionRef.current
     const activate = () => setActivated(true)
 
-    let removeScroll: (() => void) | undefined
+    let removeListeners: (() => void) | undefined
     if (scroller) {
       if (scroller.scrollTop > 0) {
         activate()
       } else {
+        const trigger = () => {
+          activate()
+          removeListeners?.()
+          removeListeners = undefined
+        }
         const onScroll = () => {
-          if (scroller.scrollTop > 0) {
-            activate()
-            scroller.removeEventListener('scroll', onScroll)
-          }
+          if (scroller.scrollTop > 0) trigger()
         }
         scroller.addEventListener('scroll', onScroll, { passive: true })
-        removeScroll = () => scroller.removeEventListener('scroll', onScroll)
+        scroller.addEventListener('wheel', trigger, { passive: true, once: true })
+        scroller.addEventListener('touchstart', trigger, { passive: true, once: true })
+        removeListeners = () => {
+          scroller.removeEventListener('scroll', onScroll)
+          scroller.removeEventListener('wheel', trigger)
+          scroller.removeEventListener('touchstart', trigger)
+        }
       }
     }
 
-    if (!el || typeof IntersectionObserver === 'undefined') return removeScroll
+    if (!el || typeof IntersectionObserver === 'undefined') return removeListeners
     const io = new IntersectionObserver(
       entries => {
         for (const entry of entries) {
@@ -148,7 +156,7 @@ export function AtlasSection({
     )
     io.observe(el)
     return () => {
-      removeScroll?.()
+      removeListeners?.()
       io.disconnect()
     }
   }, [scrollerRef])

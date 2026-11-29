@@ -152,11 +152,21 @@ function createPlaceholderTexture(gl: WebGL2RenderingContext): WebGLTexture {
   return tex
 }
 
-function loadImageElement(src: string): Promise<HTMLImageElement> {
+function loadImageElement(src: string, priority: 'high' | 'auto' = 'auto'): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image()
     img.decoding = 'async'
-    img.onload = () => resolve(img)
+    if (priority === 'high') img.fetchPriority = 'high'
+    img.onload = () => {
+      if (typeof img.decode === 'function') {
+        img.decode().then(
+          () => resolve(img),
+          () => resolve(img),
+        )
+      } else {
+        resolve(img)
+      }
+    }
     img.onerror = reject
     img.src = src
   })
@@ -183,16 +193,19 @@ export function CrewPortraitStage({
     visible,
     members,
     needsDraw: true,
+    syncVisibility: null as (() => void) | null,
   })
 
   useEffect(() => {
     stateRef.current.members = members
     stateRef.current.needsDraw = true
+    stateRef.current.syncVisibility?.()
   }, [members])
 
   useEffect(() => {
     stateRef.current.visible = visible
     if (visible) stateRef.current.needsDraw = true
+    stateRef.current.syncVisibility?.()
   }, [visible])
 
   useEffect(() => {
@@ -202,6 +215,7 @@ export function CrewPortraitStage({
       st.currIdx = activeIndex
       st.mix = 0
       st.needsDraw = true
+      st.syncVisibility?.()
     }
   }, [activeIndex])
 
@@ -265,32 +279,6 @@ export function CrewPortraitStage({
     gl.uniform1i(loc.prevTex, 2)
     gl.uniform1i(loc.prevMask, 3)
 
-    for (const member of members) {
-      const slot: LoadedSlot = {
-        colorTex: createPlaceholderTexture(gl),
-        maskTex: createPlaceholderTexture(gl),
-        ready: false,
-      }
-      slots.push(slot)
-      void Promise.all([loadImageElement(member.portrait), loadImageElement(member.mask)])
-        .then(([colorImg, maskImg]) => {
-          if (disposed) return
-          gl.bindTexture(gl.TEXTURE_2D, slot.colorTex)
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, colorImg)
-          gl.generateMipmap(gl.TEXTURE_2D)
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
-
-          gl.bindTexture(gl.TEXTURE_2D, slot.maskTex)
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, maskImg)
-
-          slot.ready = true
-          stateRef.current.needsDraw = true
-        })
-        .catch(() => {
-          // Keep black placeholder on load abort/error
-        })
-    }
-
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
     const syncCanvasSize = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2)
@@ -303,7 +291,10 @@ export function CrewPortraitStage({
         stateRef.current.needsDraw = true
       }
     }
-    const ro = new ResizeObserver(syncCanvasSize)
+    const ro = new ResizeObserver(() => {
+      syncCanvasSize()
+      syncVisibility()
+    })
     ro.observe(canvas)
     syncCanvasSize()
 
@@ -311,28 +302,8 @@ export function CrewPortraitStage({
     let lastNow = performance.now() * 0.001
     let elapsed = 0
 
-    const renderFrame = (nowMs: number) => {
-      if (disposed) return
-      rafId = requestAnimationFrame(renderFrame)
-
+    const drawCurrent = (reduced: boolean) => {
       const st = stateRef.current
-      const now = nowMs * 0.001
-      const dt = Math.min(0.05, Math.max(0, now - lastNow))
-      lastNow = now
-
-      if (!st.visible) return
-
-      const reduced = reducedMotion.matches
-      if (!reduced) elapsed += dt
-
-      if (st.mix < 1) {
-        st.mix = reduced ? 1 : Math.min(1, st.mix + dt / CROSSFADE_SEC)
-        st.needsDraw = true
-      }
-
-      if (reduced && !st.needsDraw) return
-      st.needsDraw = false
-
       const currSlot = slots[st.currIdx]
       const prevSlot = slots[st.prevIdx] ?? currSlot
       const currMember = st.members[st.currIdx]
@@ -363,12 +334,95 @@ export function CrewPortraitStage({
       gl.uniform2f(loc.prevPivot, prevMember.warp.pivot[0], prevMember.warp.pivot[1])
 
       gl.drawArrays(gl.TRIANGLES, 0, 3)
+      st.needsDraw = false
     }
 
-    rafId = requestAnimationFrame(renderFrame)
+    const renderFrame = (nowMs: number) => {
+      rafId = 0
+      if (disposed) return
+      const st = stateRef.current
+      if (!st.visible) return
+
+      const now = nowMs * 0.001
+      const dt = Math.min(0.05, Math.max(0, now - lastNow))
+      lastNow = now
+
+      const reduced = reducedMotion.matches
+      if (!reduced) elapsed += dt
+
+      if (st.mix < 1) {
+        st.mix = reduced ? 1 : Math.min(1, st.mix + dt / CROSSFADE_SEC)
+        st.needsDraw = true
+      }
+
+      if (!reduced || st.needsDraw) drawCurrent(reduced)
+      if (!reduced || st.mix < 1) rafId = requestAnimationFrame(renderFrame)
+    }
+
+    const syncVisibility = () => {
+      if (disposed) return
+      const st = stateRef.current
+      if (!st.visible) {
+        if (rafId) {
+          cancelAnimationFrame(rafId)
+          rafId = 0
+        }
+        return
+      }
+      lastNow = performance.now() * 0.001
+      if (st.needsDraw) drawCurrent(reducedMotion.matches)
+      if (!rafId && (!reducedMotion.matches || st.mix < 1)) {
+        rafId = requestAnimationFrame(renderFrame)
+      }
+    }
+    const state = stateRef.current
+    state.syncVisibility = syncVisibility
+
+    const uploadSlot = (idx: number, priority: 'high' | 'auto') => {
+      const member = members[idx]
+      const slot = slots[idx]
+      if (!member || !slot) return
+      void Promise.all([loadImageElement(member.portrait, priority), loadImageElement(member.mask, priority)])
+        .then(([colorImg, maskImg]) => {
+          if (disposed) return
+          gl.bindTexture(gl.TEXTURE_2D, slot.colorTex)
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, colorImg)
+          gl.generateMipmap(gl.TEXTURE_2D)
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
+
+          gl.bindTexture(gl.TEXTURE_2D, slot.maskTex)
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, maskImg)
+
+          slot.ready = true
+          if (state.currIdx === idx || state.prevIdx === idx) {
+            state.needsDraw = true
+            syncVisibility()
+          }
+        })
+        .catch(() => {
+          // Keep black placeholder on load abort/error
+        })
+    }
+
+    for (let i = 0; i < members.length; i++) {
+      slots.push({
+        colorTex: createPlaceholderTexture(gl),
+        maskTex: createPlaceholderTexture(gl),
+        ready: false,
+      })
+    }
+    // Load the initially selected crew member at high priority first, then the remaining 5.
+    const initialIdx = state.currIdx
+    uploadSlot(initialIdx, 'high')
+    for (let i = 0; i < members.length; i++) {
+      if (i !== initialIdx) uploadSlot(i, 'auto')
+    }
+
+    syncVisibility()
 
     return () => {
       disposed = true
+      state.syncVisibility = null
       cancelAnimationFrame(rafId)
       ro.disconnect()
       for (const slot of slots) {

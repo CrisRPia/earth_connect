@@ -203,7 +203,7 @@ export class BridgeOverlay {
 
     // Compute a single graceful, non-hooking 3D cubic Bezier arch sweeping across
     // space from Mars/Moon (p0) into Earth's glowing analogue peak (p3).
-    const p0 = add(endpoints.marsPoint, scale(endpoints.marsNormal, mirror ? 14 : 22))
+    const p0 = add(endpoints.marsPoint, scale(endpoints.marsNormal, mirror ? 18 : 22))
     const p3 = add(endpoints.earthPoint, scale(endpoints.earthNormal, 40))
     const chord = subtract(p3, p0)
     const span = length(chord)
@@ -216,15 +216,27 @@ export class BridgeOverlay {
       ? add(scale(frame.right, 0.48 * dirSign), scale(frame.up, 0.32))
       : add(scale(frame.up, 0.88), scale(frame.right, -0.34 * dirSign))
     const liftDir = normalized(subtract(rawLift, scale(chordDir, dot(rawLift, chordDir))))
-    const archHeight = span * (narrow ? 0.048 : 0.125)
-    const p1 = add(
+    const archHeight = span * (narrow ? 0.048 : mirror ? 0.095 : 0.125)
+    let p1 = add(
       add(p0, scale(chordDir, span * (narrow ? 0.12 : 0.3))),
       add(scale(liftDir, archHeight), scale(endpoints.marsNormal, narrow ? 4600 : 1200)),
     )
-    const p2 = add(
+    let p2 = add(
       add(p3, scale(chordDir, -span * (narrow ? 0.26 : 0.28))),
       add(scale(liftDir, archHeight * 0.92), scale(endpoints.earthNormal, narrow ? 1400 : 1600)),
     )
+    // Guarantee the Bezier tangents at both endpoints point strictly outward from the
+    // surface tangent planes so the filament never tunnels through lunar/Martian highlands or Earth.
+    const minStartOutward = Math.max(1200, span * 0.045)
+    const startOutward = dot(subtract(p1, p0), endpoints.marsNormal)
+    if (startOutward < minStartOutward) {
+      p1 = add(p1, scale(endpoints.marsNormal, minStartOutward - startOutward))
+    }
+    const minEndOutward = Math.max(1200, span * 0.04)
+    const endOutward = dot(subtract(p2, p3), endpoints.earthNormal)
+    if (endOutward < minEndOutward) {
+      p2 = add(p2, scale(endpoints.earthNormal, minEndOutward - endOutward))
+    }
 
     let prev = relativeToEye(frame, p0)
     let offset = 0
