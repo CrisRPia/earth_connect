@@ -1,4 +1,13 @@
-import { useEffect, useId, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
+import {
+  useEffect,
+  useEffectEvent,
+  useId,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+  type RefObject,
+} from 'react'
 import type { BodyId } from '../explorerData'
 import earthCamera from '../assets/earth-camera.webp'
 import marsCamera from '../assets/mars-camera.webp'
@@ -7,7 +16,12 @@ import type { WorkspaceAssets } from './workspaceAssets.ts'
 import type { WgslDiagnostic } from './WgslEditor'
 import type { EarthWorkspaceResources } from './earthWorkspaceResources'
 import { formatPointCall, type PlanetaryCoordinates } from './planetaryPointCache.ts'
-import { findShaderLocation, type assembleShaderProject } from './shaderProject'
+import {
+  createShaderPreviewQueue,
+  findShaderLocation,
+  type assembleShaderProject,
+  type ShaderPreviewRun,
+} from './shaderProject'
 import { useEarthWorkspace } from './useEarthWorkspace'
 
 type World = 'earth' | BodyId
@@ -262,7 +276,7 @@ function PointPicker({
   )
 }
 
-export type SceneRun = { id: number; source: string }
+export type SceneRun = ShaderPreviewRun
 type SceneShader = ReturnType<typeof assembleShaderProject>
 type SkySceneProps = {
   onReady: () => void
@@ -272,6 +286,7 @@ type SkySceneProps = {
   resources?: EarthWorkspaceResources
   fileId?: string
   assembled: SceneShader
+  visible?: boolean
   run?: SceneRun
   onDiagnostics?: (diagnostics: WgslDiagnostic[] | undefined) => void
   onInsert?: (text: string) => void
@@ -279,11 +294,12 @@ type SkySceneProps = {
 
 type SceneEngine = ReturnType<typeof useEarthWorkspace>
 
-function useSceneShader(engine: SceneEngine, { assembled, run, onReady, onDiagnostics, fileId }: SkySceneProps) {
-  const pendingPreview = useRef<number>(undefined)
-  const previousProgram = useRef<{ source?: string }>(undefined)
-  const previousRun = useRef<number | undefined>(undefined)
-  const queuedProgram = useRef<{ source: string; delay: number }>(undefined)
+function useSceneShader(
+  engine: SceneEngine,
+  { assembled, visible = true, run, onReady, onDiagnostics, fileId }: SkySceneProps,
+  canvas: RefObject<HTMLCanvasElement | null>,
+) {
+  const [previewQueue] = useState(createShaderPreviewQueue)
   const diagnostics = engine.shaderDiagnostics
   const failed = engine.shaderSource === assembled.source && diagnostics.find(item => item.severity === 'error')
   const { runShader, cancelShader } = engine
@@ -307,27 +323,22 @@ function useSceneShader(engine: SceneEngine, { assembled, run, onReady, onDiagno
   }, [engine.shaderSource, assembled, diagnostics, fileId, onDiagnostics])
 
   const sourceCode = assembled.source
+  const updatePreview = useEffectEvent(() => {
+    const parked = canvas.current?.closest('[hidden], [aria-hidden="true"]')
+    const next = previewQueue(sourceCode, run, visible && !parked, engine.busy)
+    if (next.cancel) cancelShader()
+    if (next.source !== undefined) runShader(next.source)
+  })
   useEffect(() => {
-    const forced = run && previousRun.current !== run.id
-    const previous = previousProgram.current
-    if (forced || previous?.source !== sourceCode) {
-      cancelShader()
-      previousProgram.current = { source: sourceCode }
-      previousRun.current = run?.id
-      queuedProgram.current = forced
-        ? { source: run.source, delay: 0 }
-        : sourceCode !== undefined
-          ? { source: sourceCode, delay: previous ? 75 : 0 }
-          : undefined
+    // Let the renderer's mount effects settle before claiming the revision.
+    let current = true
+    queueMicrotask(() => {
+      if (current) updatePreview()
+    })
+    return () => {
+      current = false
     }
-    const pending = queuedProgram.current
-    if (!pending) return
-    pendingPreview.current = window.setTimeout(() => {
-      queuedProgram.current = undefined
-      runShader(pending.source)
-    }, pending.delay)
-    return () => window.clearTimeout(pendingPreview.current)
-  }, [sourceCode, run, runShader, cancelShader])
+  }, [sourceCode, run, visible])
 
   return failed || undefined
 }
@@ -542,7 +553,7 @@ export function SkyScene(props: SkySceneProps) {
   const [projection, setProjection] = useState<Projection>('globe')
   const [points, setPoints] = useState<Partial<Record<BodyId, Point>>>({})
   const engine = useEarthWorkspace(canvas, assets, pickPoint, resources, initialView)
-  const failed = useSceneShader(engine, props)
+  const failed = useSceneShader(engine, props, canvas)
 
   function project(next: Projection) {
     setProjection(next)

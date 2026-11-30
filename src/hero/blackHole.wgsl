@@ -108,58 +108,77 @@ fn sampleLensedScene(uv: vec2f, offset: vec2f) -> vec3f {
 
   let toUv = vec2f(1. / max(aspect, .001), 1.);
   // Subtle gravitational chromatic dispersion right near the critical curve.
+  // Skip the separate R/B taps once chromatic separation drops below ~0.08 px.
   let chroma = .032 * exp(-max(dr, 0.) / .12) * prox;
-  let offR = -(dir * (deflect * (1. + chroma)) + tang * frameDrag) * toUv;
   let offG = -(dir * deflect + tang * frameDrag) * toUv;
-  let offB = -(dir * (deflect * (1. - chroma)) + tang * frameDrag) * toUv;
-
-  var color = vec3f(
-    sampleLensedScene(uv, offR).r,
-    sampleLensedScene(uv, offG).g,
-    sampleLensedScene(uv, offB).b,
-  );
+  var color: vec3f;
+  if (deflect * chroma * bh.viewportHeightPx > .08) {
+    let offR = -(dir * (deflect * (1. + chroma)) + tang * frameDrag) * toUv;
+    let offB = -(dir * (deflect * (1. - chroma)) + tang * frameDrag) * toUv;
+    color = vec3f(
+      sampleLensedScene(uv, offR).r,
+      sampleLensedScene(uv, offG).g,
+      sampleLensedScene(uv, offB).b,
+    );
+  } else {
+    color = sampleLensedScene(uv, offG);
+  }
 
   // Subtle gravitational lensing magnification right outside the critical photon sphere
   // (Einstein ring brightening of background stars & Milky Way dust!).
-  let einsteinBoost = exp(-max(dr, 0.) / .068) * .42 * lensStrength * prox;
-  color *= 1. + einsteinBoost;
+  if (dr < .42) {
+    let einsteinBoost = exp(-max(dr, 0.) / .068) * .42 * lensStrength * prox;
+    color *= 1. + einsteinBoost;
+  }
 
   // Subtle gravitational dimming right before the absolute event horizon cliff (photon capture).
-  let captureShadow = smoothstep(0., .014, dr);
-  color *= mix(.12, 1., captureShadow);
+  if (dr < .015) {
+    let captureShadow = smoothstep(0., .014, dr);
+    color *= mix(.12, 1., captureShadow);
+  }
 
   // ---------- Interstellar-esque Border: Razor-thin HDR Photon Ring & Accretion Rim ----------
-  let angle = atan2(dir.y, dir.x);
-  // Relativistic Doppler beaming: slightly brighter warm-gold along the upper-left arc (facing Mars),
-  // softer champagne-ivory along the opposite limb.
-  let doppler = .80 + .28 * cos(angle + 2.25);
+  // Gate polar trig and multi-octave FBM strictly to the bands where each emission term is non-zero.
+  if (dr < .36) {
+    let angle = atan2(dir.y, dir.x);
+    // Relativistic Doppler beaming: slightly brighter warm-gold along the upper-left arc (facing Mars),
+    // softer champagne-ivory along the opposite limb.
+    let doppler = .80 + .28 * cos(angle + 2.25);
 
-  // Polar relativistic accretion wisps swirling slowly around the horizon rim.
-  let logR = log(max(dr, .0006) + .010);
-  let swirlNoise = fbm(vec2f(angle * 4.8 + time * .14, logR * 4.4 - time * .06));
-  let fineStreak = fbm(vec2f(angle * 14.0 + time * .24, logR * 8.5));
-  let wispMask = (.42 + .58 * swirlNoise) * (.62 + .38 * fineStreak);
+    // Polar relativistic accretion wisps swirling slowly around the horizon rim.
+    let logR = log(max(dr, .0006) + .010);
+    let swirlNoise = fbm(vec2f(angle * 4.8 + time * .14, logR * 4.4 - time * .06));
 
-  // 1. Razor-sharp Interstellar critical photon ring (fine incandescent hairline feeding HDR bloom).
-  let photonCore = exp(-pow(max(dr - .0018, 0.) / .0036, 1.5)) * smoothstep(-.0015, .0018, dr);
-  // 2. Inner lensed accretion halo (delicate swirling golden-amber relativistic filaments hugging the border).
-  let innerCorona = exp(-max(dr, 0.) / .022) * wispMask;
-  // 3. Subtle extended gravitational sheen (whispers along bottom center at scroll=0 as a diegetic scroll cue).
-  let outerGlow = exp(-max(dr, 0.) / .082) * (.38 + .62 * swirlNoise);
+    // 1. Razor-sharp Interstellar critical photon ring (fine incandescent hairline feeding HDR bloom).
+    let photonCore = select(
+      0.,
+      exp(-pow(max(dr - .0018, 0.) / .0036, 1.5)) * smoothstep(-.0015, .0018, dr),
+      dr < .04,
+    );
+    // 2. Inner lensed accretion halo (delicate swirling golden-amber relativistic filaments hugging the border).
+    var innerCorona = 0.;
+    if (dr < .16) {
+      let fineStreak = fbm(vec2f(angle * 14.0 + time * .24, logR * 8.5));
+      let wispMask = (.42 + .58 * swirlNoise) * (.62 + .38 * fineStreak);
+      innerCorona = exp(-max(dr, 0.) / .022) * wispMask;
+    }
+    // 3. Subtle extended gravitational sheen (whispers along bottom center at scroll=0 as a diegetic scroll cue).
+    let outerGlow = exp(-max(dr, 0.) / .082) * (.38 + .62 * swirlNoise) * smoothstep(.36, .28, dr);
 
-  let ringColorCore = vec3f(1.65, 1.38, 1.00);
-  let ringColorAmber = vec3f(1.24, .66, .26);
-  let ringColorMist = vec3f(.86, .56, .34);
+    let ringColorCore = vec3f(1.65, 1.38, 1.00);
+    let ringColorAmber = vec3f(1.24, .66, .26);
+    let ringColorMist = vec3f(.86, .56, .34);
 
-  let ringEmission =
-    (ringColorCore * (photonCore * 1.95) +
-      ringColorAmber * (innerCorona * .44) +
-      ringColorMist * (outerGlow * .11)) *
-    doppler *
-    ringIntensity *
-    prox;
+    let ringEmission =
+      (ringColorCore * (photonCore * 1.95) +
+        ringColorAmber * (innerCorona * .44) +
+        ringColorMist * (outerGlow * .11)) *
+      doppler *
+      ringIntensity *
+      prox;
 
-  color += ringEmission;
+    color += ringEmission;
+  }
 
   // Smoothly transition into the pure pitch-black event horizon interior.
   let finalRgb = mix(voidColor, color, outsideMask);

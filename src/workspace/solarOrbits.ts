@@ -7,20 +7,19 @@ import { OrbitGeometry } from './solarSceneOrbitGeometry.ts'
 import { orbitPolyline, type BodyId, type Vec3 } from './solarSystem.ts'
 import { writeFloat4 } from './solarUniforms.ts'
 
+export type OrbitCoverage = readonly [OrbitBatch, OrbitBatch]
+
+type OrbitBatch = { view: GPUTextureView; colors: GPUBuffer }
 type OrbitTargets = {
   width: number
   height: number
-  coverage: GPUTexture
-  accumulation: GPUTexture
-  coverageView: GPUTextureView
-  accumulationView: GPUTextureView
-  groups: GPUBindGroup[]
+  textures: readonly [GPUTexture, GPUTexture]
+  batches: OrbitCoverage
 }
 
 export class SolarOrbits {
   private readonly orbitBuffer: GPUBuffer
-  private readonly orbitBatchBuffers: GPUBuffer[]
-  private readonly orbitBatchScratch = new Float32Array(ORBIT_BATCH_LAYOUT.floatSize)
+  private readonly orbitBatchBuffers: readonly [GPUBuffer, GPUBuffer]
   private readonly orbitDepthGroups = new WeakMap<GPUTextureView, GPUBindGroup>()
   private readonly orbits: { id: BodyId; vertices: readonly Vec3[] }[]
   private readonly orbitGeometry: OrbitGeometry
@@ -44,46 +43,40 @@ export class SolarOrbits {
       size: this.orbitGeometry.data.byteLength,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.VERTEX,
     })
-    const batchCount = Math.max(1, Math.ceil(this.orbits.length / 4))
-    this.orbitBatchBuffers = Array.from({ length: batchCount }, (_, i) =>
-      createUniformBuffer(device, `Orbit batch colors ${i}`, ORBIT_BATCH_LAYOUT.byteSize),
-    )
+    this.orbitBatchBuffers = [this.createBatchColors(0), this.createBatchColors(1)]
   }
 
-  private ensureTargets(width: number, height: number): OrbitTargets {
+  private createBatchColors(batch: number) {
+    const buffer = createUniformBuffer(this.device, `Orbit batch colors ${batch}`, ORBIT_BATCH_LAYOUT.byteSize)
+    const scratch = new Float32Array(ORBIT_BATCH_LAYOUT.floatSize)
+    for (let channel = 0; channel < 4; channel++) {
+      const path = this.orbits[batch * 4 + channel]
+      if (!path) break
+      const color = colors[path.id]
+      writeFloat4(scratch, ORBIT_BATCH_LAYOUT.offsets.colors + channel * 4, color[0], color[1], color[2], 0.42)
+    }
+    this.device.queue.writeBuffer(buffer, 0, scratch)
+    return buffer
+  }
+
+  private ensureTargets(width: number, height: number) {
     const current = this.targets
     if (current?.width === width && current.height === height) return current
-    current?.coverage.destroy()
-    current?.accumulation.destroy()
-    const coverage = this.device.createTexture({
-      label: 'Orbit coverage 4x MSAA',
-      size: [width, height],
-      format: 'rgba8unorm',
-      sampleCount: 4,
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-    })
-    const accumulation = this.device.createTexture({
-      label: 'Orbit accumulated 4x MSAA',
-      size: [width, height],
-      format: 'rgba16float',
-      sampleCount: 4,
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-    })
-    const coverageView = coverage.createView()
-    const accumulationView = accumulation.createView()
-    const accumLayout = this.pipelines.getOrbitAccumPipeline().getBindGroupLayout(0)
-    const groups = this.orbitBatchBuffers.map(buffer =>
-      this.device.createBindGroup({
-        layout: accumLayout,
-        entries: [
-          { binding: 0, resource: { buffer } },
-          { binding: 1, resource: coverageView },
-        ],
-      }),
-    )
-    const targets = { width, height, coverage, accumulation, coverageView, accumulationView, groups }
-    this.targets = targets
-    return targets
+    for (const texture of current?.textures ?? []) texture.destroy()
+    const createMask = (batch: number) =>
+      this.device.createTexture({
+        label: `Orbit coverage batch ${batch} 4x MSAA`,
+        size: [width, height],
+        format: 'rgba8unorm',
+        sampleCount: 4,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      })
+    const textures = [createMask(0), createMask(1)] as const
+    const batches = [
+      { view: textures[0].createView(), colors: this.orbitBatchBuffers[0] },
+      { view: textures[1].createView(), colors: this.orbitBatchBuffers[1] },
+    ] as const
+    return (this.targets = { width, height, textures, batches })
   }
 
   prepare(
@@ -93,15 +86,14 @@ export class SolarOrbits {
     height: number,
     frame: SolarFrame,
     pixelRatio: number,
-  ): GPUTextureView | null {
+  ): OrbitCoverage | null {
     if (!this.orbits.length) return null
-    const { coverageView, accumulationView, groups } = this.ensureTargets(width, height)
     const { data, firstVertices, vertexCounts } = this.orbitGeometry
     const size = this.orbitGeometry.write(frame, width, height, pixelRatio)
     if (!size) return null
+    const { batches } = this.ensureTargets(width, height)
     this.device.queue.writeBuffer(this.orbitBuffer, 0, data, 0, size)
     const orbitCoveragePipelines = this.pipelines.getOrbitCoveragePipelines()
-    const orbitAccumPipeline = this.pipelines.getOrbitAccumPipeline()
     let coverageDepthGroup = this.orbitDepthGroups.get(depthView)
     if (!coverageDepthGroup) {
       coverageDepthGroup = this.device.createBindGroup({
@@ -110,24 +102,14 @@ export class SolarOrbits {
       })
       this.orbitDepthGroups.set(depthView, coverageDepthGroup)
     }
-    let accumulated = false
-    for (let batch = 0; batch < this.orbitBatchBuffers.length; batch++) {
+    for (let batch = 0; batch < batches.length; batch++) {
       const firstPath = batch * 4
       const endPath = Math.min(firstPath + 4, this.orbits.length)
-      let active = false
-      for (let path = firstPath; path < endPath; path++) {
-        if (vertexCounts[path]) {
-          active = true
-          break
-        }
-      }
-      if (!active) continue
-      this.orbitBatchScratch.fill(0)
       const covPass = encoder.beginRenderPass({
         label: `Orbit coverage batch ${batch}`,
         colorAttachments: [
           {
-            view: coverageView,
+            view: batches[batch].view,
             clearValue: [0, 0, 0, 0],
             loadOp: 'clear',
             storeOp: 'store',
@@ -135,43 +117,22 @@ export class SolarOrbits {
         ],
       })
       covPass.setVertexBuffer(0, this.orbitBuffer)
+      covPass.setBindGroup(0, coverageDepthGroup)
       for (let path = firstPath; path < endPath; path++) {
         const vertexCount = vertexCounts[path]
         if (!vertexCount) continue
         const channel = path - firstPath
-        const color = colors[this.orbits[path].id]
-        const colorOffset = ORBIT_BATCH_LAYOUT.offsets.colors + channel * 4
-        writeFloat4(this.orbitBatchScratch, colorOffset, color[0], color[1], color[2], 0.42)
         covPass.setPipeline(orbitCoveragePipelines[channel])
-        covPass.setBindGroup(0, coverageDepthGroup)
         covPass.draw(vertexCount, 1, firstVertices[path], 0)
       }
       covPass.end()
-      this.device.queue.writeBuffer(this.orbitBatchBuffers[batch], 0, this.orbitBatchScratch)
-      const accumPass = encoder.beginRenderPass({
-        label: `Orbit accumulate batch ${batch}`,
-        colorAttachments: [
-          {
-            view: accumulationView,
-            clearValue: [0, 0, 0, 0],
-            loadOp: accumulated ? 'load' : 'clear',
-            storeOp: 'store',
-          },
-        ],
-      })
-      accumPass.setPipeline(orbitAccumPipeline)
-      accumPass.setBindGroup(0, groups[batch])
-      accumPass.draw(3)
-      accumPass.end()
-      accumulated = true
     }
-    return accumulationView
+    return batches
   }
 
   destroy() {
     this.orbitBuffer.destroy()
     for (const buffer of this.orbitBatchBuffers) buffer.destroy()
-    this.targets?.coverage.destroy()
-    this.targets?.accumulation.destroy()
+    for (const texture of this.targets?.textures ?? []) texture.destroy()
   }
 }

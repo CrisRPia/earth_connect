@@ -113,7 +113,7 @@ async function compilePostPipelines(
   const getMotionModule = () =>
     (motionModule ??= device.createShaderModule({ label: 'Camera motion blur WGSL', code: motionBlurShader }))
   const compileQueue = getPipelineCompileQueue(device)
-  const cursorDeferred = compileQueue.register(10, () => {
+  const buildCursorDescriptor = (): GPURenderPipelineDescriptor => {
     const mod = device.createShaderModule({ label: 'Cursor WGSL', code: cursorShader })
     return {
       label: 'Space cursor',
@@ -121,7 +121,9 @@ async function compilePostPipelines(
       vertex: vertex(mod, 'cursorVertex'),
       fragment: { module: mod, entryPoint: 'cursorFragment', targets: [{ format, blend: alphaBlend }] },
     }
-  })
+  }
+  const cursorDeferred = reverseDepth ? compileQueue.register(10, buildCursorDescriptor) : undefined
+  let lazyCursor: GPURenderPipeline | undefined
   const motionDeferred = reverseDepth
     ? compileQueue.register(30, () => ({
         label: 'Depth-aware camera motion blur',
@@ -159,7 +161,8 @@ async function compilePostPipelines(
     bloom: bp,
     composition: cp,
     presentation: pp,
-    getCursor: () => cursorDeferred.get(),
+    getCursor: () =>
+      cursorDeferred ? cursorDeferred.get() : (lazyCursor ??= device.createRenderPipeline(buildCursorDescriptor())),
     getLoupe: () => loupeDeferred.get(),
     getMotion: motionDeferred ? () => motionDeferred.get() : undefined,
     getStaticResolve: staticResolveDeferred ? () => staticResolveDeferred.get() : undefined,

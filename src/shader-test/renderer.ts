@@ -2,6 +2,7 @@ import { type Selection } from './geometry.ts'
 import type { EarthScore } from '../earth-score/index.ts'
 import type { SolarBodies, SolarFocus, SourceBody } from '../workspace/solarCamera.ts'
 import type { SolarScene, SourcePoint } from '../workspace/solarScene.ts'
+import type { SharedScoreLease } from './sharedScores.ts'
 import type { Options, ScoreDescription, RenderPhase, RendererSettings, SurfaceCallbacks } from './surfaceTypes.ts'
 import { SurfaceState } from './surfaceState.ts'
 import { viewRotation } from './surfaceView.ts'
@@ -52,6 +53,11 @@ export class SurfaceRenderer {
     return this.state.resources.computeDevice
   }
 
+  get scoreBankConfig(): { bankSize: number; bankCount: number } | null {
+    if (this.state.lost || this.state.destroyed || !this.state.scoreMap) return null
+    return { bankSize: this.state.bankSize, bankCount: this.state.scoreMap.banks.length }
+  }
+
   get solarScene(): SolarScene | undefined {
     return this.state.resources.solarScene
   }
@@ -76,12 +82,28 @@ export class SurfaceRenderer {
     return this.state.resources.waitForTerrainReady(signal)
   }
 
+  waitForEarthReady(signal?: AbortSignal): Promise<void> {
+    return this.state.resources.waitForEarthReady(signal)
+  }
+
   settleFrame(signal?: AbortSignal): Promise<void> {
     return this.state.frameLoop.settleFrame(signal)
   }
 
   invalidateHeroFrame() {
     this.state.frameLoop.invalidateHeroFrame()
+  }
+
+  cacheSharedComputedScores(
+    slot: string,
+    lease: SharedScoreLease,
+    score: ScoreDescription,
+  ): { latitude: number; longitude: number; score: number } | null {
+    return this.state.scores.cacheSharedComputedScores(slot, lease, score)
+  }
+
+  setSharedComputedScores(lease: SharedScoreLease, score: ScoreDescription) {
+    this.state.scores.setSharedComputedScores(lease, score)
   }
 
   cacheComputedScores(

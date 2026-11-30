@@ -224,10 +224,63 @@ function inspectSource(source: string) {
   return { scoreLocation, identifiers }
 }
 
-// Let the WGSL compiler validate the editable module. The engine adds the
-// one entry point it invokes and chooses private identifiers absent from the
-// submitted code. User functions, constants, and locals can use any name.
-export function prepareScoreShader(source: string, manifest: ScoreManifest, planetary?: PlanetaryShaderData) {
+function scoreEntryPoint(internal: string, publication?: string) {
+  if (!publication)
+    return /* wgsl */ `
+@compute @workgroup_size(${WORKGROUP_SIZE})
+fn ${internal}dispatch(@builtin(global_invocation_id) id: vec3u) {
+  let rows = arrayLength(&${internal}scores);
+  if (id.x >= rows) { return; }
+  ${internal}scores[id.x] = ${internal}evaluate(rows, id.x, ${internal}first_site);
+}
+`
+  return /* wgsl */ `
+${publication.replaceAll(/\bBatchParams\b|publish_/g, name => (name === 'BatchParams' ? `${internal}BatchParams` : internal))}
+var<workgroup> ${internal}pair_codes: array<u32, ${WORKGROUP_SIZE}>;
+
+@compute @workgroup_size(${WORKGROUP_SIZE})
+fn ${internal}dispatch(
+  @builtin(workgroup_id) group: vec3u,
+  @builtin(local_invocation_index) local: u32,
+) {
+  let batch = ${internal}batch;
+  let rows = (batch._pad & 65535u) * ${internal}TILE_CELLS;
+  let firstRow = batch.firstChunkTile * ${internal}TILE_CELLS;
+  let endRow = firstRow + (batch._pad >> 16u) * ${internal}TILE_CELLS;
+  let firstSite = batch.firstSite - batch.firstChunkTile;
+  let groupStart = (firstRow / ${WORKGROUP_SIZE}u + group.x) * ${WORKGROUP_SIZE}u;
+  let row = groupStart + local;
+  var lo = ${internal}MISSING;
+  // Retain one score call per invocation and the standalone chunk's workgroup
+  // boundaries. Overlapping boundary lanes evaluate, then publish only owned rows.
+  if (row < rows) { lo = ${internal}evaluate(rows, row, firstSite); }
+  ${internal}pair_codes[local] = lo;
+  workgroupBarrier();
+  let hi = ${internal}pair_codes[local | 1u];
+  let inBounds = (local & 1u) == 0u && row >= firstRow && row < endRow;
+  if (inBounds) {
+    let pixel = row % ${internal}TILE_CELLS;
+    let id = vec3u((pixel % ${internal}SIZE) / 2u, pixel / ${internal}SIZE, (row - firstRow) / ${internal}TILE_CELLS);
+    ${internal}storePair(id, batch.packLayerOffset, vec2u(${internal}SIZE), lo, hi);
+  }
+  let shard = (group.x + batch.firstSite * 11u) % ${internal}HISTOGRAM_SHARDS;
+  let peak = ${internal}statistics(shard, local, local, inBounds, lo, hi);
+  if (peak > 0u) {
+    let winner = groupStart + 255u - (peak & 255u);
+    ${internal}tilePeak(firstSite + winner / ${internal}TILE_CELLS, winner % ${internal}TILE_CELLS, peak);
+  }
+}
+`
+}
+
+// The compiler validates editable WGSL with private identifiers chosen to
+// avoid collisions with names in the submitted module.
+export function prepareScoreShader(
+  source: string,
+  manifest: ScoreManifest,
+  planetary?: PlanetaryShaderData,
+  publication?: string,
+) {
   const lowered = lowerPlanetaryCalls(source, planetary)
   source = lowered.source.replace(/\r\n?/g, '\n')
   const { scoreLocation, identifiers } = inspectSource(source)
@@ -259,7 +312,7 @@ fn ${internal}value(rows: u32, field: u32, row: u32, origin: i32, denominator: f
   const lookupLayout = scoreLookupLayout(manifest)
   const gridCode = needsGrid
     ? `
-  let site = ${internal}first_site + row / ${PIXELS_PER_SITE}u;
+  let site = first_site + row / ${PIXELS_PER_SITE}u;
   let pixel = row % ${PIXELS_PER_SITE}u;
   let origin = ${internal}lookup[${lookupLayout.siteOriginsOffset}u + site];
   let grid_x = origin % ${GRID_WIDTH}u + pixel % ${TILE_SIZE}u;
@@ -275,9 +328,9 @@ fn ${internal}value(rows: u32, field: u32, row: u32, origin: i32, denominator: f
     : ''
   const bindings = [
     readsColumns && `@group(0) @binding(0) var<storage, read> ${internal}packed_input: array<u32>;`,
-    `@group(0) @binding(1) var<storage, read_write> ${internal}scores: array<u32>;`,
+    !publication && `@group(0) @binding(1) var<storage, read_write> ${internal}scores: array<u32>;`,
     needsGrid && `@group(0) @binding(2) var<storage, read> ${internal}lookup: array<u32>;`,
-    needsGrid && `@group(0) @binding(4) var<uniform> ${internal}first_site: u32;`,
+    !publication && `@group(0) @binding(4) var<uniform> ${internal}first_site: u32;`,
   ]
     .filter(Boolean)
     .join('\n')
@@ -285,26 +338,22 @@ fn ${internal}value(rows: u32, field: u32, row: u32, origin: i32, denominator: f
 ${bindings}
 ${engineCode}
 ${planetShaderFunctions(internal, lowered.slots)}
-@compute @workgroup_size(${WORKGROUP_SIZE})
-fn ${internal}dispatch(@builtin(global_invocation_id) id: vec3u) {
-  let rows = arrayLength(&${internal}scores);
-  let row = id.x;
-  if (row >= rows) { return; }${gridCode}${geoCode}
+fn ${internal}evaluate(rows: u32, row: u32, first_site: u32) -> u32 {${gridCode}${geoCode}
   let result: f32 = score(EarthCell(
     ${fields.join(',\n    ')},
     ${needsGeo ? 'latitude, longitude' : 'NO_DATA, NO_DATA'}, ${needsGrid ? 'grid_x, grid_y' : '0u, 0u'}
   ));
   let exponent = bitcast<u32>(result) & 0x7f800000u;
   if (exponent == 0x7f800000u || result < 0.0) {
-    ${internal}scores[row] = ${SCORE_MISSING}u;
-  } else {
-    let scaled = clamp(result, 0.0, 1.0) * ${SCORE_MAX}.0;
-    let whole = u32(floor(scaled));
-    let fraction = scaled - f32(whole);
-    let up = fraction > 0.5 || (fraction == 0.5 && (whole & 1u) != 0u);
-    ${internal}scores[row] = whole + select(0u, 1u, up);
+    return ${SCORE_MISSING}u;
   }
+  let scaled = clamp(result, 0.0, 1.0) * ${SCORE_MAX}.0;
+  let whole = u32(floor(scaled));
+  let fraction = scaled - f32(whole);
+  let up = fraction > 0.5 || (fraction == 0.5 && (whole & 1u) != 0u);
+  return whole + select(0u, 1u, up);
 }
+${scoreEntryPoint(internal, publication)}
 `
   return {
     code: source + '\n' + scorePrelude + suffix,

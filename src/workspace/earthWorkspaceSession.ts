@@ -1,3 +1,4 @@
+import { raceAbort } from '../earth-score/abort.ts'
 import { canonicalPoint } from '../earth-score/planetaryCoordinates.ts'
 import {
   freezePlanetaryShaderPoint,
@@ -381,32 +382,31 @@ export class EarthWorkspaceSession implements Commands {
       signal.throwIfAborted()
       const points = await this.resolveShaderPoints(calls, signal)
       signal.throwIfAborted()
-      const earth = await entry.loading.catch(error => {
+      await raceAbort(entry.loading, signal).catch(error => {
+        signal.throwIfAborted()
         throw new Error(`Could not load the Earth dataset. ${errorMessage(error)}`)
       })
       signal.throwIfAborted()
-      await entry.publish(async () => {
+      const config = instance.scoreBankConfig
+      if (!config) throw new Error('WebGPU is still initializing. Try again shortly.')
+      startStartupSpan('first-score', 'prepare')
+      this.update({ status: 'Scoring the Earth grid…' })
+      const lease = await entry.acquireScore(job.source, config, signal, points)
+      if (signal.aborted) {
+        lease.release()
         signal.throwIfAborted()
-        startStartupSpan('first-score', 'prepare')
-        this.update({ status: 'Scoring the Earth grid…' })
-        await earth.dispatchShader(job.source, signal, points)
-        signal.throwIfAborted()
-        await instance.setComputedScores(
-          earth,
-          {
-            name: 'WGSL score map',
-            description: 'Earth cells scored with the WGSL query.',
-          },
-          signal,
-        )
-        signal.throwIfAborted()
-        endStartupSpan('first-score')
-        this.shownJob = job
-        this.update({
-          shaderActive: true,
-          shaderPartial: Boolean(points?.samples.some(point => point.partial)),
-          status: '',
-        })
+      }
+      instance.setSharedComputedScores(lease, {
+        name: 'WGSL score map',
+        description: 'Earth cells scored with the WGSL query.',
+      })
+      this.mapStatus()
+      endStartupSpan('first-score')
+      this.shownJob = job
+      this.update({
+        shaderActive: true,
+        shaderPartial: Boolean(points?.samples.some(point => point.partial)),
+        status: '',
       })
     } catch (error) {
       if (!signal.aborted) {

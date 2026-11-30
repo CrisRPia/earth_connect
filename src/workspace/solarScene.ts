@@ -510,7 +510,7 @@ export class SolarScene {
     height: number,
     frame: SolarFrame,
     pixelRatio: number,
-  ): GPUTextureView | null {
+  ) {
     return this.orbits.prepare(encoder, depthView, width, height, frame, pixelRatio)
   }
 

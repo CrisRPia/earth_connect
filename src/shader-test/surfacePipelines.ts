@@ -20,9 +20,9 @@ import { VIRTUAL_TILE_GUTTER, VIRTUAL_TILE_INNER, VIRTUAL_TILE_SIZE } from './vi
 export type SurfacePipelines = {
   layout: GPUBindGroupLayout
   surface: GPURenderPipeline
-  surfaceSmall: DeferredPipeline
+  surfaceSmall?: DeferredPipeline
   annotation: DeferredPipeline
-  annotationSmall: DeferredPipeline
+  annotationSmall?: DeferredPipeline
 }
 type DeviceSurfaceCache = {
   controller: AbortController
@@ -131,11 +131,12 @@ export function getSurfacePipelines(
   bankSize: number,
   filterable: boolean,
   reverseDepth: boolean,
+  enableEarthTiles = true,
 ): Promise<SurfacePipelines> {
   const cache = getSurfaceCache(device)
-  const key = `${banks}:${bankSize}:${filterable}:${reverseDepth}`
+  const key = `${banks}:${bankSize}:${filterable}:${reverseDepth}:${enableEarthTiles}`
   return getCachedResource(cache.pipelines, key, () =>
-    compileSurfacePipelines(device, banks, bankSize, filterable, reverseDepth),
+    compileSurfacePipelines(device, banks, bankSize, filterable, reverseDepth, enableEarthTiles),
   )
 }
 
@@ -239,6 +240,7 @@ async function compileSurfacePipelines(
   bankSize: number,
   filterable: boolean,
   reverseDepth: boolean,
+  enableEarthTiles: boolean,
 ): Promise<SurfacePipelines> {
   const bindLayout = createSurfaceBindLayout(device, banks, filterable)
   const module = await shaderModule(device, 'Earth surface WGSL', surfaceShader(banks, filterable))
@@ -253,6 +255,7 @@ async function compileSurfacePipelines(
     VIRTUAL_TILE_GUTTER,
     EARTH_TILE_BASE_COLS,
     EARTH_TILE_BASE_ROWS,
+    ENABLE_EARTH_TILES: Number(enableEarthTiles),
   }
   const { pipeline, smallPipeline } = surfacePipelineDescriptors(layout, module, reverseDepth)
   const surface = await device.createRenderPipelineAsync(
@@ -271,19 +274,23 @@ async function compileSurfacePipelines(
     annotation: compileQueue.register(20, () =>
       pipeline('Geographic annotations', 'annotationFragment', [{ format: 'rgba16float' }], 'annotationVertex'),
     ),
-    surfaceSmall: compileQueue.register(40, () =>
-      smallPipeline(
-        '4x MSAA Earth small per-sample ellipsoid',
-        'smallSurfaceFragment',
-        [{ format: 'rgba16float' }],
-        surfaceConstants,
-      ),
-    ),
-    annotationSmall: compileQueue.register(60, () =>
-      smallPipeline('4x MSAA Earth small per-sample annotations', 'smallAnnotationFragment', [
-        { format: 'rgba16float' },
-      ]),
-    ),
+    surfaceSmall: reverseDepth
+      ? compileQueue.register(40, () =>
+          smallPipeline(
+            '4x MSAA Earth small per-sample ellipsoid',
+            'smallSurfaceFragment',
+            [{ format: 'rgba16float' }],
+            surfaceConstants,
+          ),
+        )
+      : undefined,
+    annotationSmall: reverseDepth
+      ? compileQueue.register(60, () =>
+          smallPipeline('4x MSAA Earth small per-sample annotations', 'smallAnnotationFragment', [
+            { format: 'rgba16float' },
+          ]),
+        )
+      : undefined,
   }
 }
 
@@ -295,6 +302,6 @@ export const getSharedMeshGpu = createDeviceCache(device => ({
     magFilter: 'linear',
     minFilter: 'linear',
     mipmapFilter: 'linear',
-    maxAnisotropy: 4,
+    maxAnisotropy: 16,
   }),
 }))

@@ -468,56 +468,51 @@ class BridgeHeroScene {
       recordTiming: isInitial,
       run: async ({ get, signal: s }) => {
         const instance = get<SurfaceRenderer>('hero-renderer')
-        const { lease, earth } = get<HeroWorld>('hero-world')
-        await lease.publish(async () => {
+        const { lease } = get<HeroWorld>('hero-world')
+        const config = instance.scoreBankConfig
+        if (!config) throw new Error('WebGPU is still initializing. Try again shortly.')
+        const scoreLease = await lease.acquireScore(HERO_BRIDGE_SCORE_SHADER, config, s)
+        if (s.aborted) {
+          scoreLease.release()
           s.throwIfAborted()
-          await earth.dispatchShader(HERO_BRIDGE_SCORE_SHADER, s)
-          s.throwIfAborted()
-          await instance.cacheComputedScores(
-            'mars',
-            earth,
-            {
-              name: 'Jezero Crater analogue',
-              description: 'Arid basin floors enclosed by rugged regional relief',
-            },
-            s,
-          )
-          instance.activateScoreSlot('mars')
+        }
+        instance.cacheSharedComputedScores('mars', scoreLease, {
+          name: 'Jezero Crater analogue',
+          description: 'Arid basin floors enclosed by rugged regional relief',
         })
+        instance.activateScoreSlot('mars')
       },
     })
 
-    // Compute the bottom Moon -> Earth Apollo 11 analogue in the background right after hero reveal
-    // while the EarthScore compute buffers are still warm, adding zero startup latency.
+    // Precompute the bottom Moon -> Earth Apollo 11 analogue behind the loading screen while
+    // planetary assets and Atlas imagery settle, so scrolling never competes with EarthScore compute.
     boot.task('hero-exit-score', {
-      tier: 'background',
       after: ['hero-score'],
       recordTiming: false,
       run: async ({ get, signal: s }) => {
         const instance = get<SurfaceRenderer>('hero-renderer')
-        const { lease, earth } = get<HeroWorld>('hero-world')
-        await lease.publish(async () => {
-          s.throwIfAborted()
-          await earth.dispatchShader(HERO_MOON_SCORE_SHADER, s)
-          s.throwIfAborted()
-          const bestMoon = await instance.cacheComputedScores(
-            'moon',
-            earth,
-            {
-              name: 'Tranquility Base analogue',
-              description: 'Flat exposed plains matching the Apollo 11 landing ellipse',
-            },
-            s,
-          )
-          if (bestMoon && !s.aborted) {
-            this.updateVistaLocation('moon', bestMoon)
+        const { lease } = get<HeroWorld>('hero-world')
+        const config = instance.scoreBankConfig
+        if (!config) return
+        try {
+          const scoreLease = await lease.acquireScore(HERO_MOON_SCORE_SHADER, config, s)
+          if (s.aborted) {
+            scoreLease.release()
+            return
           }
-        })
-        if (s.aborted) return
-        this.vistas.moon.scoreReady = true
-        if (this.state.exitProgress > 0.001) {
-          instance.setHeroBodies(this.vistas.moon.bodies)
-          instance.activateScoreSlot('moon')
+          const bestMoon = instance.cacheSharedComputedScores('moon', scoreLease, {
+            name: 'Tranquility Base analogue',
+            description: 'Flat exposed plains matching the Apollo 11 landing ellipse',
+          })
+          if (bestMoon && !s.aborted) this.updateVistaLocation('moon', bestMoon)
+          this.vistas.moon.scoreReady = true
+          if (this.state.exitProgress > 0.001) {
+            instance.setHeroBodies(this.vistas.moon.bodies)
+            instance.activateScoreSlot('moon')
+          }
+        } catch (error) {
+          if (s.aborted) throw error
+          console.warn('Could not precompute exit score:', error)
         }
       },
     })

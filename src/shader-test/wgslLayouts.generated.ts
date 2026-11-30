@@ -351,7 +351,7 @@ export const MOTION_LAYOUT = {
   },
 } as const
 
-// src/workspace/shaders/solar-orbit-accum.wgsl: OrbitBatch
+// src/shader-test/shaders/motion-blur.wgsl: OrbitBatch
 export const ORBIT_BATCH_LAYOUT = {
   byteSize: 64,
   floatSize: 16,

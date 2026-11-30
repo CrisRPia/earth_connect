@@ -19,12 +19,11 @@ import type { WgslDiagnostic } from './WgslEditor'
 import { helloWorldExample, helloWorldInitialView } from './helloWorldExample.ts'
 import type { EarthWorkspaceResources } from './earthWorkspaceResources'
 import {
-  assembleShaderProject,
+  createShaderProjectAutosave,
   defaultShaderSource,
   resolveShaderFiles,
-  saveShaderProject,
-  selectShaderModule,
   shaderModuleId,
+  shaderModulePrograms,
   type ShaderProject,
 } from './shaderProject'
 import { initialPreviewFileId } from './shaderLayout.ts'
@@ -32,8 +31,7 @@ import { endStartupSpan, startStartupSpan } from './startupTiming.ts'
 import { SkyScene, type SceneRun } from './sharedSkyScene.tsx'
 import './SharedSkyWorkspace.css'
 
-const wgslEditorImport = import('./WgslEditor')
-const WgslEditor = lazy(() => wgslEditorImport)
+const WgslEditor = lazy(() => import('./WgslEditor'))
 
 class ShaderEditorBoundary extends Component<{ children: ReactNode; onError: () => void }> {
   state = { failed: false }
@@ -67,7 +65,8 @@ function readVim() {
 function FilePreview({
   assets,
   file,
-  files,
+  assembled,
+  visible,
   resources,
   run,
   onDiagnostics,
@@ -79,13 +78,13 @@ function FilePreview({
   footer?: boolean
   assets: WorkspaceAssets
   file: string
-  files: ReturnType<typeof resolveShaderFiles>
+  assembled: ReturnType<ReturnType<typeof shaderModulePrograms>>
+  visible: boolean
   resources: EarthWorkspaceResources
   run?: SceneRun
   onDiagnostics: (fileId: string, diagnostics: WgslDiagnostic[] | undefined) => void
   onInsert: (fileId: string, text: string) => void
 }) {
-  const assembled = useMemo(() => assembleShaderProject(selectShaderModule(files, file)), [files, file])
   const diagnostics = useCallback(
     (value: WgslDiagnostic[] | undefined) => onDiagnostics(file, value),
     [file, onDiagnostics],
@@ -99,6 +98,7 @@ function FilePreview({
       fileId={file}
       footer={footer}
       assembled={assembled}
+      visible={visible}
       resources={resources}
       run={run}
       onDiagnostics={diagnostics}
@@ -116,28 +116,78 @@ type WorkspaceProps = {
   onReady: () => void
 }
 
-function useShaderProjectFiles(initialProject: ShaderProject, onProjectChange: WorkspaceProps['onProjectChange']) {
-  const [projectFiles, setProjectFiles] = useState(initialProject)
-  const currentProject = useRef(projectFiles)
-  const shaderFiles = useMemo(() => resolveShaderFiles(projectFiles, DEFAULT_SCORE_SHADER), [projectFiles])
+function editProjectSource(project: ShaderProject, id: string, source: string) {
+  const file = project.files.find(file => file.id === id)
+  if (!file) return project
+  const usesDefault =
+    file.kind !== 'shader' &&
+    source === defaultShaderSource(id, DEFAULT_SCORE_SHADER) &&
+    shaderModuleId(id, project.files) === id
+  const nextSource = usesDefault ? null : source
+  if (file.source === nextSource) return project
+  return { ...project, files: project.files.map(entry => (entry === file ? { ...file, source: nextSource } : entry)) }
+}
 
-  function updateProject(next: ShaderProject) {
+function useShaderProjectFiles(initialProject: ShaderProject, onProjectChange: WorkspaceProps['onProjectChange']) {
+  const [{ project, editorFiles }, setSnapshot] = useState(() => ({
+    project: initialProject,
+    editorFiles: resolveShaderFiles(initialProject, DEFAULT_SCORE_SHADER),
+  }))
+  const [autosave] = useState(() => createShaderProjectAutosave())
+  const currentProject = useRef(initialProject)
+  const publishedProject = useRef(initialProject)
+  const previewTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  const shaderFiles = useMemo(() => resolveShaderFiles(project, DEFAULT_SCORE_SHADER), [project])
+  const publishProject = useCallback(
+    (structureChanged = false) => {
+      clearTimeout(previewTimer.current)
+      const next = currentProject.current
+      if (publishedProject.current === next) return
+      publishedProject.current = next
+      setSnapshot(previous => ({
+        project: next,
+        editorFiles: structureChanged ? resolveShaderFiles(next, DEFAULT_SCORE_SHADER) : previous.editorFiles,
+      }))
+      onProjectChange(next)
+    },
+    [onProjectChange],
+  )
+
+  const flushProject = useCallback(() => {
+    publishProject()
+    void autosave.flush()
+  }, [autosave, publishProject])
+  const readFileSource = useCallback((id: string) => {
+    const file = currentProject.current.files.find(file => file.id === id)
+    return file && (file.source ?? defaultShaderSource(id, DEFAULT_SCORE_SHADER))
+  }, [])
+
+  useEffect(() => {
+    const onPageExit = () => void autosave.flushOnExit()
+    window.addEventListener('pagehide', onPageExit)
+    return () => {
+      window.removeEventListener('pagehide', onPageExit)
+      clearTimeout(previewTimer.current)
+      if (publishedProject.current !== currentProject.current) onProjectChange(currentProject.current)
+      onPageExit()
+    }
+  }, [autosave, onProjectChange])
+
+  function updateProject(next: ShaderProject, structureChanged = true) {
     currentProject.current = next
-    setProjectFiles(next)
-    onProjectChange(next)
-    void saveShaderProject(next)
+    autosave.schedule(next)
+    if (structureChanged) {
+      publishProject(true)
+      return
+    }
+    clearTimeout(previewTimer.current)
+    previewTimer.current = setTimeout(publishProject, 120)
   }
 
   function changeShader(id: string, source: string) {
     const project = currentProject.current
-    const usesDefault =
-      project.files.find(file => file.id === id)?.kind !== 'shader' &&
-      shaderModuleId(id, project.files) === id &&
-      source === defaultShaderSource(id, DEFAULT_SCORE_SHADER)
-    updateProject({
-      ...project,
-      files: project.files.map(file => (file.id === id ? { ...file, source: usesDefault ? null : source } : file)),
-    })
+    const next = editProjectSource(project, id, source)
+    if (next !== project) updateProject(next, false)
   }
 
   function showFile(id: string) {
@@ -177,7 +227,19 @@ function useShaderProjectFiles(initialProject: ShaderProject, onProjectChange: W
     updateProject({ ...project, files: project.files.map(file => (file.id === id ? { ...file, name } : file)) })
   }
 
-  return { projectFiles, shaderFiles, changeShader, showFile, addFile, closeFile, renameFile }
+  return {
+    project,
+    shaderFiles,
+    editorFiles,
+    publishProject,
+    flushProject,
+    readFileSource,
+    changeShader,
+    showFile,
+    addFile,
+    closeFile,
+    renameFile,
+  }
 }
 
 function useEditorVim() {
@@ -205,8 +267,8 @@ function useShaderPreviewState() {
   const [sceneDiagnostics, setSceneDiagnostics] = useState<Record<string, WgslDiagnostic[]>>({})
   const diagnostics = useMemo(() => Object.values(sceneDiagnostics).flat(), [sceneDiagnostics])
 
-  function previewShader(fileId: string, source: string) {
-    const run = { id: ++sequence.current, source }
+  function previewShader(fileId: string) {
+    const run = { id: ++sequence.current }
     setShaderRuns(previous => ({ ...previous, [fileId]: run }))
   }
 
@@ -337,18 +399,12 @@ function useWorkbenchReadiness(
     layoutReady,
     visiblePreviews,
     readyPreviews,
-    hosts,
-  }: Pick<ReturnType<typeof usePreviewHosts>, 'layoutReady' | 'visiblePreviews' | 'readyPreviews' | 'hosts'>,
+  }: Pick<ReturnType<typeof usePreviewHosts>, 'layoutReady' | 'visiblePreviews' | 'readyPreviews'>,
   workbenchFailed: boolean,
   onReady: () => void,
-  activeFile: string,
-  shaderFiles: ReturnType<typeof resolveShaderFiles>,
-  resources: EarthWorkspaceResources,
 ) {
   const [fallbackReady, setFallbackReady] = useState(false)
   const [analyzerEnabled, setAnalyzerEnabled] = useState(false)
-  const [analyzerReady, setAnalyzerReady] = useState(false)
-  const onAnalyzerReady = useCallback(() => setAnalyzerReady(true), [])
   const onFallbackReady = useCallback(() => setFallbackReady(true), [])
   useEffect(() => {
     if (workbenchFailed ? fallbackReady : layoutReady && visiblePreviews.every(id => readyPreviews.has(id))) {
@@ -363,25 +419,34 @@ function useWorkbenchReadiness(
       }
     }
   }, [workbenchFailed, fallbackReady, layoutReady, visiblePreviews, readyPreviews, onReady])
+  return { analyzerEnabled, onFallbackReady }
+}
+
+function usePlanetaryPrefetch(
+  activeFile: string,
+  shaderFiles: ReturnType<typeof resolveShaderFiles>,
+  programFor: ReturnType<typeof shaderModulePrograms>,
+  visiblePreviews: readonly string[],
+  resources: EarthWorkspaceResources,
+) {
+  const [analyzerReady, setAnalyzerReady] = useState(false)
+  const onAnalyzerReady = useCallback(() => setAnalyzerReady(true), [])
+  const analyzed = useRef(new Map<string, string>())
   useEffect(() => {
     if (!analyzerReady) return
     const controller = new AbortController()
     const { signal } = controller
-    const priority = new Set([
-      activeFile,
-      ...hosts.keys(),
-      ...shaderFiles.filter(file => !file.closed).map(file => file.id),
-    ])
-    const modules = new Set([...priority].map(fileId => shaderModuleId(fileId, shaderFiles)))
+    const modules = new Set([activeFile, ...visiblePreviews].map(fileId => shaderModuleId(fileId, shaderFiles)))
     ignoreRejection(
-      import('./planetaryShaderAnalysis.ts').then(async ({ analyzePlanetaryShader, mentionsPlanetaryName }) => {
+      import('./planetaryShaderAnalysis.ts').then(async ({ analyzePlanetaryShader }) => {
         for (const moduleId of modules) {
           if (signal.aborted) return
-          const assembled = assembleShaderProject(selectShaderModule(shaderFiles, moduleId)).source
-          if (mentionsPlanetaryName(assembled) < 0) continue
+          const { source } = programFor(moduleId)
+          if (analyzed.current.get(moduleId) === source) continue
           try {
-            const calls = await analyzePlanetaryShader(assembled, signal)
+            const calls = await analyzePlanetaryShader(source, signal)
             if (signal.aborted) return
+            analyzed.current.set(moduleId, source)
             if (calls.length) resources.prefetchPoints(calls)
           } catch {
             // Ignore incomplete edits or analysis errors during background prefetch.
@@ -390,8 +455,8 @@ function useWorkbenchReadiness(
       }),
     )
     return () => controller.abort()
-  }, [shaderFiles, activeFile, hosts, analyzerReady, resources])
-  return { analyzerEnabled, onAnalyzerReady, onFallbackReady }
+  }, [shaderFiles, activeFile, visiblePreviews, programFor, analyzerReady, resources])
+  return onAnalyzerReady
 }
 
 function ShaderWorkbench({
@@ -421,26 +486,43 @@ export default function SharedSkyWorkspace({
   onReady,
 }: WorkspaceProps) {
   const [workbenchFailed, setWorkbenchFailed] = useState(false)
-  const { projectFiles, shaderFiles, changeShader, showFile, addFile, closeFile, renameFile } = useShaderProjectFiles(
-    initialProject,
-    onProjectChange,
-  )
+  const {
+    project,
+    shaderFiles,
+    editorFiles,
+    publishProject,
+    flushProject,
+    readFileSource,
+    changeShader,
+    showFile,
+    addFile,
+    closeFile,
+    renameFile,
+  } = useShaderProjectFiles(initialProject, onProjectChange)
+  const programFor = useMemo(() => shaderModulePrograms(shaderFiles), [shaderFiles])
   const { vim, toggleVim } = useEditorVim()
   const previews = useShaderPreviewState()
   const [initialPreview] = useState(() => {
     startStartupSpan('monaco', 'prepare')
-    return initialPreviewFileId(projectFiles.files, projectFiles.activeFileId)
+    return initialPreviewFileId(project.files, project.activeFileId)
   })
-  const activeFile = projectFiles.activeFileId
+  const activeFile = project.activeFileId
   const { prewarmParking, ...previewHosts } = usePreviewHosts(initialPreview, previews.removePreviewState)
-  const { analyzerEnabled, onAnalyzerReady, onFallbackReady } = useWorkbenchReadiness(
-    previewHosts,
-    workbenchFailed,
-    onReady,
-    activeFile,
-    shaderFiles,
-    resources,
+  const { analyzerEnabled, onFallbackReady } = useWorkbenchReadiness(previewHosts, workbenchFailed, onReady)
+  const { onVisiblePreviews, visiblePreviews } = previewHosts
+  const onAnalyzerReady = usePlanetaryPrefetch(activeFile, shaderFiles, programFor, visiblePreviews, resources)
+  const updateVisiblePreviews = useCallback(
+    (ids: readonly string[]) => {
+      onVisiblePreviews(ids)
+      if (ids.length) publishProject()
+    },
+    [onVisiblePreviews, publishProject],
   )
+
+  function runPreview(fileId: string) {
+    flushProject()
+    previews.previewShader(fileId)
+  }
 
   function renderPreview(fileId: string) {
     return (
@@ -450,7 +532,8 @@ export default function SharedSkyWorkspace({
         file={fileId}
         onPreviewReady={workbenchFailed ? onFallbackReady : previewHosts.onPreviewReady}
         footer={!workbenchFailed}
-        files={shaderFiles}
+        assembled={programFor(fileId)}
+        visible={workbenchFailed || visiblePreviews.includes(fileId)}
         resources={resources}
         run={previews.shaderRuns[fileId]}
         onDiagnostics={previews.updateDiagnostics}
@@ -477,13 +560,14 @@ export default function SharedSkyWorkspace({
       />
       <ShaderWorkbench
         onPreviewHosts={previewHosts.onPreviewHosts}
-        onVisiblePreviews={previewHosts.onVisiblePreviews}
+        onVisiblePreviews={updateVisiblePreviews}
         takePrewarmedHost={previewHosts.takePrewarmedHost}
         analyzerEnabled={analyzerEnabled}
         onAnalyzerReady={onAnalyzerReady}
         onLayoutReady={previewHosts.onLayoutReady}
         onError={() => setWorkbenchFailed(true)}
-        files={shaderFiles}
+        modelFiles={editorFiles}
+        readFileSource={readFileSource}
         activeFileId={activeFile}
         onChange={changeShader}
         diagnostics={previews.diagnostics}
@@ -494,7 +578,8 @@ export default function SharedSkyWorkspace({
         onReopenFile={showFile}
         onToggleVim={toggleVim}
         vim={vim}
-        onRun={previews.previewShader}
+        onSave={flushProject}
+        onRun={runPreview}
         insertion={previews.insertion}
         onInserted={previews.clearInsertion}
       />

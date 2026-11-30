@@ -7,6 +7,7 @@ override VIRTUAL_TILE_INNER: f32 = 508.0;
 override VIRTUAL_TILE_GUTTER: f32 = 2.0;
 override EARTH_TILE_BASE_COLS: f32 = 32.0;
 override EARTH_TILE_BASE_ROWS: f32 = 16.0;
+override ENABLE_EARTH_TILES: bool = true;
 
 // Explicit 16-byte-aligned uniform layout shared with the CPU writer.
 struct SurfaceUniforms {
@@ -301,17 +302,28 @@ fn sampleScoreTrilinear(address: vec2f, lodF: f32, cellStep: vec2f) -> ScoreSamp
 }
 
 fn loadScorePointTrilinear(address: vec2f, lodF: f32) -> ScorePointSample {
+  if (address.x < 0. || address.x >= 36. || address.y < 0. || address.y >= 18.) { return ScorePointSample(0., 0.); }
+  let cell = clamp(address, vec2f(0.), vec2f(35.99999, 17.99999));
+  let slot = textureLoad(lookup, vec2i(floor(cell)), 0).r;
+  if (slot == 65535u) { return ScorePointSample(0., 0.); }
+  let bank = slot / BANK_SIZE;
+  let layer = i32(slot % BANK_SIZE);
+  let frac = fract(cell);
   let maxLod = i32(u.scoreMipCount) - 1;
   let clamped = clamp(lodF, 0., f32(maxLod));
   let lo = i32(floor(clamped));
   let hi = min(lo + 1, maxLod);
   let t = clamped - f32(lo);
-  let cLo = loadScore(address, lo);
+  let sizeLo = TILE_SIZE >> u32(lo);
+  let pxLo = clamp(vec2i(frac * f32(sizeLo)), vec2i(0), vec2i(i32(sizeLo) - 1));
+  let cLo = loadScoreBank(bank, pxLo, layer, lo);
   if (hi == lo || t <= .001) {
     if (cLo == 65535u) { return ScorePointSample(0., 0.); }
     return ScorePointSample(f32(cLo) / 65534., 1.);
   }
-  let cHi = loadScore(address, hi);
+  let sizeHi = TILE_SIZE >> u32(hi);
+  let pxHi = clamp(vec2i(frac * f32(sizeHi)), vec2i(0), vec2i(i32(sizeHi) - 1));
+  let cHi = loadScoreBank(bank, pxHi, layer, hi);
   let vLo = select(0., 1., cLo != 65535u);
   let vHi = select(0., 1., cHi != 65535u);
   let valid = mix(vLo, vHi, t);
@@ -342,9 +354,8 @@ fn sampleScore(uv: vec2f, uvDx: vec2f, uvDy: vec2f) -> ScoreSample {
     return ScoreSample(s.score, s.valid, 1.);
   }
 
-  // Smoothly blend isotropic trilinear sampling with an up-to-7-tap anisotropic
-  // footprint walk along grazing limbs. Average valid coverage across taps so
-  // NO_SCORE boundaries (e.g. coastlines, glyphs) never smear outward at the limb.
+  // Smoothly blend isotropic trilinear sampling with an anisotropic footprint walk along
+  // grazing limbs. Average valid coverage across taps so NO_SCORE boundaries never smear.
   let xLonger = dxLength > dyLength;
   let major = select(addressDy, addressDx, xLonger);
   let crossStep = select(addressDx, addressDy, xLonger);
@@ -352,14 +363,14 @@ fn sampleScore(uv: vec2f, uvDx: vec2f, uvDy: vec2f) -> ScoreSample {
   let span = majorLength + abs(dot(crossStep, axis));
   let width = abs(axis.x * crossStep.y - axis.y * crossStep.x);
   let anisoRatio = span / max(width, 1e-6);
-  let anisoW = smoothstep(1.35, 2.4, anisoRatio) * smoothstep(.05, .45, singleLodF);
+  let anisoW = smoothstep(1.35, 2.2, anisoRatio) * smoothstep(.05, .45, singleLodF);
   let mipWeight = smoothstep(0., 2.2, singleLodF);
   if (anisoW <= .001) {
     let center = sampleScoreTrilinear(address, singleLodF, cellStep);
     let balanced = mix(1., center.density, mipWeight * .45);
     return ScoreSample(center.score, center.valid, balanced);
   }
-  let maxTaps = 7.;
+  let maxTaps = select(7., 3., singleLodF >= 3.);
   let anisoLodF = clamp(log2(max(1., max(span / maxTaps, width) * tileSizeF)), 0., u.scoreMipCount - 1.);
   let taps = u32(clamp(2. * ceil((anisoRatio - 1.) * .5) + 1., 3., maxTaps));
   var sumScore = 0.;
@@ -439,6 +450,7 @@ fn sampleEarthAlbedoSlot(
   tileCoord: vec2f,
   imgDx: vec2f,
   imgDy: vec2f,
+  cosLat: f32,
 ) -> EarthAlbedoSample {
   let innerScale = VIRTUAL_TILE_INNER / VIRTUAL_TILE_SIZE;
   let baseGrid = vec2f(EARTH_TILE_BASE_COLS, EARTH_TILE_BASE_ROWS);
@@ -447,7 +459,9 @@ fn sampleEarthAlbedoSlot(
   let gradScale = grid * innerScale;
   let dx = imgDx * gradScale;
   let dy = imgDy * gradScale;
-  let tileMip = log2(max(1., max(length(dx), length(dy)) * VIRTUAL_TILE_SIZE));
+  let isoDx = vec2f(dx.x * cosLat, dx.y);
+  let isoDy = vec2f(dy.x * cosLat, dy.y);
+  let tileMip = log2(max(1., max(length(isoDx), length(isoDy)) * VIRTUAL_TILE_SIZE));
   if (level == 0u && tileMip >= 1.5) {
     return EarthAlbedoSample(vec3f(0.), 0., 0.);
   }
@@ -473,6 +487,7 @@ fn sampleEarthNormalSlot(
   tileCoord: vec2f,
   imgDx: vec2f,
   imgDy: vec2f,
+  cosLat: f32,
 ) -> vec4f {
   let innerScale = VIRTUAL_TILE_INNER / VIRTUAL_TILE_SIZE;
   let baseGrid = vec2f(EARTH_TILE_BASE_COLS, EARTH_TILE_BASE_ROWS);
@@ -481,7 +496,9 @@ fn sampleEarthNormalSlot(
   let gradScale = grid * innerScale;
   let dx = imgDx * gradScale;
   let dy = imgDy * gradScale;
-  let tileMip = log2(max(1., max(length(dx), length(dy)) * VIRTUAL_TILE_SIZE));
+  let isoDx = vec2f(dx.x * cosLat, dx.y);
+  let isoDy = vec2f(dy.x * cosLat, dy.y);
+  let tileMip = log2(max(1., max(length(isoDx), length(isoDy)) * VIRTUAL_TILE_SIZE));
   if (level == 0u && tileMip >= 1.5) {
     return vec4f(0., 0., 1., 0.);
   }
@@ -505,8 +522,9 @@ fn sampleEarthImagery(uv: vec2f, uvDx: vec2f, uvDy: vec2f, coast: f32) -> EarthI
   var outNormal = vec3f(0., 0., 1.);
   var outNormalW = 0.;
 
-  if (u.earthTilesReady > .001) {
+  if (ENABLE_EARTH_TILES && u.earthTilesReady > .001) {
     let tileCoord = vec2f(fract(imgUv.x), clamp(imgUv.y, 0., .999999));
+    let cosLat = max(abs(cos((uv.y - .5) * PI)), .01);
     let fullDims = vec2i(textureDimensions(earthTilePage));
     let halfH = fullDims.y >> 1;
     let pageDims = vec2f(f32(fullDims.x), f32(halfH));
@@ -520,7 +538,9 @@ fn sampleEarthImagery(uv: vec2f, uvDx: vec2f, uvDy: vec2f, coast: f32) -> EarthI
       var slot = entry.r;
       var level = entry.g;
       let grad0 = baseGrid * exp2(f32(level)) * innerScale;
-      let mip0 = log2(max(1., max(length(imgDx * grad0), length(imgDy * grad0)) * VIRTUAL_TILE_SIZE));
+      let d0x = imgDx * grad0;
+      let d0y = imgDy * grad0;
+      let mip0 = log2(max(1., max(length(vec2f(d0x.x * cosLat, d0x.y)), length(vec2f(d0y.x * cosLat, d0y.y))) * VIRTUAL_TILE_SIZE));
       var usedFallback = false;
       if (mip0 > 1.75 && entry.b < 255u) {
         slot = entry.b;
@@ -528,7 +548,7 @@ fn sampleEarthImagery(uv: vec2f, uvDx: vec2f, uvDy: vec2f, coast: f32) -> EarthI
         usedFallback = true;
       }
       let fade = earthSlotFade(slot);
-      let primary = sampleEarthAlbedoSlot(slot, level, cell, tileCoord, imgDx, imgDy);
+      let primary = sampleEarthAlbedoSlot(slot, level, cell, tileCoord, imgDx, imgDy, cosLat);
       if (fade >= .999) {
         if (primary.w > .001) {
           let w = primary.w * u.earthTilesReady;
@@ -538,7 +558,7 @@ fn sampleEarthImagery(uv: vec2f, uvDx: vec2f, uvDy: vec2f, coast: f32) -> EarthI
         }
       } else if (!usedFallback && entry.b < 255u) {
         let parentFade = earthSlotFade(entry.b);
-        let parent = sampleEarthAlbedoSlot(entry.b, entry.a, cell, tileCoord, imgDx, imgDy);
+        let parent = sampleEarthAlbedoSlot(entry.b, entry.a, cell, tileCoord, imgDx, imgDy, cosLat);
         let pW = parent.w * parentFade * u.earthTilesReady;
         let cW = primary.w * u.earthTilesReady;
         let parentColor = mix(outColor, parent.rgb, pW);
@@ -558,11 +578,14 @@ fn sampleEarthImagery(uv: vec2f, uvDx: vec2f, uvDy: vec2f, coast: f32) -> EarthI
 
     // Bottom half of earthTilePage: 60 m Copernicus 10-bit DEM tangent-space normals
     let nEntry = textureLoad(earthTilePage, cell + vec2i(0, halfH), 0);
-    if (nEntry.r < 255u) {
+    let polarNormalSafe = smoothstep(.03, .12, cosLat);
+    if (nEntry.r < 255u && polarNormalSafe > .001) {
       var nSlot = nEntry.r;
       var nLevel = nEntry.g;
       let nGrad0 = baseGrid * exp2(f32(nLevel)) * innerScale;
-      let nMip0 = log2(max(1., max(length(imgDx * nGrad0), length(imgDy * nGrad0)) * VIRTUAL_TILE_SIZE));
+      let nd0x = imgDx * nGrad0;
+      let nd0y = imgDy * nGrad0;
+      let nMip0 = log2(max(1., max(length(vec2f(nd0x.x * cosLat, nd0x.y)), length(vec2f(nd0y.x * cosLat, nd0y.y))) * VIRTUAL_TILE_SIZE));
       var usedNFallback = false;
       if (nMip0 > 1.75 && nEntry.b < 255u) {
         nSlot = nEntry.b;
@@ -570,22 +593,22 @@ fn sampleEarthImagery(uv: vec2f, uvDx: vec2f, uvDy: vec2f, coast: f32) -> EarthI
         usedNFallback = true;
       }
       let nFade = earthSlotFade(160u + nSlot);
-      let primaryN = sampleEarthNormalSlot(nSlot, nLevel, cell, tileCoord, imgDx, imgDy);
+      let primaryN = sampleEarthNormalSlot(nSlot, nLevel, cell, tileCoord, imgDx, imgDy, cosLat);
       if (nFade >= .999) {
         outNormal = primaryN.xyz;
-        outNormalW = primaryN.w * u.earthTilesReady;
+        outNormalW = primaryN.w * polarNormalSafe * u.earthTilesReady;
       } else if (!usedNFallback && nEntry.b < 255u) {
         let parentNFade = earthSlotFade(160u + nEntry.b);
-        let parentN = sampleEarthNormalSlot(nEntry.b, nEntry.a, cell, tileCoord, imgDx, imgDy);
+        let parentN = sampleEarthNormalSlot(nEntry.b, nEntry.a, cell, tileCoord, imgDx, imgDy, cosLat);
         let pNW = parentN.w * parentNFade;
         let cNW = primaryN.w;
         let nwSum = pNW * (1. - nFade) + cNW * nFade;
         let nMixT = select(1., (cNW * nFade) / max(1e-5, nwSum), nwSum > 1e-4);
         outNormal = normalize(mix(parentN.xyz, primaryN.xyz, nMixT));
-        outNormalW = mix(pNW, cNW, nFade) * u.earthTilesReady;
+        outNormalW = mix(pNW, cNW, nFade) * polarNormalSafe * u.earthTilesReady;
       } else {
         outNormal = primaryN.xyz;
-        outNormalW = primaryN.w * nFade * u.earthTilesReady;
+        outNormalW = primaryN.w * nFade * polarNormalSafe * u.earthTilesReady;
       }
     }
   }
@@ -665,7 +688,7 @@ fn earthRawHeightLod(nDx: vec3f, nDy: vec3f) -> f32 {
 fn evalEarthTerrain(uv: vec2f, uvDx: vec2f, uvDy: vec2f, rawHeightLod: f32) -> vec2f {
   let pair = terrainPair(uv, uvDx, uvDy);
   var height = pair.r;
-  if (u.terrainReady > .5 && rawHeightLod < -1.) {
+  if (ENABLE_EARTH_TILES && u.terrainReady > .5 && rawHeightLod < -1.) {
     let bicubicW = 1. - smoothstep(-2., -1., rawHeightLod);
     height = mix(height, sampleHeightBicubic(vec2f(uv.x, 1. - uv.y)), bicubicW);
   }
@@ -763,7 +786,7 @@ fn shadeEarth(
     let normalSample = textureSampleGrad(terrainNormals, geographicSampler, sampleUv, imgDx, imgDy);
     let reliefScale = u.relief / 20.;
     var localN = normalize(vec3f((normalSample.xy * 2. - 1.) * reliefScale, max(.02, normalSample.z)));
-    if (satSample.normalWeight > .001 && exactLandMask > .01) {
+    if (ENABLE_EARTH_TILES && satSample.normalWeight > .001 && exactLandMask > .01) {
       let hiScale = clamp(reliefScale, 0., 1.5);
       let hiLocalN = normalize(vec3f(satSample.normalLocal.xy * hiScale, max(.05, satSample.normalLocal.z)));
       localN = normalize(mix(localN, hiLocalN, satSample.normalWeight * exactLandMask));
@@ -771,7 +794,7 @@ fn shadeEarth(
     hillNormal = normalize(geoEast * localN.x + geoNorth * localN.y + geoDir * localN.z);
     let ridge = normalSample.a * 2. - 1.;
     valleyAo = 1. + ridge * .13 * exactLandMask * clamp(reliefScale, 0., 1.25);
-  } else if (satSample.normalWeight > .001 && exactLandMask > .01) {
+  } else if (ENABLE_EARTH_TILES && satSample.normalWeight > .001 && exactLandMask > .01) {
     let hiScale = clamp(u.relief / 20., 0., 1.5);
     let hiLocalN = normalize(vec3f(satSample.normalLocal.xy * hiScale, max(.05, satSample.normalLocal.z)));
     let localN = normalize(mix(vec3f(0., 0., 1.), hiLocalN, satSample.normalWeight * exactLandMask));
@@ -858,7 +881,11 @@ fn shadeEarth(
     let sssTint = mix(vec3f(.025, .145, .185), clamp(satellite * vec3f(.32, .56, .58), vec3f(.02, .10, .14), vec3f(.12, .28, .30)), .45);
     waterSssLinear = sssTint * sssDepth * sssSun * .11 * waterMask * (1. - coverage);
   }
-  let contour = terrainContoursSplit(height, hGrad, u.landContourInterval, u.depthContourInterval, u.contourDetail, u.pixelRatio);
+  let contour = select(
+    0.,
+    terrainContoursSplit(height, hGrad, u.landContourInterval, u.depthContourInterval, u.contourDetail, u.pixelRatio),
+    u.contourOpacity > .001,
+  );
   let contourColor = select(vec3f(.40, .43, .47), vec3f(.24, .44, .58), height < 0.);
   background = mix(background, contourColor, contour * u.contourOpacity * select(.55, 1., u.showImagery < .5 && u.earthReady < .5));
   let coastPixels = abs(coast) / max(.0001, coastGrad);

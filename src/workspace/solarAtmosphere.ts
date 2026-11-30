@@ -113,7 +113,7 @@ export class SolarAtmosphere {
   private drawAtmosphere(pass: GPURenderPassEncoder, target: Atmosphere) {
     pass.setPipeline(this.pipelines.earthAtmoPipeline)
     pass.setBindGroup(0, target.group)
-    pass.draw(3)
+    pass.draw(6)
   }
 
   drawEarth(
@@ -218,11 +218,11 @@ export class SolarAtmosphere {
   ) {
     if (showEarth) {
       pass.setBindGroup(0, earth)
-      pass.draw(3)
+      pass.draw(6)
     }
     if (showMars) {
       pass.setBindGroup(0, mars)
-      pass.draw(3)
+      pass.draw(6)
     }
   }
 

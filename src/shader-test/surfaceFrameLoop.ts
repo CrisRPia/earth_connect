@@ -1,6 +1,7 @@
 import { type TileRect } from './postprocess.ts'
 import { cameraChanged, motionBlurUniforms } from './motion-blur.ts'
 import { raceAbort } from './gpu.ts'
+import { getGpuWorkScheduler } from './gpuWorkScheduler.ts'
 import { cameraBasis, EARTH_AXIS, ease, FOV, type Camera, type Rotation } from './geometry.ts'
 import { contourDetail } from './contours.ts'
 import { scoreMipCount } from './computed-scores.ts'
@@ -9,6 +10,7 @@ import type { SolarScene } from '../workspace/solarScene.ts'
 import type { RenderPhase, HeroStage, SurfaceCursor, SurfaceCameraHistory, SurfaceScoreStyle } from './surfaceTypes.ts'
 import { SURFACE_UNIFORMS_LAYOUT } from './wgslLayouts.generated.ts'
 import type { SurfaceState } from './surfaceState.ts'
+import { earthSettleSplit } from './quadtreePatchMesh.ts'
 
 type FrameDimensions = ReturnType<SurfaceFrameLoop['configureFrame']>
 export type FrameView = ReturnType<SurfaceFrameLoop['updateFrameView']>
@@ -19,8 +21,8 @@ export type RenderFrame = ReturnType<SurfaceFrameLoop['planFrame']>
 
 function settleTile(width: number, height: number, index: number): TileRect {
   // Split on even coordinates so every 2x2 derivative quad lies strictly inside one tile.
-  const midX = (width >> 1) & ~1
-  const midY = (height >> 1) & ~1
+  const midX = earthSettleSplit(width)
+  const midY = earthSettleSplit(height)
   if (midX < 2 || midY < 2) return { x: 0, y: 0, width, height, index: 0, count: 1 }
   const col = index & 1
   const row = (index >> 1) & 1
@@ -67,9 +69,12 @@ export class SurfaceFrameLoop {
 
   setPhase(phase: RenderPhase) {
     if (this.state.phase === phase) return
+    const wasSettled = this.state.phase === 'settle'
     this.state.phase = phase
     if (phase === 'prepare') this.state.tilesFading = false
-    if (phase !== 'prepare' && !this.state.destroyed && !this.state.lost) this.invalidate(false)
+    if (phase !== 'prepare' && !this.state.destroyed && !this.state.lost && !(wasSettled && this.state.heroPaused)) {
+      this.invalidate(false)
+    }
   }
 
   /** Transition out of `prepare`, render one settled frame, and await its GPU queue fence. */
@@ -135,15 +140,17 @@ export class SurfaceFrameLoop {
       if (this.hasPendingDraw()) {
         const redraw = this.dirty,
           annotations = this.annotationsDirty,
-          display = this.displayDirty
+          display = this.displayDirty,
+          overlay = this.overlayDirty
         this.dirty = false
         this.annotationsDirty = false
         this.displayDirty = false
         this.overlayDirty = false
-        this.render(redraw, annotations, display)
+        this.render(redraw, annotations, display, overlay)
       }
     } catch (error) {
       this.state.tilesFading = false
+      this.state.post?.invalidateAnnotations()
       if (!this.state.destroyed && !this.state.lost)
         this.state.onError(error instanceof Error ? error : new Error(String(error)))
     } finally {
@@ -166,23 +173,26 @@ export class SurfaceFrameLoop {
     }
   }
 
-  private render(redraw = true, annotations = true, display = true) {
+  private render(redraw: boolean, annotations: boolean, display: boolean, overlay: boolean) {
     const { device, pipelines } = this.state
     if (this.state.destroyed || this.state.lost || this.state.phase === 'prepare' || !pipelines) return false
-    const frame = this.planFrame(redraw, annotations, display)
+    const frame = this.planFrame(redraw, annotations, display, overlay)
     this.state.draws.prepareEarthDraw(device, frame)
     const encoder = device.createCommandEncoder({ label: 'Surface frame' })
     if (frame.redraw) this.state.draws.encodeScene(encoder, frame, pipelines)
-    this.state.draws.encodeAnnotations(encoder, frame, pipelines)
     const rect = this.state.canvas.getBoundingClientRect()
     const locked = frame.view.flying ? null : this.state.lockedLoupe
     const loupeOverlay = this.state.loupe.renderLoupe(encoder, frame, rect, locked)
-    const built = this.state.display.finishFrame(encoder, frame, rect, loupeOverlay)
+    const markers = this.state.display.frameMarkers(frame, loupeOverlay)
+    const annotationsDrawn = this.state.draws.encodeAnnotations(encoder, frame, pipelines, markers)
+    const built = this.state.display.finishFrame(encoder, frame, rect, loupeOverlay, markers)
+    const submittedAt = performance.now()
     device.queue.submit([encoder.finish()])
+    getGpuWorkScheduler(device).notifyFrameSubmitted(submittedAt)
     this.state.display.updateFrameTiles(frame, rect, locked, loupeOverlay)
     this.recordFrameCamera(frame)
     this.scheduleRefinement(frame, built.motion)
-    this.state.display.writeDrawTelemetry(frame, built)
+    this.state.display.writeDrawTelemetry(frame, built, annotationsDrawn)
     this.state.display.writeDisplayTelemetry(frame, built, loupeOverlay)
     const { sceneFrame, solar } = frame.view
     if (sceneFrame && solar) this.state.display.publishSolarFrame(solar, sceneFrame, frame.hero, frame.redraw)
@@ -190,7 +200,7 @@ export class SurfaceFrameLoop {
     return true
   }
 
-  private planFrame(redraw: boolean, annotations: boolean, display: boolean) {
+  private planFrame(redraw: boolean, annotations: boolean, display: boolean, overlay: boolean) {
     const hero = this.state.heroStage
     const size = this.configureFrame(hero)
     if (size.resized) redraw = annotations = display = true
@@ -200,10 +210,9 @@ export class SurfaceFrameLoop {
     const clientHeight = Math.max(1, this.state.canvas.clientHeight)
     const { sceneFrame, solar } = view
     const renderEarth = sceneFrame && solar ? solar.drawEarth(sceneFrame, clientHeight) : true
-    const resolution = this.planResolution(size, view, redraw)
     const earth = this.planEarthGeometry(view, clientHeight)
-    const interaction = this.planInteraction(hero, view, resolution)
-    if (this.needsFrameAnnotations(redraw, resolution, interaction)) annotations = true
+    const interaction = this.planInteraction(hero, view)
+    const resolution = this.planAnnotationResolution(size, view, interaction, redraw, annotations, display || overlay)
     const { earthMorph } = earth
     const metresPerPixel = (2 * Math.tan(FOV / 2) * (view.camera.distance - earthMorph) * EARTH_AXIS) / clientHeight
     const detail = contourDetail(metresPerPixel)
@@ -212,7 +221,10 @@ export class SurfaceFrameLoop {
     const canUseHeroBackdrop =
       redraw && heroBackdropEligible && this.canReuseHeroBackdrop(hero, view, resolution, hdr, tileRevision)
     const { peakLoupeAnimating, peakCmChanged } = this.state.loupe.updatePeakLoupe(view.frameTime)
-    if (peakCmChanged) redraw = display = true
+    if (peakCmChanged) {
+      redraw = display = true
+      this.state.post.invalidateAnnotations()
+    }
     const tileFade = view.flying && solar ? solar.camera.flightTileFade(view.frameTime) : 1
     this.writeEarthUniforms(view, earth, this.state.style, hdr, tileFade)
     return {
@@ -235,20 +247,51 @@ export class SurfaceFrameLoop {
       tileFade,
       drawSystemOrbits: Boolean(sceneFrame && this.state.solarFocus === 'system'),
       redraw,
-      annotations,
       display,
     }
   }
 
-  private needsFrameAnnotations(redraw: boolean, resolution: FrameResolution, interaction: FrameInteraction) {
-    const { skipAnnotations, hasSelectedMarker, hover } = interaction
-    if (skipAnnotations) return false
-    if (redraw && !this.state.post.hasAnnotations(resolution.useLowRes)) return true
-    return this.state.annotationsStale && Boolean(hasSelectedMarker || hover)
+  private planAnnotationResolution(
+    size: FrameDimensions,
+    view: FrameView,
+    interaction: FrameInteraction,
+    redraw: boolean,
+    annotations: boolean,
+    overlayChanged: boolean,
+  ) {
+    if (redraw && (annotations || view.cameraMoved || view.flying || view.motion)) {
+      this.state.post.invalidateAnnotations()
+    }
+    const resolution = this.planResolution(size, view, redraw)
+    return this.needsMarkerPreview(resolution, interaction, annotations, overlayChanged)
+      ? this.planResolution(size, view, redraw, true)
+      : resolution
+  }
+
+  private needsMarkerPreview(
+    { tile }: FrameResolution,
+    { hasSelectedMarker, hover }: FrameInteraction,
+    annotations: boolean,
+    overlayChanged: boolean,
+  ) {
+    // Pending tiles show the previous low-resolution bank. Refresh that bank once
+    // if a newly visible marker needs geography before the native image is ready.
+    const { post } = this.state
+    return Boolean(
+      tile &&
+        tile.index < tile.count - 1 &&
+        post.isLowResActive &&
+        (hasSelectedMarker || hover) &&
+        (annotations || (overlayChanged && !post.hasAnnotations(true))),
+    )
   }
 
   private canEncodeHeroBackdrop(hero: HeroStage | undefined, view: FrameView, resolution: FrameResolution) {
-    return Boolean(hero && view.solar && view.sceneFrame && !view.motion && !resolution.tile && !resolution.useLowRes)
+    if (!hero || !view.solar || !view.sceneFrame || view.motion || resolution.tile || resolution.useLowRes) return false
+    // Skip caching the planet backdrop while the camera is actively moving (scrolling) so the
+    // hero renders planets + overlays in a single discard-MSAA pass instead of two MSAA passes.
+    if (view.prior && !this.heroBackdropAligned(view.prior.camera, view.sceneFrame)) return false
+    return true
   }
 
   private configureFrame(hero: HeroStage | undefined) {
@@ -275,7 +318,6 @@ export class SurfaceFrameLoop {
     }
     const resized = this.state.post.configure(baseWidth, baseHeight, width, height, ratio)
     if (resized) {
-      this.state.annotationsStale = true
       this.state.settlePass = -1
       this.state.cameraHistory = undefined
       this.lastStandaloneCamera = undefined
@@ -333,20 +375,21 @@ export class SurfaceFrameLoop {
     )
   }
 
-  private planResolution(size: FrameDimensions, view: FrameView, redraw: boolean) {
+  private planResolution(size: FrameDimensions, view: FrameView, redraw: boolean, markerPreview = false) {
     const { progressive, baseWidth, baseHeight, width, height, ratio } = size
     const { motion, cameraMoved, flying } = view
     const dragging = this.state.input.isDragging()
-    const needsPreview = progressive && redraw && !this.state.post.hasValidDisplay
+    const progressiveRedraw = progressive && redraw
+    const needsPreview = progressiveRedraw && !this.state.post.hasValidDisplay
     const inMotion = Boolean(motion) || cameraMoved || dragging || flying || this.state.tilesFading
-    const renderPreview = inMotion || needsPreview
-    const activeSettlePass = progressive && redraw && !renderPreview ? Math.max(0, this.state.settlePass) : -1
+    const renderPreview = inMotion || needsPreview || markerPreview
+    const activeSettlePass = progressiveRedraw && !renderPreview ? Math.max(0, this.state.settlePass) : -1
     const useLowRes = redraw ? progressive && renderPreview : this.state.post.isLowResActive
     const tile = activeSettlePass >= 0 ? settleTile(width, height, activeSettlePass) : undefined
     const renderWidth = useLowRes ? baseWidth : width
     const renderHeight = useLowRes ? baseHeight : height
     const renderRatio = useLowRes ? 1 : ratio
-    return { dragging, activeSettlePass, useLowRes, tile, renderWidth, renderHeight, renderRatio }
+    return { dragging, useLowRes, tile, renderWidth, renderHeight, renderRatio }
   }
 
   private planEarthGeometry({ sceneFrame, solar, camera }: FrameView, clientHeight: number) {
@@ -367,9 +410,9 @@ export class SurfaceFrameLoop {
     return { earthEye, earthMorph, activeMeshRelief, earthSmall, marsSmall }
   }
 
-  private planInteraction(hero: HeroStage | undefined, view: FrameView, resolution: FrameResolution) {
+  private planInteraction(hero: HeroStage | undefined, view: FrameView) {
     const { flying } = view
-    const { dragging, activeSettlePass } = resolution
+    const dragging = this.state.input.isDragging()
     const cursor =
       !hero &&
       this.state.cursor &&
@@ -379,9 +422,7 @@ export class SurfaceFrameLoop {
     const hover = this.pickFrameHover(cursor, dragging, flying)
     const hasSelectedMarker =
       !hero && Boolean(this.state.selected || this.state.sourcePoints.moon || this.state.sourcePoints.mars)
-    const skipAnnotations =
-      Boolean(hero) || activeSettlePass > 0 || ((flying || dragging) && !hasSelectedMarker && !hover)
-    return { cursor, hover, hasSelectedMarker, skipAnnotations }
+    return { cursor, hover, hasSelectedMarker }
   }
 
   private pickFrameHover(cursor: SurfaceCursor, dragging: boolean, flying: boolean) {
@@ -520,6 +561,7 @@ export class SurfaceFrameLoop {
     const canvas = this.state.canvas
     const { peakLoupeAnimating, peakCmChanged } = frame
     this.completeSolarFrame(frame)
+    this.state.picking.scheduleWarmup()
     if (peakLoupeAnimating && this.state.phase === 'live' && !this.state.heroPaused && !document.hidden) {
       if (peakCmChanged) this.invalidate(false)
       else this.invalidateOverlay()

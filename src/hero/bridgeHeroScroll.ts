@@ -154,37 +154,72 @@ export function bindBridgeHeroScroll(
   cancelScrollAnimRef: ScrollAnimationRef,
 ) {
   const { scroller, track, exitTrack, sticky, siteShell } = elements
+  const layout = {
+    vh: 1,
+    vw: 1,
+    runway: 1,
+    exitTrackHeight: 1,
+    siteTopAtZero: 0,
+    siteHeight: 0,
+  }
+
+  const measureLayout = () => {
+    const scrollerTop = scroller.getBoundingClientRect().top
+    const siteRect = siteShell.getBoundingClientRect()
+    const scrollTop = scroller.scrollTop
+    layout.vh = Math.max(1, sticky.clientHeight)
+    layout.vw = Math.max(1, sticky.clientWidth)
+    layout.runway = Math.max(1, track.offsetHeight - sticky.offsetHeight)
+    layout.exitTrackHeight = exitTrack.offsetHeight
+    layout.siteTopAtZero = siteRect.top - scrollerTop + scrollTop
+    layout.siteHeight = siteRect.height
+  }
+
   const syncScroll = () => {
-    // Measure the sticky hero viewport and actual CSS runway so DOM clip and GPU lens stay aligned.
-    const vh = Math.max(1, sticky.clientHeight)
-    const vw = Math.max(1, sticky.clientWidth)
-    const runway = Math.max(1, track.offsetHeight - sticky.offsetHeight)
-    const progress = Math.max(0, Math.min(1, scroller.scrollTop / runway))
+    const { vh, vw, runway, exitTrackHeight, siteTopAtZero, siteHeight } = layout
+    const scrollTop = scroller.scrollTop
+    const progress = Math.max(0, Math.min(1, scrollTop / runway))
     const prevProgress = state.scrollProgress
     state.scrollProgress = progress
 
-    const siteRect = siteShell.getBoundingClientRect()
-    const exitStartBottom = vh * 1.12
-    const exitEndBottom = Math.min(-vh * 0.5, vh - exitTrack.offsetHeight + 4)
+    const siteTop = siteTopAtZero - scrollTop
+    const siteBottom = siteTop + siteHeight
+    const exitStartBottom = vh
+    const exitEndBottom = Math.min(-vh * 0.5, vh - exitTrackHeight + 4)
     const exitProgress =
       progress >= 0.96
-        ? Math.max(0, Math.min(1, (exitStartBottom - siteRect.bottom) / Math.max(1, exitStartBottom - exitEndBottom)))
+        ? Math.max(0, Math.min(1, (exitStartBottom - siteBottom) / Math.max(1, exitStartBottom - exitEndBottom)))
         : 0
     const prevExit = state.exitProgress
     state.exitProgress = exitProgress
 
-    syncSiteClip(siteShell, siteRect.top, vw, vh, progress, exitProgress)
+    syncSiteClip(siteShell, siteTop, vw, vh, progress, exitProgress)
     syncScrollControls(sticky, controls, state.ctaOverlay, progress, exitProgress)
     syncScrollRendering(state, progress, exitProgress, prevProgress, prevExit)
   }
 
-  syncScroll()
+  const onLayoutChange = () => {
+    measureLayout()
+    syncScroll()
+  }
+
+  const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onLayoutChange) : undefined
+  if (resizeObserver) {
+    resizeObserver.observe(scroller)
+    resizeObserver.observe(track)
+    resizeObserver.observe(exitTrack)
+    resizeObserver.observe(sticky)
+    resizeObserver.observe(siteShell)
+  }
+
+  onLayoutChange()
   scroller.addEventListener('scroll', syncScroll, { passive: true })
-  window.addEventListener('resize', syncScroll, { passive: true })
+  window.addEventListener('resize', onLayoutChange, { passive: true })
   return () => {
     cancelScrollAnimRef.current?.()
+    resizeObserver?.disconnect()
     scroller.removeEventListener('scroll', syncScroll)
-    window.removeEventListener('resize', syncScroll)
+    window.removeEventListener('resize', onLayoutChange)
   }
 }
 

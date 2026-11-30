@@ -7,7 +7,6 @@ import solarAtmoWgsl from './shaders/solar-atmo.wgsl?raw'
 import solarBodyWgsl from './shaders/solar-body.wgsl?raw'
 import solarCommonWgsl from './shaders/solar-common.wgsl?raw'
 import solarHaloWgsl from './shaders/solar-halo.wgsl?raw'
-import solarOrbitAccumWgsl from './shaders/solar-orbit-accum.wgsl?raw'
 import solarOrbitWgsl from './shaders/solar-orbit.wgsl?raw'
 import solarSkyWgsl from './shaders/solar-sky.wgsl?raw'
 
@@ -18,7 +17,6 @@ const earthAtmoCore = joinWgsl(fullscreenWgsl, solarCommonWgsl, solarAtmoCoreWgs
 const earthAtmoShader = joinWgsl(earthAtmoCore, solarAtmoWgsl)
 const earthAtmoMotionShader = joinWgsl(earthAtmoCore, solarAtmoMotionWgsl)
 const orbitShader = solarOrbitWgsl
-const orbitCompositeShader = joinWgsl(fullscreenWgsl, solarOrbitAccumWgsl)
 
 export type SolarPipelines = {
   skyPipeline: GPURenderPipeline
@@ -26,7 +24,6 @@ export type SolarPipelines = {
   bodyAnnotationLayout: GPUBindGroupLayout
   getBodyAnnotationPipeline: () => GPURenderPipeline
   getOrbitCoveragePipelines: () => GPURenderPipeline[]
-  getOrbitAccumPipeline: () => GPURenderPipeline
   haloPipeline: GPURenderPipeline
   lensFlarePipeline: GPURenderPipeline
   earthAtmoPipeline: GPURenderPipeline
@@ -96,7 +93,7 @@ async function compileSolarPipelines(device: GPUDevice): Promise<SolarPipelines>
     device.createRenderPipelineAsync({
       ...common,
       label: 'Earth Rayleigh atmosphere',
-      vertex: { module: earthAtmo, entryPoint: 'screenVertex' },
+      vertex: { module: earthAtmo, entryPoint: 'atmoVertex' },
       fragment: { module: earthAtmo, entryPoint: 'earthAtmoFragment', targets: [{ ...color, blend: additive }] },
       depthStencil: { ...depth, depthWriteEnabled: false },
     }),
@@ -114,7 +111,7 @@ async function compileSolarPipelines(device: GPUDevice): Promise<SolarPipelines>
       depth,
       additive,
     }),
-    ...registerOrbitPipelines(device, compileQueue, color),
+    ...registerOrbitPipelines(device, compileQueue),
   }
 }
 
@@ -142,7 +139,7 @@ function registerSolarAnnotationPipelines(
       layout: 'auto',
       multisample: { count: 1 },
       label: 'Earth Rayleigh atmosphere post-motion',
-      vertex: { module: earthAtmoMotion, entryPoint: 'screenVertex' },
+      vertex: { module: earthAtmoMotion, entryPoint: 'atmoVertex' },
       fragment: {
         module: earthAtmoMotion,
         entryPoint: 'earthAtmoMotionFragment',
@@ -164,18 +161,10 @@ function registerSolarAnnotationPipelines(
   }
 }
 
-function registerOrbitPipelines(
-  device: GPUDevice,
-  compileQueue: ReturnType<typeof getPipelineCompileQueue>,
-  color: GPUColorTargetState,
-) {
+function registerOrbitPipelines(device: GPUDevice, compileQueue: ReturnType<typeof getPipelineCompileQueue>) {
   const maxBlend: GPUBlendState = {
     color: { operation: 'max', srcFactor: 'one', dstFactor: 'one' },
     alpha: { operation: 'max', srcFactor: 'one', dstFactor: 'one' },
-  }
-  const premulOver: GPUBlendState = {
-    color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
-    alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
   }
   let orbitMod: GPUShaderModule | undefined
   let orbitCoverageLayout: GPUPipelineLayout | undefined
@@ -230,41 +219,8 @@ function registerOrbitPipelines(
       }
     }),
   )
-  const orbitAccumDeferred = compileQueue.register(94, () => {
-    const orbitComposite = device.createShaderModule({
-      label: 'Planetary path accumulate',
-      code: orbitCompositeShader,
-    })
-    const orbitAccumBindGroupLayout = device.createBindGroupLayout({
-      label: 'Orbit accumulate bind group layout',
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-        {
-          binding: 1,
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: 'unfilterable-float', multisampled: true },
-        },
-      ],
-    })
-    const orbitAccumLayout = device.createPipelineLayout({
-      label: 'Orbit accumulate pipeline layout',
-      bindGroupLayouts: [orbitAccumBindGroupLayout],
-    })
-    return {
-      layout: orbitAccumLayout,
-      multisample: { count: 4 },
-      label: 'Ephemeris orbit accumulate',
-      vertex: { module: orbitComposite, entryPoint: 'screenVertex' },
-      fragment: {
-        module: orbitComposite,
-        entryPoint: 'orbitAccumFragment',
-        targets: [{ ...color, blend: premulOver }],
-      },
-    }
-  })
   let coveragePipelines: GPURenderPipeline[] | undefined
   return {
     getOrbitCoveragePipelines: () => (coveragePipelines ??= orbitCoverageDeferred.map(deferred => deferred.get())),
-    getOrbitAccumPipeline: () => orbitAccumDeferred.get(),
   }
 }

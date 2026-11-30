@@ -6,7 +6,7 @@ export type { WgslDiagnostic } from './wgslEditorSession'
 
 export default function WgslEditor(props: WgslEditorProps) {
   const {
-    files,
+    modelFiles,
     activeFileId,
     diagnostics,
     insertion,
@@ -40,7 +40,7 @@ export default function WgslEditor(props: WgslEditorProps) {
 
   useLayoutEffect(() => {
     void instance.current?.reconcile()
-  }, [files, activeFileId, prelude])
+  }, [modelFiles, activeFileId, prelude])
   useEffect(() => {
     instance.current?.updateMarkers()
   }, [diagnostics])

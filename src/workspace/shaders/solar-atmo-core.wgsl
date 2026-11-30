@@ -17,6 +17,47 @@ struct AtmoSample {
   valid: bool,
 }
 
+@vertex fn atmoVertex(@builtin(vertex_index) vertex: u32) -> ScreenVertex {
+  const corners = array<vec2f, 6>(
+    vec2f(0., 0.),
+    vec2f(1., 0.),
+    vec2f(0., 1.),
+    vec2f(0., 1.),
+    vec2f(1., 0.),
+    vec2f(1., 1.),
+  );
+  if (atmo.strength <= .001) {
+    return ScreenVertex(vec4f(2., 2., 0., 1.), vec2f(0.));
+  }
+  let isMars = atmo.isMars > .5;
+  let maxScale = select(1.058, 1.032, isMars);
+  let radius = atmo.radius * maxScale * 1.03;
+  let center = atmo.center;
+  let depth = -center.z;
+  let c = corners[vertex];
+  // Fall back to a fullscreen quad whenever the camera is inside or close to the atmosphere shell.
+  if (depth <= radius * 1.04 || dot(center, center) <= radius * radius * 1.04) {
+    let ndc = c * 2. - 1.;
+    return ScreenVertex(vec4f(ndc, 0., 1.), vec2f(c.x, 1. - c.y));
+  }
+  let denom = depth * depth - radius * radius;
+  let rootX = radius * sqrt(max(0., center.x * center.x + denom));
+  let rootY = radius * sqrt(max(0., center.y * center.y + denom));
+  let invTanY = 1. / max(view.tanHalfFovY, 1e-6);
+  let invTanX = invTanY / max(view.aspect, 1e-6);
+  let mappedMin = vec2f((center.x * depth - rootX) * invTanX, (center.y * depth - rootY) * invTanY) / denom;
+  let mappedMax = vec2f((center.x * depth + rootX) * invTanX, (center.y * depth + rootY) * invTanY) / denom;
+  let invCrop = 1. / max(view.cropScale, vec2f(1e-6));
+  let pad = 4. * view.invScreenSize;
+  let minNdc = clamp((mappedMin - view.cropCenter) * invCrop - pad, vec2f(-1.), vec2f(1.));
+  let maxNdc = clamp((mappedMax - view.cropCenter) * invCrop + pad, vec2f(-1.), vec2f(1.));
+  if (minNdc.x >= maxNdc.x || minNdc.y >= maxNdc.y) {
+    return ScreenVertex(vec4f(2., 2., 0., 1.), vec2f(0.));
+  }
+  let ndc = mix(minNdc, maxNdc, c);
+  return ScreenVertex(vec4f(ndc, 0., 1.), vec2f(ndc.x * .5 + .5, .5 - ndc.y * .5));
+}
+
 fn evalAtmoB(mapped: vec2f, centerS: vec3f, pAxis: vec3f, stretch: f32) -> f32 {
   let r = rayFromMapped(mapped);
   let rS = normalize(r + pAxis * (dot(r, pAxis) * stretch));
@@ -49,11 +90,6 @@ fn computeEarthAtmo(input: ScreenVertex) -> AtmoSample {
   let offset = ray * t - center;
   let offsetS = rayS * tS - centerS;
   let bEllip = length(offsetS);
-  let dbX = evalAtmoB(mappedNdc + vec2f(mappedStep.x, 0.), centerS, pAxis, stretch)
-    - evalAtmoB(mappedNdc - vec2f(mappedStep.x, 0.), centerS, pAxis, stretch);
-  let dbY = evalAtmoB(mappedNdc + vec2f(0., mappedStep.y), centerS, pAxis, stretch)
-    - evalAtmoB(mappedNdc - vec2f(0., mappedStep.y), centerS, pAxis, stretch);
-  let db = max(length(vec2f(dbX, dbY)), max(t, 0.) * view.pixelAngularScale * .5);
   let maxScale = select(1.058, 1.032, isMars);
   // Displaced 3D terrain can dip below the reference radius (e.g. Mars's northern lowlands
   // and Hellas Basin sit up to ~25 km below MOLA datum with 3x relief). Extend the inner
@@ -61,7 +97,18 @@ fn computeEarthAtmo(input: ScreenVertex) -> AtmoSample {
   // so hardware/4-sample depth testing clips the atmosphere seamlessly against the real mesh
   // silhouette instead of leaving a dark gap between depressed terrain and `radius`.
   let minScale = select(select(.998, .988, isMars), 1., isSmall);
-  if (t <= view.near || bEllip - .5 * db >= radius * maxScale || bEllip + .5 * db <= radius * minScale) {
+  // Cheap single-ray band reject before evaluating the 4 finite-difference neighbor rays.
+  let approxStep = max(view.pixelAngularScale, length(mappedStep) * view.tanHalfFovY * max(view.aspect, 1.));
+  let approxDb = max(t, 0.) * approxStep * 2.5;
+  if (t <= view.near || bEllip - approxDb >= radius * maxScale || bEllip + approxDb <= radius * minScale) {
+    return AtmoSample(vec3f(0.), 0., false);
+  }
+  let dbX = evalAtmoB(mappedNdc + vec2f(mappedStep.x, 0.), centerS, pAxis, stretch)
+    - evalAtmoB(mappedNdc - vec2f(mappedStep.x, 0.), centerS, pAxis, stretch);
+  let dbY = evalAtmoB(mappedNdc + vec2f(0., mappedStep.y), centerS, pAxis, stretch)
+    - evalAtmoB(mappedNdc - vec2f(0., mappedStep.y), centerS, pAxis, stretch);
+  let db = max(length(vec2f(dbX, dbY)), max(t, 0.) * view.pixelAngularScale * .5);
+  if (bEllip - .5 * db >= radius * maxScale || bEllip + .5 * db <= radius * minScale) {
     return AtmoSample(vec3f(0.), 0., false);
   }
   let shellWidth = select(.046, .024, isMars);

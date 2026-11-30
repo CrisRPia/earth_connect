@@ -11,7 +11,12 @@ import {
   type IEditorGroup,
 } from '@codingame/monaco-vscode-api'
 import { isCodeEditor } from '@codingame/monaco-vscode-api/vscode/vs/editor/browser/editorBrowser'
-import { EditorCloseContext } from '@codingame/monaco-vscode-api/vscode/vs/workbench/common/editor'
+import {
+  EditorCloseContext,
+  GroupModelChangeKind,
+  SaveReason,
+} from '@codingame/monaco-vscode-api/vscode/vs/workbench/common/editor'
+import { ITextFileService } from '@codingame/monaco-vscode-api/vscode/vs/workbench/services/textfile/common/textfiles.service'
 import { RegisteredMemoryFile } from '@codingame/monaco-vscode-files-service-override'
 import { renderEditorPart } from '@codingame/monaco-vscode-views-service-override'
 import { editor, Uri } from 'monaco-editor'
@@ -34,6 +39,7 @@ type WorkbenchCallbacks = {
   onSelect: (fileId: string) => void
   onClose: (fileId: string) => boolean
   onReopen: (fileId: string) => void
+  onSave: () => void
   onEditor: (editor: editor.ICodeEditor | undefined) => void
   onPreviewHosts: PreviewHostsChanged
   onVisiblePreviews: (fileIds: readonly string[]) => void
@@ -94,15 +100,16 @@ async function addFile(file: ShaderFile) {
 export async function mountShaderWorkbench(host: HTMLElement, callbacks: WorkbenchCallbacks, signal?: AbortSignal) {
   await initializeWorkbench()
   signal?.throwIfAborted()
-  const [groups, editorService, codeEditorService] = await Promise.all([
+  const [groups, editorService, codeEditorService, textFiles] = await Promise.all([
     getService(IEditorGroupsService),
     getService(IEditorService),
     getService(ICodeEditorService),
+    getService(ITextFileService),
   ])
   await groups.whenRestored
   signal?.throwIfAborted()
   currentMount?.()
-  return new ShaderWorkbenchSession(host, callbacks, groups, editorService, codeEditorService).mount()
+  return new ShaderWorkbenchSession(host, callbacks, groups, editorService, codeEditorService).mount(textFiles)
 }
 
 function findPreview(group: IEditorGroup, fileId: string) {
@@ -258,7 +265,9 @@ class ShaderWorkbenchSession {
     this.groupSubscriptions.set(
       group.id,
       combinedDisposable(
-        group.onDidModelChange(this.scheduleUpdate),
+        group.onDidModelChange(event => {
+          if (event.kind !== GroupModelChangeKind.EDITOR_DIRTY) this.scheduleUpdate()
+        }),
         group.onDidActiveEditorChange(this.scheduleUpdate),
       ),
     )
@@ -553,8 +562,13 @@ class ShaderWorkbenchSession {
     if (currentMount === this.dispose) currentMount = undefined
   }
 
-  mount() {
+  mount(textFiles: ITextFileService) {
     this.subscribe()
+    this.subscriptions.push(
+      textFiles.files.onDidSave(event => {
+        if (event.reason === SaveReason.EXPLICIT && getFileId(event.model.resource)) this.callbacks.onSave()
+      }),
+    )
     currentMount = this.dispose
     return {
       sync: (files: readonly ShaderFile[], openFileIds: readonly string[], activeFileId: string) =>
@@ -566,8 +580,7 @@ class ShaderWorkbenchSession {
       focus: () => this.activeEditor()?.focus(),
       focusShader: (fileId: string) => this.focusShader(fileId),
       showPreview: (fileId: string) => this.showPreview(fileId),
-      isPreviewVisible: (fileId: string) =>
-        !!this.previewHosts.get(fileId)?.parentElement?.classList.contains('shader-preview-pane'),
+      isPreviewVisible: (fileId: string) => this.visiblePreviews.includes(fileId),
       previewFileAt: (target: Node) => {
         for (const [fileId, host] of this.previewHosts) {
           if (

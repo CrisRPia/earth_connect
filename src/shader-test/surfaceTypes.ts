@@ -94,6 +94,7 @@ export type SavedScoreSlot = {
   score: ScoreDescription
   entries: number
   bytes: number
+  release?: () => void
 }
 export type OrbitView = { rotation: Rotation; zoom: number; center: Vec3 }
 

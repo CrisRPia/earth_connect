@@ -18,11 +18,32 @@ export type FrameBuilds = ReturnType<PostProcess['finish']>
 
 const hoverBodyIndex = { earth: 0, moon: 1, mars: 2, system: -1 } as const
 
+export function needsAnnotationPass({ hover, selEarth, selMoon, selMars }: PostMarkers, valid: boolean) {
+  return (
+    !valid && (hover.opacity > 0.5 || selEarth.opacity > 0.005 || selMoon.opacity > 0.005 || selMars.opacity > 0.005)
+  )
+}
+
+function withoutAnnotations(markers: PostMarkers): PostMarkers {
+  if (!needsAnnotationPass(markers, false)) return markers
+  return {
+    ...markers,
+    hover: { ...markers.hover, opacity: 0 },
+    selEarth: { ...markers.selEarth, opacity: 0 },
+    selMoon: { ...markers.selMoon, opacity: 0 },
+    selMars: { ...markers.selMars, opacity: 0 },
+  }
+}
+
 export class SurfaceDisplay {
   private atmosphereArgs?: SolarPostMotionAtmoArgs
   private presenting?: RenderFrame
 
-  constructor(private readonly state: SurfaceState) {}
+  private readonly state: SurfaceState
+
+  constructor(state: SurfaceState) {
+    this.state = state
+  }
 
   private readonly prepareOrbits: PrepareOrbits = (encoder, depthView, width, height) => {
     const frame = this.presenting
@@ -76,15 +97,23 @@ export class SurfaceDisplay {
 
   releaseResources() {
     this.atmosphereArgs = undefined
+    this.state.draws.releaseResources()
   }
 
-  finishFrame(encoder: GPUCommandEncoder, frame: RenderFrame, rect: DOMRect, loupeOverlay: LoupeOverlay | null) {
+  finishFrame(
+    encoder: GPUCommandEncoder,
+    frame: RenderFrame,
+    rect: DOMRect,
+    loupeOverlay: LoupeOverlay | null,
+    markers: PostMarkers,
+  ) {
     const { hero, hdr, redraw, display, drawSystemOrbits } = frame
     const { sceneFrame, motion } = frame.view
-    const { hover } = frame.interaction
     const { ratio } = frame.size
     const { useLowRes, tile } = frame.resolution
     const { options, solarFocus, context, post } = this.state
+    const validGeography = post.hasAnnotations(post.annotationBankIsLowRes(useLowRes, tile))
+    const hover = validGeography && markers.hover.opacity > 0.5
     const cursorScreen = this.cursorScreen(frame, rect, loupeOverlay)
     const hoverBody = hoverBodyIndex[solarFocus]
     this.presenting = frame
@@ -100,7 +129,7 @@ export class SurfaceDisplay {
           cursor: hover ? null : cursorScreen,
           hoverScreen: hover ? cursorScreen : null,
           hoverBody,
-          markers: this.frameMarkers(frame, hoverBody, loupeOverlay),
+          markers: validGeography ? markers : withoutAnnotations(markers),
           loupe: loupeOverlay,
           motion,
           lowRes: useLowRes,
@@ -108,6 +137,7 @@ export class SurfaceDisplay {
           prepareOrbits: drawSystemOrbits ? this.prepareOrbits : undefined,
           postMotionAtmospheres: sceneFrame && motion ? this.postMotionAtmospheres : undefined,
           postScene: sceneFrame && hero?.postScene ? this.postScene : undefined,
+          directCompose: Boolean(hero && !loupeOverlay && !cursorScreen && !hover),
         },
         redraw,
         display,
@@ -126,12 +156,13 @@ export class SurfaceDisplay {
     ]
   }
 
-  private frameMarkers(frame: RenderFrame, hoverBody: number, loupeOverlay: LoupeOverlay | null): PostMarkers {
+  frameMarkers(frame: RenderFrame, loupeOverlay: LoupeOverlay | null): PostMarkers {
     const { clientHeight, metresPerPixel } = frame
     const { sceneFrame, solar } = frame.view
     const { hover } = frame.interaction
     const { earthMorph } = frame.earth
     const o = this.state.options
+    const hoverBody = hoverBodyIndex[this.state.solarFocus]
     const earthMetrics =
       sceneFrame && solar && o.morph === 1
         ? solar.bodyMarkerMetrics(sceneFrame, 'earth', clientHeight)
@@ -210,17 +241,16 @@ export class SurfaceDisplay {
       : null
   }
 
-  writeDrawTelemetry(frame: RenderFrame, built: FrameBuilds) {
+  writeDrawTelemetry(frame: RenderFrame, built: FrameBuilds, annotationsDrawn: boolean) {
     const { telemetry } = this.state
-    const { detail, redraw, annotations } = frame
+    const { detail, redraw } = frame
     const { width, height } = frame.size
     const { sceneFrame, flying } = frame.view
-    const { skipAnnotations } = frame.interaction
     telemetry.set('contourDetail', `${detail[0].toFixed(3)},${detail[1].toFixed(3)}`)
     telemetry.set('samples', '4')
     if (sceneFrame) this.writeMotionTelemetry(built.motion, flying)
     telemetry.set('renderSize', `${width} × ${height}`)
-    if (annotations && !skipAnnotations) telemetry.increment('annotationDraws')
+    if (annotationsDrawn) telemetry.increment('annotationDraws')
     if (redraw) telemetry.increment('sceneDraws')
   }
 

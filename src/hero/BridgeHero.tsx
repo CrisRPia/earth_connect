@@ -1,4 +1,4 @@
-import { type RefObject, useEffect, useRef, useState } from 'react'
+import { type RefObject, useCallback, useEffect, useRef, useState } from 'react'
 import type { EarthWorkspaceResources } from '../workspace/earthWorkspaceResources.ts'
 import type { WorkspaceAssets } from '../workspace/workspaceAssets.ts'
 import { bindBridgeHeroScene } from './bridgeHeroController.ts'
@@ -15,6 +15,51 @@ type BridgeHeroProps = {
   onPrefetchWorkspace?: () => void
   onOpenWorkspace: () => void
   onReady: () => void
+}
+
+function useHeroReadinessGate(onReady: () => void) {
+  const onReadyRef = useRef(onReady)
+  const gateRef = useRef({ hero: false, atlas: false, reported: false, timer: undefined as number | undefined })
+
+  useEffect(() => {
+    onReadyRef.current = onReady
+  }, [onReady])
+
+  const tryReportReady = useCallback(() => {
+    const gate = gateRef.current
+    if (gate.reported || !gate.hero || !gate.atlas) return
+    window.clearTimeout(gate.timer)
+    gate.timer = undefined
+    gate.reported = true
+    onReadyRef.current()
+  }, [])
+
+  const markHeroReady = useCallback(() => {
+    const gate = gateRef.current
+    gate.hero = true
+    if (!gate.atlas && gate.timer === undefined) {
+      gate.timer = window.setTimeout(() => {
+        gate.atlas = true
+        tryReportReady()
+      }, 10_000)
+    }
+    tryReportReady()
+  }, [tryReportReady])
+
+  const markAtlasReady = useCallback(() => {
+    gateRef.current.atlas = true
+    tryReportReady()
+  }, [tryReportReady])
+
+  useEffect(() => {
+    const gate = gateRef.current
+    return () => {
+      window.clearTimeout(gate.timer)
+      gate.timer = undefined
+    }
+  }, [])
+
+  return { markHeroReady, markAtlasReady }
 }
 
 function useBridgeHero({
@@ -46,7 +91,7 @@ function useBridgeHero({
     leaving,
     opening,
   })
-  const onReadyRef = useRef(onReady)
+  const { markHeroReady, markAtlasReady } = useHeroReadinessGate(onReady)
   const [error, setError] = useState('')
 
   useEffect(() => {
@@ -56,9 +101,6 @@ function useBridgeHero({
     state.renderer?.setPaused(isHeroPaused(state))
   }, [leaving, opening])
 
-  useEffect(() => {
-    onReadyRef.current = onReady
-  }, [onReady])
   useEffect(() => {
     const scroller = scrollerRef.current
     const track = trackRef.current
@@ -83,10 +125,10 @@ function useBridgeHero({
       state: stateRef.current,
       assets,
       resources,
-      onReady: () => onReadyRef.current(),
+      onReady: markHeroReady,
       setError,
     })
-  }, [assets, resources])
+  }, [assets, resources, markHeroReady])
 
   return {
     scrollerRef,
@@ -104,6 +146,7 @@ function useBridgeHero({
     cancelScrollAnimRef,
     stateRef,
     error,
+    markAtlasReady,
   }
 }
 
@@ -288,6 +331,7 @@ export function BridgeHero({
           assets={assets}
           resources={resources}
           onOpenWorkspace={onOpenWorkspace}
+          onAtlasReady={hero.markAtlasReady}
         />
       </main>
 

@@ -16,13 +16,51 @@ struct BlurVelocity {
   skip: bool,
 }
 
+struct OrbitBatch {
+  colors: array<vec4f, 4>,
+}
+
 @group(0) @binding(0) var<uniform> motion: Motion;
 @group(0) @binding(1) var sceneMsaa: texture_multisampled_2d<f32>;
 @group(0) @binding(2) var sceneDepth: texture_depth_multisampled_2d;
 @group(0) @binding(3) var<uniform> p: PostUniforms;
 @group(0) @binding(4) var geography: texture_multisampled_2d<f32>;
-@group(0) @binding(5) var orbitAccum: texture_multisampled_2d<f32>;
+@group(0) @binding(5) var orbitCoverage0: texture_multisampled_2d<f32>;
 @group(0) @binding(6) var sceneResolved: texture_2d<f32>;
+@group(0) @binding(7) var orbitCoverage1: texture_multisampled_2d<f32>;
+@group(0) @binding(8) var<uniform> orbitColors0: OrbitBatch;
+@group(0) @binding(9) var<uniform> orbitColors1: OrbitBatch;
+
+fn blendOrbitBatch(cov: vec4f, colors: array<vec4f, 4>) -> vec4f {
+  var result = vec4f(0.);
+  for (var i = 0; i < 4; i++) {
+    let a = colors[i].a * cov[i];
+    if (a > .0005) {
+      result = vec4f(colors[i].rgb * a, a) + result * (1. - a);
+    }
+  }
+  return result;
+}
+
+fn roundOrbitColor(value: vec4f) -> vec4f {
+  // Match the conversion performed by the former rgba16float render target.
+  return vec4f(unpack2x16float(pack2x16float(value.xy)), unpack2x16float(pack2x16float(value.zw)));
+}
+
+fn loadOrbitSample(pixel: vec2i, k: i32) -> vec4f {
+  if (p.hasOrbits <= .5) { return vec4f(0.); }
+  let cov0 = textureLoad(orbitCoverage0, pixel, k);
+  let cov1 = textureLoad(orbitCoverage1, pixel, k);
+  var background = vec4f(0.);
+  if (any(cov0 > vec4f(0.))) {
+    background = roundOrbitColor(blendOrbitBatch(cov0, orbitColors0.colors));
+  }
+  if (any(cov1 > vec4f(0.))) {
+    let foreground = blendOrbitBatch(cov1, orbitColors1.colors);
+    return roundOrbitColor(foreground + background * (1. - foreground.a));
+  }
+  return background;
+}
 
 // Composite placed world markers into linear HDR taps so they blur along the
 // planet's exact 3D velocity with full depth-aware silhouette protection.
@@ -157,10 +195,10 @@ fn blurSample(
       var o0 = vec4f(0.);
       var uniformOrbit = true;
       if (hasOrbits) {
-        o0 = textureLoad(orbitAccum, pixel, 0);
-        let o1 = textureLoad(orbitAccum, pixel, 1);
-        let o2 = textureLoad(orbitAccum, pixel, 2);
-        let o3 = textureLoad(orbitAccum, pixel, 3);
+        o0 = loadOrbitSample(pixel, 0);
+        let o1 = loadOrbitSample(pixel, 1);
+        let o2 = loadOrbitSample(pixel, 2);
+        let o3 = loadOrbitSample(pixel, 3);
         let oMin = min(min(o0, o1), min(o2, o3));
         let oMax = max(max(o0, o1), max(o2, o3));
         uniformOrbit = all(oMax - oMin <= vec4f(1e-4));
@@ -180,7 +218,7 @@ fn blurSample(
     } else {
       bk = blurSample(pixel, k, d[k], input.uv, input.position.xy, size, anyMarker);
     }
-    let ok = select(vec4f(0.), textureLoad(orbitAccum, pixel, k), hasOrbits);
+    let ok = loadOrbitSample(pixel, k);
     outSum += vec4f(ok.rgb + bk.rgb * (1. - ok.a), ok.a + bk.a * (1. - ok.a));
   }
   return outSum * .25;
@@ -192,12 +230,11 @@ fn blurSample(
   let pixel = vec2i(input.position.xy);
   let bakeMarkers = p.bakeMarkers > .5;
   let anyMarker = bakeMarkers && (p.selEarth.opacity > .005 || p.selMoon.opacity > .005 || p.selMars.opacity > .005);
-  let hasOrbits = p.hasOrbits > .5;
   var outSum = vec4f(0.);
   for (var k = 0; k < 4; k++) {
     let dk = textureLoad(sceneDepth, pixel, k);
     let bk = sampleWorldSample(pixel, k, dk, anyMarker);
-    let ok = select(vec4f(0.), textureLoad(orbitAccum, pixel, k), hasOrbits);
+    let ok = loadOrbitSample(pixel, k);
     outSum += vec4f(ok.rgb + bk.rgb * (1. - ok.a), ok.a + bk.a * (1. - ok.a));
   }
   return outSum * .25;

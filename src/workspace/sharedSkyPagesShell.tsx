@@ -79,8 +79,7 @@ function usePagesWorkspace(
     }
   }, [route, workspace, workspaceLoadAttempt, setWorkspaceLoadError])
 
-  // Silently warm the workspace bundle after the hero has revealed and settled,
-  // so clicking Explore doesn't wait to download & parse Monaco from scratch.
+  // Warm the workspace shell after the hero settles. Monaco loads when the editor mounts.
   useEffect(() => {
     if (!heroReady || route !== 'hero' || workspace) return
     let idleId: number | undefined

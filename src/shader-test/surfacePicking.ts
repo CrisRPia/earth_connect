@@ -6,8 +6,13 @@ import type { SurfaceState } from './surfaceState.ts'
 
 export class SurfacePicking {
   private picker: SurfacePicker | null = null
+  private warmupPending = false
 
-  constructor(private readonly state: SurfaceState) {}
+  private readonly state: SurfaceState
+
+  constructor(state: SurfaceState) {
+    this.state = state
+  }
 
   terrainHeight = (longitude: number, latitude: number) =>
     Math.abs(latitude) === Math.PI / 2
@@ -27,13 +32,45 @@ export class SurfacePicking {
     return [((x - rect.left) / rect.width) * 2 - 1, 1 - ((y - rect.top) / rect.height) * 2]
   }
 
+  private surfaceRevision() {
+    const { terrain, options, displayedMeshRelief } = this.state
+    const surface = terrain
+      ? { heightAt: this.terrainHeight, exaggeration: displayedMeshRelief, revision: terrain }
+      : undefined
+    return [ease(options.morph), surface] as const
+  }
+
   private getPicker() {
-    const picker = (this.picker ??= new SurfacePicker(createMesh()))
-    picker.setSurface(
-      ease(this.state.options.morph),
-      this.state.terrain ? { heightAt: this.terrainHeight, exaggeration: this.state.displayedMeshRelief } : undefined,
-    )
-    return picker
+    const [morph, surface] = this.surfaceRevision()
+    if (!this.picker) this.picker = new SurfacePicker(createMesh(), morph, surface)
+    else this.picker.setSurface(morph, surface)
+    return this.picker
+  }
+
+  scheduleWarmup() {
+    if (this.warmupPending || !this.canWarmPicker()) return
+    this.warmupPending = true
+    const warm = () => {
+      this.warmupPending = false
+      if (this.canWarmPicker()) this.getPicker()
+    }
+    if (typeof requestIdleCallback === 'function') requestIdleCallback(warm)
+    else setTimeout(warm, 0)
+  }
+
+  private canWarmPicker() {
+    const { terrain, solarFocus, heroStage, peakLoupe, destroyed, lost, solar, frameLoop, input } = this.state
+    const idleEarth =
+      terrain &&
+      solarFocus === 'earth' &&
+      !heroStage &&
+      !peakLoupe &&
+      !destroyed &&
+      !lost &&
+      !solar?.camera.flying &&
+      !input.isDragging() &&
+      !frameLoop.hasPendingDraw()
+    return idleEarth && !this.picker?.isSurfaceCurrent(...this.surfaceRevision())
   }
 
   pickAt(x: number, y: number) {

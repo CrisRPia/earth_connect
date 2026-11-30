@@ -252,7 +252,11 @@ function buildGrid(columns: number, rows: number): Mesh {
 const sub = vec3Sub
 const dot = vec3Dot
 
-type TerrainSurface = { heightAt: (longitude: number, latitude: number) => number; exaggeration: number }
+type TerrainSurface = {
+  heightAt: (longitude: number, latitude: number) => number
+  exaggeration: number
+  revision?: object
+}
 type PickGeometry = ReturnType<typeof preparePickGeometry>
 
 function preparePickGeometry(mesh: Mesh, morph: number, terrain?: TerrainSurface) {
@@ -283,23 +287,29 @@ const pickTolerances = { pad: 1e-9, dirEps: 1e-15, detEps: 1e-10, edgeEps: 1e-9 
 // Geometry is invariant during camera motion. Rebuild only when the surface
 // changes; reject whole 8x8-cell blocks before testing their exact triangles.
 export class SurfacePicker {
-  private mesh: ReturnType<typeof createMesh>
-  private morph = 1
+  private readonly mesh: Mesh
+  private morph: number
   private terrain?: TerrainSurface
   private readonly surface: { prepared: PickGeometry }
 
-  constructor(mesh: ReturnType<typeof createMesh>) {
+  constructor(mesh: Mesh, morph = 1, terrain?: TerrainSurface) {
     this.mesh = mesh
-    this.surface = { prepared: preparePickGeometry(mesh, 1) }
+    this.morph = morph
+    this.terrain = terrain
+    this.surface = { prepared: preparePickGeometry(mesh, morph, terrain) }
   }
 
-  setSurface(morph: number, terrain?: TerrainSurface) {
-    if (
+  isSurfaceCurrent(morph: number, terrain?: TerrainSurface) {
+    return (
       this.morph === morph &&
+      this.terrain?.revision === terrain?.revision &&
       this.terrain?.heightAt === terrain?.heightAt &&
       this.terrain?.exaggeration === terrain?.exaggeration
     )
-      return
+  }
+
+  setSurface(morph: number, terrain?: TerrainSurface) {
+    if (this.isSurfaceCurrent(morph, terrain)) return
     this.surface.prepared = preparePickGeometry(this.mesh, morph, terrain)
     this.morph = morph
     this.terrain = terrain

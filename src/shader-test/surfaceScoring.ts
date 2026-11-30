@@ -9,6 +9,7 @@ import {
   scoreTexturesMatch,
   type ScoreTextures,
 } from './computed-scores.ts'
+import type { SharedScoreLease } from './sharedScores.ts'
 import type { ScoreDescription, ComputedSource, SavedScoreSlot } from './surfaceTypes.ts'
 import type { SurfaceState } from './surfaceState.ts'
 
@@ -16,6 +17,7 @@ export class SurfaceScoring {
   private spareScoreMap: ScoreTextures | null = null
   private readonly scoreSlots = new Map<string, SavedScoreSlot>()
   private activeScoreSlot: string | null = null
+  private activeScoreLease: (() => void) | null = null
 
   constructor(private readonly state: SurfaceState) {}
 
@@ -37,6 +39,79 @@ export class SurfaceScoring {
       if (slot.textures === textures) return true
     }
     return false
+  }
+
+  private disposePreviousScoreMap(
+    previous: ScoreTextures | null,
+    previousLease: (() => void) | null,
+    recycleTarget?: { bankCount: number; sites: number },
+  ) {
+    if (previousLease) {
+      previousLease()
+      return
+    }
+    if (!previous || previous === this.state.scoreMap || this.isSlotOwned(previous)) return
+    if (recycleTarget) this.recycleScoreMap(previous, recycleTarget.bankCount, recycleTarget.sites)
+    else destroyScoreTextures(previous)
+  }
+
+  private disposeReplacedSlot(previous: SavedScoreSlot | undefined, nextTextures: ScoreTextures) {
+    if (!previous) return
+    if (previous.release) {
+      previous.release()
+    } else if (previous.textures !== nextTextures && previous.textures !== this.state.scoreMap) {
+      destroyScoreTextures(previous.textures)
+    }
+  }
+
+  private slotBestLocation(computed: ComputedSource, distribution: ScoreDistribution) {
+    if (!distribution.valid || computed.bestAddress === null) return null
+    const center = computed.layout.locate(computed.bestAddress)?.center
+    return center ? { latitude: center.latitude, longitude: center.longitude, score: distribution.best } : null
+  }
+
+  /** Retain a device-shared computed score lease under a named slot without copying or recomputing. */
+  cacheSharedComputedScores(
+    slot: string,
+    lease: SharedScoreLease,
+    { name, description }: ScoreDescription,
+  ): { latitude: number; longitude: number; score: number } | null {
+    if (this.state.resources.computeDevice !== lease.device) {
+      lease.release()
+      throw new Error('The WebGPU device changed while preparing scores.')
+    }
+    const previous = this.scoreSlots.get(slot)
+    const entry: SavedScoreSlot = {
+      ...lease.data,
+      score: { name, description },
+      release: lease.release,
+    }
+    this.scoreSlots.set(slot, entry)
+    if (this.activeScoreSlot === slot) {
+      this.refreshActiveScoreSlot(entry, previous)
+    } else {
+      this.disposeReplacedSlot(previous, entry.textures)
+    }
+    return this.slotBestLocation(entry.computed, entry.distribution)
+  }
+
+  /** Publish a device-shared computed score lease directly without copying or recomputing. */
+  setSharedComputedScores(lease: SharedScoreLease, { name, description }: ScoreDescription) {
+    this.state.pendingComputed?.abort()
+    if (this.state.resources.computeDevice !== lease.device) {
+      lease.release()
+      throw new Error('The WebGPU device changed while preparing scores.')
+    }
+    const previous = this.state.scoreMap
+    const previousLease = this.activeScoreLease
+    this.state.scoreMap = lease.data.textures
+    this.state.computed = lease.data.computed
+    this.activeScoreSlot = null
+    this.activeScoreLease = lease.release
+    this.state.resources.bindResources()
+    this.disposePreviousScoreMap(previous, previousLease)
+    this.publishScoreInfo({ name, description }, lease.data.distribution, lease.data.entries, lease.data.bytes)
+    this.state.frameLoop.invalidate()
   }
 
   /**
@@ -70,9 +145,6 @@ export class SurfaceScoring {
       throw new Error('The WebGPU device changed while preparing scores.')
     }
     const previous = this.scoreSlots.get(slot)
-    if (previous && previous.textures !== textures && previous.textures !== this.state.scoreMap) {
-      destroyScoreTextures(previous.textures)
-    }
     const distribution = new ScoreDistribution(histogram)
     const entry: SavedScoreSlot = {
       textures,
@@ -83,14 +155,15 @@ export class SurfaceScoring {
       bytes,
     }
     this.scoreSlots.set(slot, entry)
-    if (this.activeScoreSlot === slot) this.refreshActiveScoreSlot(entry)
-    if (!distribution.valid || bestAddress === null) return null
-    const center = earth.layout.locate(bestAddress)?.center
-    return center ? { latitude: center.latitude, longitude: center.longitude, score: distribution.best } : null
+    if (this.activeScoreSlot === slot) this.refreshActiveScoreSlot(entry, previous)
+    else this.disposeReplacedSlot(previous, entry.textures)
+    return this.slotBestLocation(entry.computed, distribution)
   }
 
   private reusableSlotTextures(slot: string, bankCount: number, sites: number) {
-    const textures = this.scoreSlots.get(slot)?.textures
+    const existing = this.scoreSlots.get(slot)
+    if (existing?.release) return undefined
+    const textures = existing?.textures
     if (
       textures &&
       textures !== this.state.scoreMap &&
@@ -99,13 +172,21 @@ export class SurfaceScoring {
       return textures
   }
 
-  private refreshActiveScoreSlot(entry: SavedScoreSlot) {
+  private refreshActiveScoreSlot(entry: SavedScoreSlot, replaced?: SavedScoreSlot) {
     const oldMap = this.state.scoreMap
+    const oldLease = this.activeScoreLease
     this.state.scoreMap = entry.textures
     this.state.computed = entry.computed
+    this.activeScoreLease = null
     this.state.resources.bindResources()
-    if (oldMap && oldMap !== entry.textures && !this.isSlotOwned(oldMap)) {
-      destroyScoreTextures(oldMap)
+    if (replaced && replaced.textures === oldMap) {
+      if (replaced.release) replaced.release()
+      else if (replaced.textures !== entry.textures && !this.isSlotOwned(replaced.textures)) {
+        destroyScoreTextures(replaced.textures)
+      }
+    } else {
+      this.disposePreviousScoreMap(oldMap, oldLease)
+      if (replaced) this.disposeReplacedSlot(replaced, entry.textures)
     }
     this.publishScoreInfo(entry.score, entry.distribution, entry.entries, entry.bytes)
     this.state.frameLoop.invalidate()
@@ -117,25 +198,16 @@ export class SurfaceScoring {
     const entry = this.scoreSlots.get(slot)
     if (!entry) return false
     const previous = this.state.scoreMap
+    const previousLease = this.activeScoreLease
     this.state.scoreMap = entry.textures
     this.state.computed = entry.computed
     this.activeScoreSlot = slot
+    this.activeScoreLease = null
     this.state.resources.bindResources()
-    if (previous && previous !== entry.textures && !this.isSlotOwned(previous)) {
-      if (
-        !this.spareScoreMap &&
-        scoreTexturesMatch(
-          previous,
-          this.state.bankSize,
-          entry.textures.banks.length,
-          entry.computed.layout.sites.length,
-        )
-      ) {
-        this.spareScoreMap = previous
-      } else {
-        destroyScoreTextures(previous)
-      }
-    }
+    this.disposePreviousScoreMap(previous, previousLease, {
+      bankCount: entry.textures.banks.length,
+      sites: entry.computed.layout.sites.length,
+    })
     this.publishScoreInfo(entry.score, entry.distribution, entry.entries, entry.bytes)
     this.state.frameLoop.invalidate()
     return true
@@ -175,11 +247,13 @@ export class SurfaceScoring {
         throw new Error('The WebGPU device changed while preparing scores.')
       }
       const previous = this.state.scoreMap
+      const previousLease = this.activeScoreLease
       this.state.scoreMap = textures
       this.state.computed = { layout: earth.layout, bestAddress }
       this.activeScoreSlot = null
+      this.activeScoreLease = null
       this.state.resources.bindResources()
-      if (previous && !this.isSlotOwned(previous)) this.recycleScoreMap(previous, bankCount, sites)
+      this.disposePreviousScoreMap(previous, previousLease, { bankCount, sites })
       const entries = earth.layout.rows
       const distribution = new ScoreDistribution(histogram)
       this.publishScoreInfo({ name, description }, distribution, entries, bytes)
@@ -303,10 +377,24 @@ export class SurfaceScoring {
   }
 
   releaseScoreMaps() {
+    const borrowed = new Set<ScoreTextures>()
+    if (this.activeScoreLease) {
+      if (this.state.scoreMap) borrowed.add(this.state.scoreMap)
+      this.activeScoreLease()
+      this.activeScoreLease = null
+    }
+    for (const slot of this.scoreSlots.values()) {
+      if (slot.release) {
+        borrowed.add(slot.textures)
+        slot.release()
+      }
+    }
     const uniqueScoreMaps = new Set<ScoreTextures>()
-    if (this.state.scoreMap) uniqueScoreMaps.add(this.state.scoreMap)
-    if (this.spareScoreMap) uniqueScoreMaps.add(this.spareScoreMap)
-    for (const slot of this.scoreSlots.values()) uniqueScoreMaps.add(slot.textures)
+    if (this.state.scoreMap && !borrowed.has(this.state.scoreMap)) uniqueScoreMaps.add(this.state.scoreMap)
+    if (this.spareScoreMap && !borrowed.has(this.spareScoreMap)) uniqueScoreMaps.add(this.spareScoreMap)
+    for (const slot of this.scoreSlots.values()) {
+      if (!slot.release && !borrowed.has(slot.textures)) uniqueScoreMaps.add(slot.textures)
+    }
     for (const map of uniqueScoreMaps) destroyScoreTextures(map)
     this.scoreSlots.clear()
     this.activeScoreSlot = null

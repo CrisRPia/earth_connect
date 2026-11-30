@@ -51,6 +51,7 @@ interface ProjectDatabase extends DBSchema {
 }
 
 let writeQueue = Promise.resolve()
+let fallbackRevision = 0
 const openProjectDatabase = createCachedWorkspaceDatabase<ProjectDatabase>(dbName, db => {
   if (!db.objectStoreNames.contains(filesStore)) db.createObjectStore(filesStore, { keyPath: 'id' })
   if (!db.objectStoreNames.contains(metaStore)) db.createObjectStore(metaStore)
@@ -201,6 +202,7 @@ function writeLegacyProject(project: ShaderProject, pendingFallback = false) {
   try {
     const payload = pendingFallback ? { ...project, fallbackPending: true } : project
     localStorage.setItem(legacyStorageKey, JSON.stringify(payload))
+    return true
   } catch {
     /* Storage may be unavailable. */
   }
@@ -251,10 +253,11 @@ export async function readShaderProject(storage: ShaderProjectStorage | null = d
   }
   if (legacyEntry) {
     if (storage) {
+      const revision = fallbackRevision
       try {
         await enqueueWrite(async () => {
           await storage.save(cloneProject(legacyEntry.project))
-          clearLegacyProject()
+          if (revision === fallbackRevision) clearLegacyProject()
         })
       } catch {
         /* Keep the legacy copy if IndexedDB migration failed. */
@@ -270,18 +273,61 @@ export function saveShaderProject(
   storage: ShaderProjectStorage | null = defaultStorage,
 ): Promise<void> {
   const snapshot = cloneProject(project)
+  const revision = fallbackRevision
   return enqueueWrite(async () => {
     if (storage) {
       try {
         await storage.save(snapshot)
-        clearLegacyProject()
+        if (revision === fallbackRevision) clearLegacyProject()
         return
       } catch {
         /* Fall back to localStorage when IndexedDB is unavailable. */
       }
     }
-    writeLegacyProject(snapshot, true)
+    if (revision === fallbackRevision) writeLegacyProject(snapshot, true)
   })
+}
+
+export function createShaderProjectAutosave(storage: ShaderProjectStorage | null = defaultStorage, delay = 350) {
+  let pending: ShaderProject | undefined
+  let inFlight: { project: ShaderProject; done: Promise<void> } | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  async function flushPending(): Promise<void> {
+    while (inFlight) await inFlight.done
+    if (!pending || timer !== undefined) return
+    const project = pending
+    pending = undefined
+    const write = {
+      project,
+      done: saveShaderProject(project, storage).finally(() => {
+        inFlight = undefined
+      }),
+    }
+    inFlight = write
+    await write.done
+  }
+
+  function flush() {
+    clearTimeout(timer)
+    timer = undefined
+    return flushPending()
+  }
+
+  return {
+    schedule(project: ShaderProject) {
+      pending = project
+      clearTimeout(timer)
+      timer = setTimeout(() => void flush(), delay)
+    },
+    flush,
+    flushOnExit() {
+      // IndexedDB may be suspended before a pending transaction can commit.
+      const latest = pending ?? inFlight?.project
+      if (latest && writeLegacyProject(latest, true)) fallbackRevision++
+      return flush()
+    },
+  }
 }
 
 export function resolveShaderFiles(project: ShaderProject, baseline: string): ShaderFile[] {
@@ -304,4 +350,38 @@ export function selectShaderModule(files: readonly ShaderFile[], activeFileId: s
   const moduleId = shaderModuleId(activeFileId, files)
   if (moduleId !== 'score') return files.filter(file => file.id === moduleId)
   return files.filter(file => file.id === 'score' || !isComparisonFile(file))
+}
+
+export function shaderModulePrograms(files: readonly ShaderFile[]) {
+  const programs = new Map<string, ReturnType<typeof assembleShaderProject>>()
+  return (fileId: string) => {
+    const id = shaderModuleId(fileId, files)
+    let program = programs.get(id)
+    if (!program) {
+      program = assembleShaderProject(selectShaderModule(files, id))
+      programs.set(id, program)
+    }
+    return program
+  }
+}
+
+export type ShaderPreviewRun = { id: number }
+
+export function createShaderPreviewQueue() {
+  let launchedSource: string | undefined
+  let seenRun: number | undefined
+  let interrupted = false
+
+  return (source: string, run: ShaderPreviewRun | undefined, visible: boolean, busy: boolean) => {
+    if (!visible) {
+      interrupted ||= busy
+      return { cancel: busy }
+    }
+    const forced = run && run.id !== seenRun
+    seenRun = run?.id
+    if (!forced && !interrupted && launchedSource === source) return {}
+    interrupted = false
+    launchedSource = source
+    return { source }
+  }
 }

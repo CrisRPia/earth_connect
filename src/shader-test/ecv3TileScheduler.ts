@@ -1,7 +1,26 @@
 import { ECV3_PREFETCH_PRIORITY, ecv3TileKey, type Ecv3ChunkCache, type Ecv3Pack } from './ecv3.ts'
-import type { Ecv3BodyState, Ecv3TileCacheConfig, Ecv3TileJob, Ecv3TileSlot } from './ecv3TileTypes.ts'
+import {
+  sameEcv3View,
+  writeEcv3ViewSnapshot,
+  type Ecv3BodyState,
+  type Ecv3TileCacheConfig,
+  type Ecv3TileJob,
+  type Ecv3TileLoupe,
+  type Ecv3TileSlot,
+  type Ecv3TileTarget,
+  type Ecv3ViewAdmission,
+  type Ecv3ViewCamera,
+  type Ecv3ViewDemand,
+  type Ecv3ViewMotion,
+  type Ecv3ViewRay,
+  type Ecv3ViewSampling,
+  type Ecv3ViewSnapshot,
+  type Ecv3ZoomCone,
+} from './ecv3TileTypes.ts'
 import { FOV } from './geometry.ts'
 import { findLruSlot, intersectUnitSphere, VIRTUAL_TILE_INNER, type TileVec3 } from './virtual-tiles.ts'
+
+export type { Ecv3TileLoupe, Ecv3ViewCamera }
 
 const ZOOM_SETTLE_DELAY_MS = 90
 const CONE_PREFETCH_IDLE_MS = 220
@@ -17,45 +36,6 @@ function createViewAxis(size: number, extent: number) {
 const EARTH_VIEW_AXIS = createViewAxis(15, 1.24)
 const PLANET_VIEW_AXIS = createViewAxis(15, 1.28)
 const EARTH_PREWARM_AXIS = createViewAxis(5, 0.65)
-
-export type Ecv3TileLoupe = { lon: number; lat: number; zoom: number }
-
-type Ecv3RayHit = { lon: number; lat: number; cosIncidence: number }
-export type Ecv3ViewCamera = {
-  eye: TileVec3
-  right: TileVec3
-  up: TileVec3
-  back: TileVec3
-  aspect: number
-  intersect: (eye: TileVec3, right: TileVec3, up: TileVec3, back: TileVec3, sx: number, sy: number) => Ecv3RayHit | null
-  morph: number
-  planetary: boolean
-}
-
-type Ecv3ViewMotion = {
-  dx: number
-  dy: number
-  dz: number
-  panSpeed: number
-  zoomRatio: number
-  moved: boolean
-  prevMpp: number
-}
-type Ecv3ViewRay = { lon: number; lat: number; effectiveMpp: number; priority: number }
-type Ecv3ViewDemand<B extends string> = {
-  body: B
-  camera: Ecv3ViewCamera
-  state: Ecv3BodyState
-  normalBias: number
-  mpp: number
-  l0TexelM: number
-  entryThreshold: number
-  selectionThreshold: number
-  albedo: Map<number, Ecv3TileJob<B>>
-  normal: Map<number, Ecv3TileJob<B>>
-  onscreenMissing: number
-  maxLevel: number
-}
 
 function tileU(lon: number) {
   return (((lon / (2 * Math.PI) + 0.5) % 1) + 1) % 1
@@ -76,14 +56,6 @@ function hasMissingTiles(desired: ReadonlyMap<number, unknown>, resident: Readon
   return false
 }
 
-type Ecv3ViewSampling = {
-  halo: number
-  priorityBias: number
-  includeParent?: boolean
-  primary?: boolean
-  prewarm?: boolean
-}
-
 const VIEW_SAMPLES = {
   loupe: { halo: 1, priorityBias: 0, primary: true },
   visible: { halo: 0, priorityBias: 0, primary: true },
@@ -98,21 +70,6 @@ const VIEW_SAMPLES = {
   planetPan: { halo: 0, priorityBias: 0 },
 } satisfies Record<string, Ecv3ViewSampling>
 
-type Ecv3TileTarget = { level: number; tx: number; ty: number; primary: boolean }
-type Ecv3ZoomCone<B extends string> = {
-  body: B
-  u: number
-  v: number
-  startLevel: number
-  prefetchLoaded: boolean
-  pendingPacks: Set<number>
-}
-type Ecv3ViewAdmission<B extends string> = {
-  zoomSuppressing: boolean
-  frame: number
-  nextDemand: Set<string>
-  nextQueue: Ecv3TileJob<B>[]
-}
 type TileSlots<B extends string> = (Ecv3TileSlot<B> | null)[]
 type SchedulerHooks<B extends string> = {
   hasPack: (body: B, packId: number) => boolean
@@ -138,6 +95,8 @@ export class Ecv3TileScheduler<B extends string> {
   private conePrefetchTimer: ReturnType<typeof setTimeout> | null = null
   private coneSettled = false
   private lastConeCenterKey = ''
+  private lastScheduledView: Ecv3ViewSnapshot<B> | null = null
+  private viewDirty = true
   // Reuse selection inputs across rays and tile levels.
   private readonly point = { u: 0, v: 0, distSq: 0, priorityBias: 0 }
   private readonly tileTarget: Ecv3TileTarget = { level: 0, tx: 0, ty: 0, primary: false }
@@ -162,6 +121,8 @@ export class Ecv3TileScheduler<B extends string> {
     this.zoomSettleUntil = 0
     this.coneSettled = false
     this.lastConeCenterKey = ''
+    this.lastScheduledView = null
+    this.viewDirty = true
     for (const body of this.config.bodies) this.bodies[body].lastEye = null
   }
 
@@ -178,6 +139,11 @@ export class Ecv3TileScheduler<B extends string> {
 
   updateView(body: B, camera: Ecv3ViewCamera, radiusMetres: number, mpp: number, loupe?: Ecv3TileLoupe | null) {
     const state = this.bodies[body]
+    const viewFlags = { indexRevision: state.indexRevision, coneSettled: this.coneSettled }
+    if (!this.viewDirty && sameEcv3View(this.lastScheduledView, body, camera, mpp, loupe, viewFlags)) return
+    this.viewDirty = false
+    this.lastScheduledView = writeEcv3ViewSnapshot(this.lastScheduledView, body, camera, mpp, loupe, viewFlags)
+
     const motion = this.trackViewMotion(state, camera.eye, mpp)
     const l0TexelM = (2 * Math.PI * radiusMetres) / (this.config.baseCols * VIRTUAL_TILE_INNER)
     const entryThreshold = l0TexelM * (camera.planetary ? 2.4 : 2.75)
@@ -254,11 +220,9 @@ export class Ecv3TileScheduler<B extends string> {
 
   private prewarmOrbitalView(body: B, camera: Ecv3ViewCamera, mpp: number, entryThreshold: number) {
     // Moon and Mars can warm the visible L0 packs and tiles from farther out than Earth.
-    const jobs = camera.planetary && mpp <= entryThreshold * 5 ? this.collectOrbitalTiles(body, camera) : null
-    if (jobs?.length) {
-      jobs.sort((a, b) => a.priority - b.priority)
-      jobs.length = Math.min(jobs.length, 16)
-      this.hooks.replaceViewQueue(new Set(jobs.map(job => `${job.body}:${job.key}`)), jobs)
+    const orbital = camera.planetary && mpp <= entryThreshold * 5 ? this.collectOrbitalTiles(body, camera) : null
+    if (orbital && orbital.demand.size > 0) {
+      this.hooks.replaceViewQueue(orbital.demand, orbital.jobs)
     } else {
       this.hooks.clearViewQueue()
     }
@@ -267,7 +231,7 @@ export class Ecv3TileScheduler<B extends string> {
 
   private collectOrbitalTiles(body: B, camera: Ecv3ViewCamera) {
     const state = this.bodies[body]
-    const jobs: Ecv3TileJob<B>[] = []
+    const candidates: Ecv3TileJob<B>[] = []
     const seen = new Set<number>()
     for (let gy = -2; gy <= 2; gy++) {
       for (let gx = -2; gx <= 2; gx++) {
@@ -282,15 +246,23 @@ export class Ecv3TileScheduler<B extends string> {
         }
         for (const kind of [0, 1] as const) {
           const key = ecv3TileKey(kind, 0, tx, ty)
-          if (seen.has(key) || !state.index.has(key) || state.inFlight.has(key)) continue
+          if (seen.has(key) || !state.index.has(key)) continue
           const resident = kind === 0 ? state.residentAlbedo : state.residentNormal
           if (resident.has(key)) continue
           seen.add(key)
-          jobs.push({ body, kind, key, level: 0, tx, ty, priority: gx * gx + gy * gy + kind * 0.1 })
+          candidates.push({ body, kind, key, level: 0, tx, ty, priority: gx * gx + gy * gy + kind * 0.1 })
         }
       }
     }
-    return jobs
+    candidates.sort((a, b) => a.priority - b.priority)
+    candidates.length = Math.min(candidates.length, 16)
+    const demand = new Set<string>()
+    const jobs: Ecv3TileJob<B>[] = []
+    for (const job of candidates) {
+      demand.add(`${job.body}:${job.key}`)
+      if (!state.inFlight.has(job.key)) jobs.push(job)
+    }
+    return { demand, jobs }
   }
 
   private collectViewRays(
@@ -564,6 +536,7 @@ export class Ecv3TileScheduler<B extends string> {
       this.conePrefetchTimer = null
       if (this.hooks.isInactive()) return
       this.coneSettled = true
+      this.viewDirty = true
       this.hooks.notifyTileReady()
     }, CONE_PREFETCH_IDLE_MS)
   }
@@ -574,6 +547,8 @@ export class Ecv3TileScheduler<B extends string> {
       if (this.zoomSettleTimer !== null) clearTimeout(this.zoomSettleTimer)
       this.zoomSettleTimer = setTimeout(() => {
         this.zoomSettleTimer = null
+        this.zoomSettleUntil = 0
+        this.viewDirty = true
         if (!this.hooks.isInactive()) this.hooks.notifyTileReady()
       }, ZOOM_SETTLE_DELAY_MS)
     }
@@ -622,10 +597,8 @@ export class Ecv3TileScheduler<B extends string> {
     if (state.viewMaxLevel !== maxSeenLevel) {
       if (maxSeenLevel > state.viewMaxLevel) this.chunkCache.cancelQueued()
       state.viewMaxLevel = maxSeenLevel
-      state.albedoPageDirty = true
-      state.normalPageDirty = true
+      this.hooks.flushPageTables()
     }
-    if (state.albedoPageDirty || state.normalPageDirty) this.hooks.flushPageTables()
 
     // Admit a stable, pool-capacity-bounded set per kind by screen priority so wide/4K
     // viewports never evict and reload visible tiles in an endless stationary loop.
@@ -669,19 +642,21 @@ export class Ecv3TileScheduler<B extends string> {
     }
   }
 
-  allocateSlot(kind: 0 | 1): number {
+  selectSlot(kind: 0 | 1): number {
+    return findLruSlot(this.slots[kind])
+  }
+
+  evictSlot(kind: 0 | 1, slotIndex: number) {
     const slots = this.slots[kind]
-    const slotIndex = findLruSlot(slots)
     const evicted = slots[slotIndex]
     if (evicted) {
       const evictedBody = this.bodies[evicted.body]
       const resMap = kind === 0 ? evictedBody.residentAlbedo : evictedBody.residentNormal
       resMap.delete(evicted.key)
-      if (kind === 0) evictedBody.albedoPageDirty = true
-      else evictedBody.normalPageDirty = true
+      if (evicted.level <= evictedBody.pagePaintLevel) evictedBody.pageDirty[kind].add(evicted)
+      evictedBody.indexRevision++
       slots[slotIndex] = null
     }
-    return slotIndex
   }
 
   touchParentSlot({ body, kind, level, tx, ty }: Ecv3TileJob<B>) {

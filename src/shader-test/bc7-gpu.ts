@@ -2,6 +2,8 @@ import { createDeviceCache } from './gpuCache.ts'
 import { getPipelineCompileQueue } from './pipeline-queue.ts'
 import bc7EncodeWgsl from './shaders/bc7-encode.wgsl?raw'
 
+type TileLayer = { texture: GPUTexture; layer: number }
+
 type Bc7MipLevel = {
   mip: number
   width: number
@@ -24,20 +26,26 @@ type Bc7MipLayout = {
   mips: Bc7MipLevel[]
 }
 
-// Queue async compilation before the first BC7 tile upload.
-export const warmBc7Pipeline = createDeviceCache(device =>
-  getPipelineCompileQueue(device).registerCompute(15, () => ({
-    label: 'BC7 Mode 6 compute pipeline',
-    layout: 'auto',
-    compute: {
-      module: device.createShaderModule({ label: 'BC7 Mode 6 compute encoder', code: bc7EncodeWgsl }),
-      entryPoint: 'encodeBc7Mode6',
-    },
-  })),
-)
+const bc7Pipelines = createDeviceCache(device => {
+  const queue = getPipelineCompileQueue(device)
+  const module = device.createShaderModule({ label: 'BC7 Mode 6 compute encoder', code: bc7EncodeWgsl })
+  const register = (grayscale: boolean) =>
+    queue.registerCompute(grayscale ? 18 : 15, () => ({
+      label: grayscale ? 'Grayscale BC7 Mode 6 compute pipeline' : 'BC7 Mode 6 compute pipeline',
+      layout: 'auto',
+      compute: { module, entryPoint: 'encodeBc7Mode6', constants: { IS_GRAYSCALE: Number(grayscale) } },
+    }))
+  return { color: register(false), registerGrayscale: () => register(true) }
+})
 
-function getBc7Pipeline(device: GPUDevice): GPUComputePipeline {
-  return warmBc7Pipeline(device).get()
+const grayscalePipeline = createDeviceCache(device => bc7Pipelines(device).registerGrayscale())
+
+export function warmBc7Pipeline(device: GPUDevice, grayscale = false) {
+  return grayscale ? grayscalePipeline(device) : bc7Pipelines(device).color
+}
+
+function getBc7Pipeline(device: GPUDevice, grayscale = false): GPUComputePipeline {
+  return warmBc7Pipeline(device, grayscale).get()
 }
 
 export function computeBc7Layout(width: number, height: number, mipCount: number): Bc7MipLayout {
@@ -170,22 +178,21 @@ export function transcodeSrgbTextureToBc7Gpu(device: GPUDevice, srcTexture: GPUT
 }
 
 /**
- * Reusable single-tile BC7 Mode 6 GPU transcoder for virtual tile atlases.
- * Zero per-tile GPU buffer or texture allocations (~0.3 ms per 512x512 3-mip tile).
+ * Reusable BC7 Mode 6 encoder with one block buffer shared across sequential passes.
  */
 export class Bc7TileEncoder {
-  private readonly pipeline: GPUComputePipeline
+  private readonly device: GPUDevice
   private readonly layout: Bc7MipLayout
   private readonly paramBuffer: GPUBuffer
   private readonly blockBuffer: GPUBuffer
-  private readonly scratchTexture: GPUTexture
-  private readonly bindGroups: GPUBindGroup[]
+  private readonly uniformStride: number
+  private readonly bindGroups = new WeakMap<GPUTexture, Map<number, GPUBindGroup[]>>()
   private destroyed = false
 
-  constructor(device: GPUDevice, tileSize: number, mipCount: number, format: 'rgba8unorm-srgb' | 'rgba8unorm') {
-    this.pipeline = getBc7Pipeline(device)
+  constructor(device: GPUDevice, tileSize: number, mipCount: number) {
+    this.device = device
     this.layout = computeBc7Layout(tileSize, tileSize, mipCount)
-    const uniformStride = Math.max(256, device.limits.minUniformBufferOffsetAlignment)
+    const uniformStride = (this.uniformStride = Math.max(256, device.limits.minUniformBufferOffsetAlignment))
     this.paramBuffer = device.createBuffer({
       label: 'BC7 tile encode params',
       size: mipCount * uniformStride,
@@ -210,47 +217,58 @@ export class Bc7TileEncoder {
       size: this.layout.totalBytes,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
     })
-    this.scratchTexture = device.createTexture({
-      label: 'BC7 tile encode scratch',
-      size: [tileSize, tileSize],
-      mipLevelCount: mipCount,
-      format,
-      viewFormats: format === 'rgba8unorm-srgb' ? ['rgba8unorm'] : [],
-      usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
-    })
-    this.bindGroups = this.layout.mips.map(m =>
-      device.createBindGroup({
-        layout: this.pipeline.getBindGroupLayout(0),
-        entries: [
-          {
-            binding: 0,
-            resource: this.scratchTexture.createView({ format: 'rgba8unorm', baseMipLevel: m.mip, mipLevelCount: 1 }),
-          },
-          { binding: 1, resource: { buffer: this.paramBuffer, offset: m.mip * uniformStride, size: 32 } },
-          { binding: 2, resource: { buffer: this.blockBuffer } },
-        ],
-      }),
-    )
   }
 
-  get scratch() {
-    return this.scratchTexture
+  private groups(source: TileLayer, grayscale: boolean, pipeline: GPUComputePipeline) {
+    const { texture, layer } = source
+    let byLayer = this.bindGroups.get(texture)
+    if (!byLayer) {
+      byLayer = new Map()
+      this.bindGroups.set(texture, byLayer)
+    }
+    const key = layer * 2 + Number(grayscale)
+    let groups = byLayer.get(key)
+    if (!groups) {
+      groups = this.layout.mips.map(m =>
+        this.device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
+          entries: [
+            {
+              binding: 0,
+              resource: texture.createView({
+                dimension: '2d',
+                baseArrayLayer: layer,
+                arrayLayerCount: 1,
+                baseMipLevel: m.mip,
+                mipLevelCount: 1,
+              }),
+            },
+            { binding: 1, resource: { buffer: this.paramBuffer, offset: m.mip * this.uniformStride, size: 32 } },
+            { binding: 2, resource: { buffer: this.blockBuffer } },
+          ],
+        }),
+      )
+      byLayer.set(key, groups)
+    }
+    return groups
   }
 
-  encodeIntoArrayLayer(encoder: GPUCommandEncoder, targetPool: GPUTexture, layerIndex: number) {
+  encodeIntoArrayLayer(encoder: GPUCommandEncoder, source: TileLayer, dest: TileLayer, grayscale = false) {
     if (this.destroyed) return
+    const pipeline = getBc7Pipeline(this.device, grayscale)
+    const groups = this.groups(source, grayscale, pipeline)
     const pass = encoder.beginComputePass({ label: 'BC7 virtual tile encode' })
-    pass.setPipeline(this.pipeline)
+    pass.setPipeline(pipeline)
     for (let i = 0; i < this.layout.mips.length; i++) {
       const m = this.layout.mips[i]
-      pass.setBindGroup(0, this.bindGroups[i])
+      pass.setBindGroup(0, groups[i])
       pass.dispatchWorkgroups(Math.ceil(m.blocksX / 8), Math.ceil(m.blocksY / 8))
     }
     pass.end()
     for (const m of this.layout.mips) {
       encoder.copyBufferToTexture(
         { buffer: this.blockBuffer, offset: m.offsetBytes, bytesPerRow: m.bytesPerRow, rowsPerImage: m.blocksY },
-        { texture: targetPool, mipLevel: m.mip, origin: [0, 0, layerIndex] },
+        { texture: dest.texture, mipLevel: m.mip, origin: [0, 0, dest.layer] },
         [m.blocksX * 4, m.blocksY * 4, 1],
       )
     }
@@ -261,6 +279,5 @@ export class Bc7TileEncoder {
     this.destroyed = true
     this.paramBuffer.destroy()
     this.blockBuffer.destroy()
-    this.scratchTexture.destroy()
   }
 }

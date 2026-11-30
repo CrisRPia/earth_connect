@@ -1,4 +1,11 @@
-import type { CompletionItem, CompletionList, Diagnostic, Hover, Position } from 'vscode-languageserver-types'
+import type {
+  CompletionItem,
+  CompletionList,
+  Diagnostic,
+  Hover,
+  Position,
+  SignatureHelp,
+} from 'vscode-languageserver-types'
 import type { WgslAnalyzerServer } from 'wgsl-analyzer-web'
 
 type PublishDiagnosticsParams = { uri: string; version?: number; diagnostics: Diagnostic[] }
@@ -21,6 +28,41 @@ class WgslRequestError extends Error {
 }
 
 const file = 'shaders/score.wgsl'
+const interactiveChanges = new Set<() => void>()
+
+export function flushWgslLanguageChanges() {
+  for (const flush of interactiveChanges) flush()
+}
+
+function createDocumentChanges(send: (text: string) => void, initial: string) {
+  let sent = initial
+  let next = initial
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  function dispose() {
+    clearTimeout(timer)
+    timer = undefined
+  }
+
+  function flush() {
+    dispose()
+    if (next === sent) return
+    sent = next
+    send(sent)
+  }
+
+  return {
+    change(text: string) {
+      if (text === next) return
+      next = text
+      dispose()
+      if (next !== sent) timer = setTimeout(flush, 120)
+    },
+    hasPending: () => next !== sent,
+    flush,
+    dispose,
+  }
+}
 
 function connect(
   server: WgslAnalyzerServer,
@@ -104,10 +146,17 @@ function createAnalysisDocument(
   let analysisVersion = 0
   let analysisText: string | undefined
   let analysisQueue = Promise.resolve()
+  const trees = new Map<string, string>()
   return function syntaxTreeFor(text: string, signal?: AbortSignal) {
     const task = analysisQueue.then(async () => {
       signal?.throwIfAborted()
       if (isDisposed()) throw new Error('WGSL analysis has stopped.')
+      const cached = trees.get(text)
+      if (cached !== undefined) {
+        trees.delete(text)
+        trees.set(text, cached)
+        return cached
+      }
       if (!analysisOpened) {
         analysisOpened = true
         analysisVersion = 1
@@ -122,13 +171,36 @@ function createAnalysisDocument(
           contentChanges: [{ text }],
         })
       }
-      return requestSyntaxTree(request, analysisUri, signal)
+      const tree = await requestSyntaxTree(request, analysisUri, signal)
+      signal?.throwIfAborted()
+      trees.set(text, tree)
+      const oldest = trees.keys().next().value
+      if (trees.size > 16 && oldest !== undefined) trees.delete(oldest)
+      return tree
     })
     analysisQueue = task.then(
       () => undefined,
       () => undefined,
     )
     return task
+  }
+}
+
+function createDocumentRequests({ request }: ReturnType<typeof connect>, uri: string, flush: () => void) {
+  function requestAt<T>(method: string, position: Position) {
+    flush()
+    return request<T>(method, { textDocument: { uri }, position })
+  }
+
+  return {
+    complete: (position: Position) =>
+      requestAt<CompletionList | CompletionItem[] | null>('textDocument/completion', position),
+    hover: (position: Position) => requestAt<Hover | null>('textDocument/hover', position),
+    signatureHelp: (position: Position) => requestAt<SignatureHelp | null>('textDocument/signatureHelp', position),
+    syntaxTree(signal?: AbortSignal) {
+      flush()
+      return requestSyntaxTree(request, uri, signal)
+    },
   }
 }
 
@@ -154,11 +226,12 @@ export async function startWgslLanguageServer(
   let version = 1
   let disposed = false
   let diagnosticTimer: ReturnType<typeof setTimeout> | undefined
+  let changes: ReturnType<typeof createDocumentChanges> | undefined
   const connection = connect(
     server,
     params => {
       if (params?.uri !== uri || (params.version !== undefined && params.version !== version)) return false
-      publishDiagnostics?.(params)
+      if (!changes?.hasPending()) publishDiagnostics?.(params)
       return true
     },
     scheduleDiagnostics,
@@ -170,11 +243,12 @@ export async function startWgslLanguageServer(
     clearTimeout(diagnosticTimer)
     const requestedVersion = version
     diagnosticTimer = setTimeout(() => {
+      if (changes?.hasPending()) return
       void request<{ kind: string; items?: Diagnostic[] }>('textDocument/diagnostic', {
         textDocument: { uri },
       })
         .then(result => {
-          if (result?.kind === 'full' && requestedVersion === version) {
+          if (result?.kind === 'full' && requestedVersion === version && !changes?.hasPending()) {
             publishDiagnostics({ uri, version, diagnostics: result.items ?? [] })
           }
         })
@@ -188,6 +262,10 @@ export async function startWgslLanguageServer(
     if (disposed) return
     disposed = true
     clearTimeout(diagnosticTimer)
+    if (changes) {
+      interactiveChanges.delete(changes.flush)
+      changes.dispose()
+    }
     signal.removeEventListener('abort', dispose)
     connection.dispose()
   }
@@ -210,36 +288,32 @@ export async function startWgslLanguageServer(
       workspaceFolders: [{ uri: server.rootUri, name: 'Earth Connect' }],
     })
     notify('initialized', {})
+    const text = source()
     notify('textDocument/didOpen', {
-      textDocument: { uri, languageId: 'wesl', version, text: source() },
+      textDocument: { uri, languageId: 'wesl', version, text },
     })
+    changes = createDocumentChanges(text => {
+      notify('textDocument/didChange', {
+        textDocument: { uri, version: ++version },
+        contentChanges: [{ text }],
+      })
+      scheduleDiagnostics()
+    }, text)
+    if (publishDiagnostics) interactiveChanges.add(changes.flush)
     scheduleDiagnostics()
   } catch (error) {
     dispose()
     throw error
   }
 
+  const document = changes
   return {
     change(text: string) {
       if (disposed) return
-      notify('textDocument/didChange', {
-        textDocument: { uri, version: ++version },
-        contentChanges: [{ text }],
-      })
-      scheduleDiagnostics()
+      document.change(text)
+      if (!document.hasPending()) scheduleDiagnostics()
     },
-    complete(position: Position) {
-      return request<CompletionList | CompletionItem[] | null>('textDocument/completion', {
-        textDocument: { uri },
-        position,
-      })
-    },
-    hover(position: Position) {
-      return request<Hover | null>('textDocument/hover', { textDocument: { uri }, position })
-    },
-    async syntaxTree(signal?: AbortSignal) {
-      return requestSyntaxTree(request, uri, signal)
-    },
+    ...createDocumentRequests(connection, uri, document.flush),
     syntaxTreeFor: createAnalysisDocument(analysisUri, connection, () => disposed),
     dispose,
   }

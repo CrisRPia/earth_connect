@@ -1,3 +1,6 @@
+import type { OrbitCoverage } from '../workspace/solarOrbits.ts'
+import { createUniformBuffer } from './gpu.ts'
+import { ORBIT_BATCH_LAYOUT } from './wgslLayouts.generated.ts'
 import type { PostPipelines } from './postPipelines.ts'
 import type { PostUniforms } from './postUniforms.ts'
 
@@ -24,16 +27,16 @@ export type RenderBank = {
   annotationsUpdated: boolean
   bloomValid: boolean
   hasMultisample: boolean
-  lastOrbitView: GPUTextureView | null
+  lastOrbitCoverage: OrbitCoverage | null
   bloom: [TextureTarget, TextureTarget]
   bloomBlurGroups: [GPUBindGroup, GPUBindGroup]
   baseSource: SceneBindings
   presentationGroup: GPUBindGroup
   staticResolveGroup?: GPUBindGroup
-  staticResolveOrbitView?: GPUTextureView
+  staticResolveOrbits?: OrbitCoverage | null
   motion?: TextureTarget & SceneBindings
   motionGroup?: GPUBindGroup
-  motionOrbitView?: GPUTextureView
+  motionOrbits?: OrbitCoverage | null
   postScene?: SceneBindings
 }
 
@@ -57,6 +60,7 @@ type LoupeTargets = {
 
 export class PostTargets {
   readonly emptyOrbitMsaa: TextureTarget
+  private emptyOrbitColors?: GPUBuffer
   private readonly emptyGeographyMsaa: TextureTarget
   private readonly sampler: GPUSampler
   private ready: ReadyTargets | null = null
@@ -69,8 +73,26 @@ export class PostTargets {
     private readonly uniforms: PostUniforms,
   ) {
     this.sampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear' })
-    this.emptyOrbitMsaa = this.placeholder('Unused 4x MSAA orbit binding', 'rgba16float', 4)
+    this.emptyOrbitMsaa = this.placeholder('Unused 4x MSAA orbit coverage', 'rgba8unorm', 4)
     this.emptyGeographyMsaa = this.placeholder('Unused 4x MSAA geography binding', 'rgba16float', 4)
+  }
+
+  orbitEntries(orbits: OrbitCoverage | null): GPUBindGroupEntry[] {
+    if (!orbits) {
+      const colors = (this.emptyOrbitColors ??= createUniformBuffer(
+        this.device,
+        'Unused orbit colors',
+        ORBIT_BATCH_LAYOUT.byteSize,
+      ))
+      const empty = { view: this.emptyOrbitMsaa.view, colors }
+      orbits = [empty, empty]
+    }
+    return [
+      { binding: 5, resource: orbits[0].view },
+      { binding: 7, resource: orbits[1].view },
+      { binding: 8, resource: { buffer: orbits[0].colors } },
+      { binding: 9, resource: { buffer: orbits[1].colors } },
+    ]
   }
 
   get current() {
@@ -179,7 +201,7 @@ export class PostTargets {
       annotationsUpdated: false,
       bloomValid: false,
       hasMultisample: false,
-      lastOrbitView: null,
+      lastOrbitCoverage: null,
       bloom: [bloom0, bloom1],
       bloomBlurGroups: [this.bloomBinding(pipelines, bloom0.view, 1), this.bloomBinding(pipelines, bloom1.view, 2)],
       baseSource: this.sceneBindings(pipelines, scene.view, bloom0.view),
@@ -322,6 +344,7 @@ export class PostTargets {
     this.loupe?.multisample.texture.destroy()
     this.loupe?.depth.texture.destroy()
     this.loupe = undefined
+    this.emptyOrbitColors?.destroy()
     this.emptyOrbitMsaa.texture.destroy()
     this.emptyGeographyMsaa.texture.destroy()
   }

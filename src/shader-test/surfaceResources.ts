@@ -30,6 +30,8 @@ export class SurfaceResources {
   private earthTexture!: GPUTexture
   private earthOwned = true
   private earthImageUrl: string | null = null
+  private earthImageSettled = false
+  private earthReadyWaiters = new Set<() => void>()
   private terrainReadyWaiters = new Set<() => void>()
   private assets?: SurfaceAssets
   private unsubscribeEarthTiles?: () => void
@@ -128,9 +130,26 @@ export class SurfaceResources {
     return raceAbort(pending, signal).finally(() => this.terrainReadyWaiters.delete(waiter))
   }
 
+  waitForEarthReady(signal?: AbortSignal): Promise<void> {
+    if (!this.state.earthImageRequested || this.state.earthReady || this.earthImageSettled) return Promise.resolve()
+    let waiter!: () => void
+    const pending = new Promise<void>(resolve => {
+      waiter = resolve
+      this.earthReadyWaiters.add(resolve)
+    })
+    return raceAbort(pending, signal).finally(() => this.earthReadyWaiters.delete(waiter))
+  }
+
+  private settleEarthReadyWaiters() {
+    this.earthImageSettled = true
+    for (const resolve of this.earthReadyWaiters) resolve()
+    this.earthReadyWaiters.clear()
+  }
+
   requestEarthImage() {
     if (this.state.earthImageRequested) return
     this.state.earthImageRequested = true
+    this.earthImageSettled = false
     this.earthImageUrl = EARTH_SENTINEL2_ORBITAL_URL
     if (!this.state.destroyed && !this.state.lost) this.startEarthUpload(EARTH_SENTINEL2_ORBITAL_URL)
   }
@@ -166,10 +185,11 @@ export class SurfaceResources {
     this.state.bankSize = Math.min(256, device.limits.maxTextureArrayLayers)
     const banks = Math.ceil(tileCount / this.state.bankSize)
     const reverseDepth = Boolean(this.state.solarSettings)
+    const enableEarthTiles = !this.state.heroStage && !this.state.peakLoupe
     const post = new PostProcess(device, this.format, this.transparent, reverseDepth)
     this.state.post = post
     const [pipelines, solar] = await Promise.all([
-      getSurfacePipelines(device, banks, this.state.bankSize, filterable, reverseDepth),
+      getSurfacePipelines(device, banks, this.state.bankSize, filterable, reverseDepth, enableEarthTiles),
       this.createSolarScene(device),
       post.initialize(),
     ])
@@ -408,6 +428,7 @@ export class SurfaceResources {
         this.state.earthReady = true
         this.bindResources()
         this.state.telemetry.setBoolean('earthReady', true)
+        this.settleEarthReadyWaiters()
         this.state.frameLoop.invalidate(false)
       })
       .catch(error => {
@@ -426,6 +447,7 @@ export class SurfaceResources {
           this.startEarthUpload(fallbackUrl)
           return
         }
+        this.settleEarthReadyWaiters()
         this.state.onError(error instanceof Error ? error : new Error(String(error)))
       })
   }
@@ -449,6 +471,7 @@ export class SurfaceResources {
     this.unsubscribeEarthTiles = undefined
     this.state.earthTiles = undefined
     this.earthOwned = this.terrainOwned = this.terrainNormalsOwned = false
+    this.earthImageSettled = false
     this.state.earthReady = false
     this.state.terrainGpuReady = false
     this.state.scores.releaseScoreMaps()

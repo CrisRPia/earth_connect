@@ -1,6 +1,7 @@
 import { checkedGpu } from '../earth-score/gpu.ts'
 import { transcodeSrgbTextureToBc7Gpu } from './bc7-gpu.ts'
 import { createDeviceCache, raceAbort } from './gpuCache.ts'
+import { getPipelineCompileQueue, type DeferredComputePipeline } from './pipeline-queue.ts'
 import fullscreenWgsl from './shaders/fullscreen.wgsl?raw'
 import mipBlitWgsl from './shaders/mip-blit.wgsl?raw'
 
@@ -236,6 +237,128 @@ export function generateMipmaps(
     }
   }
   if (ownEncoder) device.queue.submit([cmd.finish()])
+}
+
+const TILE_MIPS_WGSL = /* wgsl */ `
+override SRGB: bool = false;
+
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var mip1: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(2) var mip2: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(3) var mip3: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(4) var mip4: texture_storage_2d<rgba8unorm, write>;
+
+// Disjoint regions hold each quantized mip, matching the old intermediate RGBA8 render targets.
+var<workgroup> reduced: array<u32, 1344>;
+
+fn toLinear(color: vec4f) -> vec4f {
+  if (!SRGB) { return color; }
+  let rgb = select(color.rgb / 12.92, pow((color.rgb + 0.055) / 1.055, vec3f(2.4)), color.rgb > vec3f(0.04045));
+  return vec4f(rgb, color.a);
+}
+
+fn toEncoded(color: vec4f) -> vec4f {
+  if (!SRGB) { return color; }
+  let rgb = select(color.rgb * 12.92, pow(color.rgb, vec3f(1.0 / 2.4)) * 1.055 - 0.055, color.rgb > vec3f(0.0031308));
+  return vec4f(rgb, color.a);
+}
+
+fn average(a: vec4f, b: vec4f, c: vec4f, d: vec4f) -> vec4f {
+  let top = mix(toLinear(a), toLinear(b), 0.5);
+  let bottom = mix(toLinear(c), toLinear(d), 0.5);
+  return toEncoded(mix(top, bottom, 0.5));
+}
+
+fn reduceShared(offset: u32, stride: u32, pos: vec2u) -> vec4f {
+  let i = offset + 2u * (pos.y * stride + pos.x);
+  return average(
+    unpack4x8unorm(reduced[i]), unpack4x8unorm(reduced[i + 1u]),
+    unpack4x8unorm(reduced[i + stride]), unpack4x8unorm(reduced[i + stride + 1u]),
+  );
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+  for (var i = lane; i < 1024u; i += 64u) {
+    let local = vec2u(i % 32u, i / 32u);
+    let dest = group.xy * 32u + local;
+    let src = vec2i(dest * 2u);
+    let color = average(
+      textureLoad(source, src, 0), textureLoad(source, src + vec2i(1, 0), 0),
+      textureLoad(source, src + vec2i(0, 1), 0), textureLoad(source, src + vec2i(1, 1), 0),
+    );
+    let packed = pack4x8unorm(color);
+    reduced[i] = packed;
+    textureStore(mip1, dest, unpack4x8unorm(packed));
+  }
+  workgroupBarrier();
+  for (var i = lane; i < 256u; i += 64u) {
+    let local = vec2u(i % 16u, i / 16u);
+    let packed = pack4x8unorm(reduceShared(0u, 32u, local));
+    reduced[1024u + i] = packed;
+    textureStore(mip2, group.xy * 16u + local, unpack4x8unorm(packed));
+  }
+  workgroupBarrier();
+  let local = vec2u(lane % 8u, lane / 8u);
+  let packed = pack4x8unorm(reduceShared(1024u, 16u, local));
+  reduced[1280u + lane] = packed;
+  textureStore(mip3, group.xy * 8u + local, unpack4x8unorm(packed));
+  workgroupBarrier();
+  if (lane < 16u) {
+    let pos = vec2u(lane % 4u, lane / 4u);
+    textureStore(mip4, group.xy * 4u + pos, reduceShared(1280u, 8u, pos));
+  }
+}
+`
+
+const tileMipResources = createDeviceCache(device => {
+  const module = device.createShaderModule({ label: 'ECV3 four-level mipmap downsample', code: TILE_MIPS_WGSL })
+  const pipelines = new Map<boolean, DeferredComputePipeline>()
+  return { module, pipelines }
+})
+
+export function tileMipView(texture: GPUTexture, layer: number, mip = 0): GPUTextureView {
+  return texture.createView({
+    dimension: '2d',
+    baseArrayLayer: layer,
+    arrayLayerCount: 1,
+    baseMipLevel: mip,
+    mipLevelCount: 1,
+  })
+}
+
+export function warmTileMipPipeline(device: GPUDevice, srgb: boolean) {
+  const { module, pipelines } = tileMipResources(device)
+  let handle = pipelines.get(srgb)
+  if (!handle) {
+    handle = getPipelineCompileQueue(device).registerCompute(19, () => ({
+      label: srgb ? 'ECV3 sRGB mipmap downsample' : 'ECV3 linear mipmap downsample',
+      layout: 'auto',
+      compute: { module, entryPoint: 'main', constants: { SRGB: Number(srgb) } },
+    }))
+    pipelines.set(srgb, handle)
+  }
+  return handle
+}
+
+/** Generate the four ECV3 mip levels independently in aligned 64x64 source patches. */
+export function generateTileMipmaps(
+  device: GPUDevice,
+  encoder: GPUCommandEncoder,
+  texture: GPUTexture,
+  layer: number,
+  srgb: boolean,
+) {
+  const pipeline = warmTileMipPipeline(device, srgb).get()
+  const bindings = device.createBindGroup({
+    layout: pipeline.getBindGroupLayout(0),
+    entries: [0, 1, 2, 3, 4].map(mip => ({ binding: mip, resource: tileMipView(texture, layer, mip) })),
+  })
+  const pass = encoder.beginComputePass({ label: 'ECV3 tile mipmaps' })
+  pass.setPipeline(pipeline)
+  pass.setBindGroup(0, bindings)
+  pass.dispatchWorkgroups(texture.width / 64, texture.height / 64)
+  pass.end()
 }
 
 export type SrgbTextureLoadOptions = {

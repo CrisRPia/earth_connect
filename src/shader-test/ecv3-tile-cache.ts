@@ -1,16 +1,21 @@
 import {
   Av1Height10Decoder,
+  decodeEcv3Albedo,
+  decodeEcv3Bitmap,
   Ecv3ChunkCache,
+  isEcv3GrayscaleAlbedo,
   loadEcv3PackIndex,
-  reassembleEcv3AvifBlob,
   unpackEcv3HeightBounds,
   type DecodedHeight10,
   type Ecv3Pack,
   type Ecv3TileEntry,
+  type Ecv3Template,
 } from './ecv3.ts'
+import { Av1OpaqueAlbedoDecoder, type Ecv3DecodeRequest } from './ecv3Decoders.ts'
 import { Ecv3TileGpuPool } from './ecv3TileGpuPool.ts'
 import { Ecv3TileScheduler, type Ecv3TileLoupe, type Ecv3ViewCamera } from './ecv3TileScheduler.ts'
 import type { Ecv3BodyState, Ecv3TileCacheConfig, Ecv3TileJob, Ecv3TileSlot } from './ecv3TileTypes.ts'
+import { getGpuWorkScheduler, type GpuWorkBatch, type GpuWorkScheduler } from './gpuWorkScheduler.ts'
 import { createTileSampler, toPackHandle, VIRTUAL_TILE_SIZE } from './virtual-tiles.ts'
 
 export type { Ecv3TileLoupe } from './ecv3TileScheduler.ts'
@@ -19,14 +24,21 @@ export type { Ecv3BodyState } from './ecv3TileTypes.ts'
 export const ECV3_CDN_BASE = 'https://earth-connect-assets.pages.dev'
 const MAX_CONCURRENT_ECV3_DECODES = 24
 const MAX_CONCURRENT_NETWORK_JOBS = 14
-const MAX_UPLOADS_PER_FRAME = 6
-const MAX_READY_UPLOADS = 16
+const MAX_READY_UPLOADS = 32
 
-type ReadyUpload<B extends string> = {
-  job: Ecv3TileJob<B>
-  entry: Ecv3TileEntry
-  bitmap?: ImageBitmap
-  decoded10?: DecodedHeight10
+type DecodedAlbedo = {
+  kind: 'albedo'
+  image: ImageBitmap | VideoFrame
+  grayscale: boolean
+  fallback?: () => Promise<ImageBitmap>
+}
+type DecodedHeight = { kind: 'height'; image: DecodedHeight10 | ImageBitmap }
+type DecodedTile = DecodedAlbedo | DecodedHeight
+
+type ReadyUpload<B extends string> = { job: Ecv3TileJob<B>; entry: Ecv3TileEntry; tile: DecodedTile }
+
+function closeTile({ image }: DecodedTile) {
+  if ('close' in image) image.close()
 }
 
 /**
@@ -45,13 +57,16 @@ export abstract class Ecv3TileCacheBase<B extends string> {
   private readonly scheduler: Ecv3TileScheduler<B>
   protected readonly albedoSlots: (Ecv3TileSlot<B> | null)[]
   protected readonly normalSlots: (Ecv3TileSlot<B> | null)[]
-  protected readonly height10Decoder = new Av1Height10Decoder(VIRTUAL_TILE_SIZE, 4)
+  private readonly albedoDecoder = new Av1OpaqueAlbedoDecoder()
+  private useVideoAlbedo: boolean
+  protected readonly height10Decoder = new Av1Height10Decoder(VIRTUAL_TILE_SIZE)
   protected readonly chunkCache = new Ecv3ChunkCache()
   private readonly heightNormalParams = { spanM: 0, relief: 0, radiusMeters: 0, cols: 0, rows: 0, ty: 0 }
   protected activeDemand = new Set<string>()
   protected pendingQueue: Ecv3TileJob<B>[] = []
   private readyUploads: ReadyUpload<B>[] = []
-  private flushFrame = 0
+  private readonly workScheduler: GpuWorkScheduler
+  private readonly unregisterWork: () => void
   private activeDecodes = 0
   private activeNetworkJobs = 0
   protected _revision = 0
@@ -65,6 +80,8 @@ export abstract class Ecv3TileCacheBase<B extends string> {
   readonly sampler: GPUSampler
 
   protected constructor(device: GPUDevice, cfg: Ecv3TileCacheConfig<B>) {
+    // Software WebGPU adapters can reject or lose the device during VideoFrame copies.
+    this.useVideoAlbedo = !device.adapterInfo?.isFallbackAdapter
     this.baseCols = cfg.baseCols
     this.baseRows = cfg.baseRows
     this.bodyIds = cfg.bodies
@@ -89,11 +106,18 @@ export abstract class Ecv3TileCacheBase<B extends string> {
         ...this.gpuPool.createPageTable(body),
         viewMaxLevel: cfg.levelCount - 1,
         indexed: false,
+        indexRevision: 0,
         lastEye: null,
         lastMpp: Infinity,
       }
     }
     this.bodies = bodies
+    this.workScheduler = getGpuWorkScheduler(device)
+    this.unregisterWork = this.workScheduler.register({
+      hasWork: () => !this.destroyed && !this.pausedForFlight && this.readyUploads.length > 0,
+      runUnit: batch => this.drainNextReadyUpload(batch),
+      onBatchComplete: () => this.finishUploadBatch(),
+    })
     this.scheduler = new Ecv3TileScheduler(cfg, bodies, [this.albedoSlots, this.normalSlots], this.chunkCache, {
       hasPack: (body, packId) => this.hasPack(body, packId),
       packIdForTile: (level, tx, ty) => this.packIdForTile(level, tx, ty),
@@ -112,6 +136,7 @@ export abstract class Ecv3TileCacheBase<B extends string> {
   }
 
   protected abstract hasPack(body: B, packId: number): boolean
+  protected acceptsTile?: (body: B, packId: number, key: number) => boolean
   protected abstract packIdForTile(level: number, tx: number, ty: number): number
   protected abstract packUrl(body: B, packId: number): string
   protected abstract demParams(body: B): { relief: number; radiusMeters: number }
@@ -162,7 +187,7 @@ export abstract class Ecv3TileCacheBase<B extends string> {
 
   protected clearReadyUploads() {
     for (const item of this.readyUploads) {
-      item.bitmap?.close()
+      closeTile(item.tile)
       this.bodies[item.job.body].inFlight.delete(item.job.key)
     }
     this.readyUploads.length = 0
@@ -176,7 +201,7 @@ export abstract class Ecv3TileCacheBase<B extends string> {
       if (this.activeDemand.has(`${item.job.body}:${item.job.key}`)) {
         this.readyUploads[write++] = item
       } else {
-        item.bitmap?.close()
+        closeTile(item.tile)
         this.bodies[item.job.body].inFlight.delete(item.job.key)
       }
     }
@@ -193,7 +218,7 @@ export abstract class Ecv3TileCacheBase<B extends string> {
 
   private ensureGpuPool() {
     if (this.destroyed) return
-    this.gpuPool.ensureAllocated(this.bodies, () => {
+    this.gpuPool.ensureAllocated(this.bodies, this.workScheduler.batchCapacity, () => {
       for (const listener of this.textureListeners) listener()
     })
   }
@@ -226,8 +251,11 @@ export abstract class Ecv3TileCacheBase<B extends string> {
       state.packs[packId] = loaded.pack
       if (loaded.chunk0) this.chunkCache.seedChunk(`${body}:${packId}`, 0, loaded.chunk0)
       state.loadingPacks.delete(packId)
-      for (const [key, entry] of loaded.entries) state.index.set(key, entry)
+      for (const [key, entry] of loaded.entries) {
+        if (!this.acceptsTile || this.acceptsTile(body, packId, key)) state.index.set(key, entry)
+      }
       if (!state.indexed && state.index.size > 0) state.indexed = true
+      state.indexRevision++
       if (state.index.size > 0) this.notifyTileReady()
     } catch (error) {
       state.loadingPacks.delete(packId)
@@ -300,7 +328,7 @@ export abstract class Ecv3TileCacheBase<B extends string> {
   private async decodeAndUpload(job: Ecv3TileJob<B>, entry: Ecv3TileEntry, pack: Ecv3Pack, holdsNetworkSlot: boolean) {
     const { signal } = this.controller
     const state = this.bodies[job.body]
-    let bitmap: ImageBitmap | undefined
+    let tile: DecodedTile | null = null
     let transferredToUpload = false
     let networkSlotHeld = holdsNetworkSlot
     const releaseNetworkSlot = () => {
@@ -321,26 +349,21 @@ export abstract class Ecv3TileCacheBase<B extends string> {
         job.priority,
       )
       releaseNetworkSlot()
-      if (signal.aborted || this.destroyed || this.pausedForFlight) return
-      let decoded10: DecodedHeight10 | null = null
-      if (job.kind === 1) {
-        decoded10 = await this.height10Decoder.decode(obuBytes, signal)
-        if (signal.aborted || this.destroyed || this.pausedForFlight) return
-      }
-      if (!decoded10) {
-        const avifBlob = reassembleEcv3AvifBlob(tpl, obuBytes)
-        bitmap = await createImageBitmap(avifBlob, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' })
-        if (signal.aborted || this.destroyed || this.pausedForFlight) return
-      }
-
-      this.readyUploads.push({ job, entry, bitmap, decoded10: decoded10 ?? undefined })
-      bitmap = undefined
+      const isStale = () => signal.aborted || !this.wantsTile(job)
+      if (isStale()) return
+      const request = { signal, priority: job.priority, isStale }
+      tile =
+        job.kind === 0
+          ? await this.decodeAlbedo(tpl, obuBytes, request)
+          : await this.decodeHeight(tpl, obuBytes, request)
+      if (!tile || isStale()) return
+      this.readyUploads.push({ job, entry, tile })
       transferredToUpload = true
-      this.scheduleFlush()
+      this.workScheduler.requestDrain()
     } catch {
       // Transient aborts/decode errors degrade gracefully to coarser levels or base textures.
     } finally {
-      bitmap?.close()
+      if (tile && !transferredToUpload) closeTile(tile)
       if (networkSlotHeld) {
         networkSlotHeld = false
         this.activeNetworkJobs--
@@ -351,31 +374,58 @@ export abstract class Ecv3TileCacheBase<B extends string> {
     }
   }
 
-  private uploadDecodedTile(item: ReadyUpload<B>, now: number) {
-    const { job, entry, bitmap, decoded10 } = item
+  private wantsTile(job: Ecv3TileJob<B>) {
+    return !this.destroyed && !this.pausedForFlight && this.activeDemand.has(`${job.body}:${job.key}`)
+  }
+
+  private async decodeAlbedo(
+    tpl: Ecv3Template,
+    bytes: Uint8Array,
+    request: Ecv3DecodeRequest,
+  ): Promise<DecodedAlbedo | null> {
+    const albedo = await decodeEcv3Albedo(tpl, bytes, this.useVideoAlbedo ? this.albedoDecoder : null, request)
+    if (!albedo) return null
+    const grayscale = isEcv3GrayscaleAlbedo(tpl)
+    return 'frame' in albedo
+      ? { kind: 'albedo', image: albedo.frame, grayscale, fallback: () => decodeEcv3Bitmap(tpl, bytes) }
+      : { kind: 'albedo', image: albedo.bitmap, grayscale }
+  }
+
+  private async decodeHeight(
+    tpl: Ecv3Template,
+    bytes: Uint8Array,
+    { signal, priority, isStale }: Ecv3DecodeRequest,
+  ): Promise<DecodedHeight | null> {
+    const decoded = await this.height10Decoder.decode(bytes, signal, priority, isStale)
+    if (isStale()) return null
+    return { kind: 'height', image: decoded ?? (await decodeEcv3Bitmap(tpl, bytes)) }
+  }
+
+  private uploadDecodedTile(item: ReadyUpload<B>, now: number, batch: GpuWorkBatch): boolean {
+    const { job, tile } = item
+    const { kind, key, level, tx, ty } = job
     const state = this.bodies[job.body]
+    let ownsTile = true
+    let retrying = false
     try {
-      if (!this.activeDemand.has(`${job.body}:${job.key}`)) return
+      if (!this.wantsTile(job)) return false
       this.ensureGpuPool()
-      const { kind, key, level, tx, ty } = job
-      const source = kind === 0 ? bitmap : (decoded10 ?? bitmap)
-      if (this.destroyed || !source) return
+      if (!this.wantsTile(job)) return false
       this.scheduler.touchParentSlot(job)
-      const slotIndex = this.scheduler.allocateSlot(kind)
-      if (kind === 0 && bitmap) {
-        this.gpuPool.uploadAlbedoSlot(slotIndex, bitmap)
+      const slotIndex = this.scheduler.selectSlot(kind)
+      if (tile.kind === 'albedo') {
+        ownsTile = false
+        if (!this.uploadAlbedo(batch, slotIndex, tile)) {
+          if (tile.fallback) {
+            retrying = true
+            void this.retryAlbedoBitmap(item, tile, tile.fallback)
+          }
+          return false
+        }
       } else {
-        const { spanM } = unpackEcv3HeightBounds(entry.aux)
-        const { relief, radiusMeters } = this.demParams(job.body)
-        const params = this.heightNormalParams
-        params.spanM = spanM
-        params.relief = relief
-        params.radiusMeters = radiusMeters
-        params.cols = this.baseCols << level
-        params.rows = this.baseRows << level
-        params.ty = ty
-        this.gpuPool.uploadNormalSlot(slotIndex, source, params)
+        this.uploadHeight(batch, slotIndex, item, tile)
       }
+      this.scheduler.evictSlot(kind, slotIndex)
       const slots = kind === 0 ? this.albedoSlots : this.normalSlots
       const resident = kind === 0 ? state.residentAlbedo : state.residentNormal
       slots[slotIndex] = {
@@ -390,44 +440,95 @@ export abstract class Ecv3TileCacheBase<B extends string> {
       }
       resident.set(key, slotIndex)
       this.gpuPool.beginFade(kind, slotIndex)
-      if (kind === 0) state.albedoPageDirty = true
-      else state.normalPageDirty = true
+      if (level <= state.pagePaintLevel) state.pageDirty[kind].add(job)
+      state.indexRevision++
+      return true
     } catch {
       // Transient upload error degrades gracefully to coarser levels or base textures.
+      return false
     } finally {
-      bitmap?.close()
-      state.inFlight.delete(job.key)
+      if (ownsTile) closeTile(tile)
+      if (!retrying) state.inFlight.delete(key)
     }
   }
 
-  /** Pace GPU tile uploads (<=6/frame) and coalesce dirty page-table halves to once per rAF. */
-  private scheduleFlush() {
-    if (this.flushFrame || this.destroyed) return
-    this.flushFrame = requestAnimationFrame(() => {
-      this.flushFrame = 0
-      if (this.destroyed) return
-      if (this.pausedForFlight) {
-        this.clearReadyUploads()
+  private uploadAlbedo(batch: GpuWorkBatch, slotIndex: number, tile: DecodedAlbedo) {
+    if (!this.useVideoAlbedo && tile.fallback) {
+      tile.image.close()
+      return false
+    }
+    if (this.gpuPool.uploadAlbedoSlot(batch, slotIndex, tile.image, tile.grayscale)) return true
+    if (tile.fallback) {
+      this.useVideoAlbedo = false
+      this.albedoDecoder.destroy()
+    }
+    return false
+  }
+
+  private async retryAlbedoBitmap(
+    { job, entry }: ReadyUpload<B>,
+    { grayscale }: DecodedAlbedo,
+    decode: () => Promise<ImageBitmap>,
+  ) {
+    this.activeDecodes++
+    let transferred = false
+    try {
+      if (!this.wantsTile(job)) return
+      const image = await decode()
+      if (!this.wantsTile(job)) {
+        image.close()
         return
       }
-      if (this.readyUploads.length > 0) {
-        if (this.readyUploads.length > MAX_UPLOADS_PER_FRAME) {
-          this.readyUploads.sort((a, b) => a.job.priority - b.job.priority)
-        }
-        const count = Math.min(MAX_UPLOADS_PER_FRAME, this.readyUploads.length)
-        const now = performance.now()
-        for (let i = 0; i < count; i++) {
-          const item = this.readyUploads.shift()
-          if (!item) break
-          this.uploadDecodedTile(item, now)
-        }
-      }
-      if (this.poolAllocated && this.flushPageTables()) {
-        this.notifyTileReady()
-      }
+      this.readyUploads.push({ job, entry, tile: { kind: 'albedo', image, grayscale } })
+      transferred = true
+      this.workScheduler.requestDrain()
+    } catch {
+      // A rejected fallback leaves the coarser mapping in place.
+    } finally {
+      if (!transferred) this.bodies[job.body].inFlight.delete(job.key)
+      this.activeDecodes--
       this.pumpQueue()
-      if (this.readyUploads.length > 0) this.scheduleFlush()
-    })
+    }
+  }
+
+  private uploadHeight(batch: GpuWorkBatch, slotIndex: number, { job, entry }: ReadyUpload<B>, tile: DecodedHeight) {
+    const { spanM } = unpackEcv3HeightBounds(entry.aux)
+    const { relief, radiusMeters } = this.demParams(job.body)
+    const params = this.heightNormalParams
+    params.spanM = spanM
+    params.relief = relief
+    params.radiusMeters = radiusMeters
+    params.cols = this.baseCols << job.level
+    params.rows = this.baseRows << job.level
+    params.ty = job.ty
+    this.gpuPool.uploadNormalSlot(batch, slotIndex, tile.image, params)
+  }
+
+  /** Upload the highest-priority valid decoded tile via the shared per-device GPU work scheduler. */
+  private drainNextReadyUpload(batch: GpuWorkBatch): boolean {
+    if (this.destroyed || this.pausedForFlight) {
+      this.clearReadyUploads()
+      return false
+    }
+    if (this.readyUploads.length > 1) {
+      this.readyUploads.sort((a, b) => a.job.priority - b.job.priority)
+    }
+    const now = performance.now()
+    while (this.readyUploads.length > 0) {
+      const item = this.readyUploads.shift()
+      if (!item) return false
+      if (this.uploadDecodedTile(item, now, batch)) return true
+    }
+    return false
+  }
+
+  private finishUploadBatch() {
+    if (this.destroyed) return
+    if (this.poolAllocated && this.flushPageTables()) {
+      this.notifyTileReady()
+    }
+    this.pumpQueue()
+    if (this.readyUploads.length > 0) this.workScheduler.requestDrain()
   }
 
   protected flushPageTables(): boolean {
@@ -440,15 +541,13 @@ export abstract class Ecv3TileCacheBase<B extends string> {
   destroy() {
     if (this.destroyed) return
     this.destroyed = true
-    if (this.flushFrame) {
-      cancelAnimationFrame(this.flushFrame)
-      this.flushFrame = 0
-    }
+    this.unregisterWork()
     this.scheduler.cancelTimers()
     this.clearReadyUploads()
     this.controller.abort()
     this.chunkCache.clear()
     this.height10Decoder.destroy()
+    this.albedoDecoder.destroy()
     this.pendingQueue.length = 0
     this.activeDemand.clear()
     this.tileListeners.clear()

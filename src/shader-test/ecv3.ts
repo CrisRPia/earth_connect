@@ -1,4 +1,5 @@
 import { BinaryReader } from './binaryReader.ts'
+import type { Av1OpaqueAlbedoDecoder, Ecv3DecodeRequest } from './ecv3Decoders.ts'
 import { readPackRange, type PackHandle } from './virtual-tiles.ts'
 
 export { Av1Height10Decoder, HeightToNormalEncoder, warmHeightPipelines, type DecodedHeight10 } from './ecv3Decoders.ts'
@@ -6,6 +7,8 @@ export { Av1Height10Decoder, HeightToNormalEncoder, warmHeightPipelines, type De
 export const ECV3_MAGIC = 0x33564345 // 'ECV3' little-endian
 export const ECV3_VERSION = 3
 
+const ECV3_TPL_GRAY8 = 0
+const ECV3_TPL_RGB8 = 1
 export const ECV3_TPL_HEIGHT10 = 3
 
 export type Ecv3Template = {
@@ -88,6 +91,72 @@ export function reassembleEcv3AvifBlob(tpl: Ecv3Template, obuBytes: Uint8Array):
   view.setUint32(tpl.mdatOff, obuLen + 8, false)
   out.set(obuBytes, hdrLen)
   return new Blob([out], { type: 'image/avif' })
+}
+
+export function isEcv3GrayscaleAlbedo(tpl: Ecv3Template): boolean {
+  return tpl.id === ECV3_TPL_GRAY8
+}
+
+function findAvifBox(bytes: DataView, type: number, start: number, end: number): number {
+  for (let pos = start; pos + 8 <= end; ) {
+    const size = bytes.getUint32(pos)
+    if (size < 8 || pos + size > end) break
+    if (bytes.getUint32(pos + 4) === type) return pos
+    pos += size
+  }
+  return -1
+}
+
+export function isEcv3OpaqueAv1(tpl: Ecv3Template): boolean {
+  if (tpl.mdatOff < 0 || tpl.mdatOff > tpl.bytes.length) return false
+  if (tpl.id !== ECV3_TPL_GRAY8 && tpl.id !== ECV3_TPL_RGB8) return false
+  const bytes = new DataView(tpl.bytes.buffer, tpl.bytes.byteOffset, tpl.bytes.byteLength)
+  const meta = findAvifBox(bytes, 0x6d657461, 0, tpl.mdatOff) // meta
+  if (meta < 0) return false
+  const iprp = findAvifBox(bytes, 0x69707270, meta + 12, meta + bytes.getUint32(meta)) // iprp
+  if (iprp < 0) return false
+  const ipco = findAvifBox(bytes, 0x6970636f, iprp + 8, iprp + bytes.getUint32(iprp)) // ipco
+  if (ipco < 0) return false
+  const end = ipco + bytes.getUint32(ipco)
+  const colr = findAvifBox(bytes, 0x636f6c72, ipco + 8, end) // colr
+  if (colr < 0 || bytes.getUint32(colr) !== 19) return false
+  // The packers' Pillow AVIF encoder tags sRGB (BT.709 primaries), BT.601 matrix and full range.
+  // Preserve the AVIF color interpretation, including falling back for custom profiles.
+  return (
+    bytes.getUint32(colr + 8) === 0x6e636c78 &&
+    bytes.getUint16(colr + 12) === 1 &&
+    bytes.getUint16(colr + 14) === 13 &&
+    bytes.getUint16(colr + 16) === 6 &&
+    bytes.getUint8(colr + 18) === 0x80 &&
+    findAvifBox(bytes, 0x61757843, ipco + 8, end) < 0
+  ) // auxC
+}
+
+export function decodeEcv3Bitmap(tpl: Ecv3Template, bytes: Uint8Array): Promise<ImageBitmap> {
+  return createImageBitmap(reassembleEcv3AvifBlob(tpl, bytes), {
+    colorSpaceConversion: 'none',
+    premultiplyAlpha: 'none',
+  })
+}
+
+export async function decodeEcv3Albedo(
+  tpl: Ecv3Template,
+  bytes: Uint8Array,
+  decoder: Av1OpaqueAlbedoDecoder | null,
+  request: Ecv3DecodeRequest,
+): Promise<{ frame: VideoFrame } | { bitmap: ImageBitmap } | null> {
+  if (decoder && isEcv3OpaqueAv1(tpl)) {
+    const frame = await decoder.decode(bytes, request)
+    if (frame) {
+      if (!request.signal.aborted && !request.isStale()) return { frame }
+      frame.close()
+    }
+  }
+  if (request.signal.aborted || request.isStale()) return null
+  const bitmap = await decodeEcv3Bitmap(tpl, bytes)
+  if (!request.signal.aborted && !request.isStale()) return { bitmap }
+  bitmap.close()
+  return null
 }
 
 const INITIAL_HEADER_PROBE_BYTES = 65536

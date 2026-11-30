@@ -229,6 +229,7 @@ export class PlanetTerrainRenderer {
       magFilter: 'linear',
       minFilter: 'linear',
       mipmapFilter: 'linear',
+      maxAnisotropy: 16,
     }))
     const main = this.createBodyView(body, body, shared, albedo, albedoSampler)
     const loupe = this.createBodyView(`${body} loupe`, body, shared, albedo, albedoSampler)

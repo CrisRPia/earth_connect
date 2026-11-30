@@ -11,11 +11,13 @@ export function LandingEditorial({
   assets,
   resources,
   onOpenWorkspace,
+  onAtlasReady,
 }: {
   scrollerRef: React.RefObject<HTMLElement | null>
   assets: WorkspaceAssets
   resources: EarthWorkspaceResources
   onOpenWorkspace: () => void
+  onAtlasReady?: () => void
 }) {
   return (
     <Tooltip.Provider delay={240} closeDelay={80}>
@@ -42,6 +44,7 @@ export function LandingEditorial({
               assets={assets}
               resources={resources}
               onOpenWorkspace={onOpenWorkspace}
+              onReady={onAtlasReady}
             />
             <CopilotSection />
             <CrewSection scrollerRef={scrollerRef} />

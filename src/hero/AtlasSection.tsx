@@ -2,7 +2,7 @@ import { Collapsible } from '@base-ui/react/collapsible'
 import { Tabs } from '@base-ui/react/tabs'
 import { ArrowUpRight, Code2, Compass, Crosshair, X } from 'lucide-react'
 import { AnimatePresence, m } from 'motion/react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { SurfaceRenderer } from '../shader-test/renderer.ts'
 import type { EarthWorkspaceResources } from '../workspace/earthWorkspaceResources.ts'
 import { scoreManifestUrl, type WorkspaceAssets } from '../workspace/workspaceAssets.ts'
@@ -59,15 +59,14 @@ async function dispatchAtlasShader(
   shader: SiteShaderRule,
   signal: AbortSignal,
 ) {
-  const earth = await world.loading
-  if (signal.aborted) return null
-  await world.publish(async () => {
-    signal.throwIfAborted()
-    await earth.dispatchShader(shader.source, signal)
-    signal.throwIfAborted()
-    await renderer.setComputedScores(earth, { name: shader.name, description: shader.description }, signal)
-  })
-  if (signal.aborted) return null
+  const config = renderer.scoreBankConfig
+  if (!config) throw new Error('WebGPU is still initializing. Try again shortly.')
+  const lease = await world.acquireScore(shader.source, config, signal)
+  if (signal.aborted) {
+    lease.release()
+    return null
+  }
+  renderer.setSharedComputedScores(lease, { name: shader.name, description: shader.description })
   const best = renderer.bestScoreLocation
   return best ? { latitude: best.latitude, longitude: best.longitude } : null
 }
@@ -81,57 +80,26 @@ function useAtlasVisibility(
   scrollerRef: React.RefObject<HTMLElement | null>,
   rendererRef: React.RefObject<SurfaceRenderer | null>,
 ) {
-  const [activated, setActivated] = useState(() => typeof IntersectionObserver === 'undefined')
   const sectionRef = useRef<HTMLElement>(null)
   const visibleRef = useRef(typeof IntersectionObserver === 'undefined')
 
   useEffect(() => {
     const scroller = scrollerRef.current
     const el = sectionRef.current
-    const activate = () => setActivated(true)
-
-    let removeListeners: (() => void) | undefined
-    if (scroller) {
-      if (scroller.scrollTop > 0) {
-        activate()
-      } else {
-        const trigger = () => {
-          activate()
-          removeListeners?.()
-          removeListeners = undefined
-        }
-        const onScroll = () => {
-          if (scroller.scrollTop > 0) trigger()
-        }
-        scroller.addEventListener('scroll', onScroll, { passive: true })
-        scroller.addEventListener('wheel', trigger, { passive: true, once: true })
-        scroller.addEventListener('touchstart', trigger, { passive: true, once: true })
-        removeListeners = () => {
-          scroller.removeEventListener('scroll', onScroll)
-          scroller.removeEventListener('wheel', trigger)
-          scroller.removeEventListener('touchstart', trigger)
-        }
-      }
-    }
-
-    const disconnect = observeSection(el, scroller, '200px 0px', visible => {
+    return observeSection(el, scroller, '200px 0px', visible => {
       visibleRef.current = visible
-      if (visible) activate()
       rendererRef.current?.setPaused(!visible)
     })
-    return () => {
-      removeListeners?.()
-      disconnect?.()
-    }
   }, [scrollerRef, rendererRef])
 
-  return { activated, sectionRef, visibleRef }
+  return { sectionRef, visibleRef }
 }
 
 function useAtlasRenderer(
   assets: WorkspaceAssets,
   resources: EarthWorkspaceResources,
   scrollerRef: React.RefObject<HTMLElement | null>,
+  signalInitialReady: () => void,
 ) {
   const [atlasError, setAtlasError] = useState<string | null>(null)
   const [atlasEnv, setAtlasEnv] = useState<AtlasEnvironment | null>(null)
@@ -140,12 +108,14 @@ function useAtlasRenderer(
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const rendererRef = useRef<SurfaceRenderer | null>(null)
   const settledRendererRef = useRef<SurfaceRenderer | null>(null)
-  const { activated, sectionRef, visibleRef } = useAtlasVisibility(scrollerRef, rendererRef)
+  const { sectionRef, visibleRef } = useAtlasVisibility(scrollerRef, rendererRef)
 
   useEffect(() => {
-    if (!activated) return
     const canvas = canvasRef.current
-    if (!canvas) return
+    if (!canvas) {
+      signalInitialReady()
+      return
+    }
     const controller = new AbortController()
     const { signal } = controller
     let renderer: SurfaceRenderer | null = null
@@ -214,6 +184,7 @@ function useAtlasRenderer(
       } catch (err) {
         if (!signal.aborted) {
           setAtlasError(err instanceof Error ? err.message : String(err))
+          signalInitialReady()
         }
       }
     })()
@@ -228,7 +199,7 @@ function useAtlasRenderer(
       world = null
       renderer?.destroy()
     }
-  }, [activated, assets, resources, visibleRef])
+  }, [assets, resources, visibleRef, signalInitialReady])
 
   return { sectionRef, canvasRef, settledRendererRef, atlasEnv, atlasError, setAtlasError, canvasReady, setCanvasReady }
 }
@@ -239,6 +210,7 @@ function useAtlasScore(
   settledRendererRef: React.RefObject<SurfaceRenderer | null>,
   setCanvasReady: (ready: boolean) => void,
   setAtlasError: (error: string | null) => void,
+  signalInitialReady: () => void,
 ) {
   const [peak, setPeak] = useState<Awaited<ReturnType<typeof dispatchAtlasShader>>>(null)
   useEffect(() => {
@@ -248,8 +220,9 @@ function useAtlasScore(
     void (async () => {
       try {
         const needsSettle = settledRendererRef.current !== atlasEnv.renderer
-        const [, best] = await Promise.all([
+        const [, , best] = await Promise.all([
           needsSettle ? atlasEnv.renderer.waitForTerrainReady(signal) : Promise.resolve(),
+          needsSettle ? atlasEnv.renderer.waitForEarthReady(signal) : Promise.resolve(),
           dispatchAtlasShader(atlasEnv.renderer, atlasEnv.world, activeShader, signal),
         ])
         if (signal.aborted) return
@@ -259,6 +232,7 @@ function useAtlasScore(
           atlasEnv.renderer.setPhase('live')
           settledRendererRef.current = atlasEnv.renderer
           setCanvasReady(true)
+          signalInitialReady()
         }
         setAtlasError(null)
         setPeak(best)
@@ -266,10 +240,11 @@ function useAtlasScore(
         if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return
         atlasEnv.renderer.setPhase('live')
         setAtlasError(err instanceof Error ? err.message : String(err))
+        signalInitialReady()
       }
     })()
     return () => controller.abort()
-  }, [atlasEnv, activeShader, settledRendererRef, setCanvasReady, setAtlasError])
+  }, [atlasEnv, activeShader, settledRendererRef, setCanvasReady, setAtlasError, signalInitialReady])
   return peak
 }
 
@@ -437,11 +412,13 @@ export function AtlasSection({
   assets,
   resources,
   onOpenWorkspace,
+  onReady,
 }: {
   scrollerRef: React.RefObject<HTMLElement | null>
   assets: WorkspaceAssets
   resources: EarthWorkspaceResources
   onOpenWorkspace: () => void
+  onReady?: () => void
 }) {
   const [siteId, setSiteId] = useState<SiteId>('jezero')
   const [options, setOptions] = useState<AtlasOptions>({
@@ -451,6 +428,16 @@ export function AtlasSection({
     tychoProminence: true,
   })
   const [showCode, setShowCode] = useState(false)
+  const onReadyRef = useRef(onReady)
+  const notifiedReadyRef = useRef(false)
+  useEffect(() => {
+    onReadyRef.current = onReady
+  }, [onReady])
+  const signalInitialReady = useCallback(() => {
+    if (notifiedReadyRef.current) return
+    notifiedReadyRef.current = true
+    onReadyRef.current?.()
+  }, [])
   const {
     sectionRef,
     canvasRef,
@@ -460,11 +447,18 @@ export function AtlasSection({
     canvasReady,
     setCanvasReady,
     settledRendererRef,
-  } = useAtlasRenderer(assets, resources, scrollerRef)
+  } = useAtlasRenderer(assets, resources, scrollerRef, signalInitialReady)
 
   const activeSite = SITES.find(s => s.id === siteId) ?? SITES[0]
   const activeShader = useMemo(() => buildSiteShader(siteId, options), [siteId, options])
-  const peak = useAtlasScore(atlasEnv, activeShader, settledRendererRef, setCanvasReady, setAtlasError)
+  const peak = useAtlasScore(
+    atlasEnv,
+    activeShader,
+    settledRendererRef,
+    setCanvasReady,
+    setAtlasError,
+    signalInitialReady,
+  )
 
   const handleLaunchClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return

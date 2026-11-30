@@ -503,6 +503,10 @@ def _encode_dem_band(
 ) -> None:
     global _G_BAND, _G_UP, _G_PAD_TOP, _G_ALLOW_PRUNE, _G_DEM_SCALE, _G_DEM_PX_M, _G_DEM_Q
 
+    dem_src_top, dem_src_bot = spec["dem_lat_range"]
+    if lat_bot >= dem_src_top or lat_top <= dem_src_bot:
+        return
+
     rt_dem = RemoteStripTiff(spec["dem_url"])
     dem_max_lv = spec["dem_levels"] - 1
     dem_rows_b = 1 << dem_max_lv

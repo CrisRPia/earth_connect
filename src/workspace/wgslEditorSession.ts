@@ -13,6 +13,7 @@ import { registerShaderProjectActions } from './registerShaderProjectActions'
 import { mountShaderWorkbench, type PreviewHostsChanged, type ShaderWorkbench } from './shaderWorkbench'
 import { assembleShaderProject, selectShaderModule, type ShaderFile, type ShaderFileKind } from './shaderProject'
 import { clearWgslMarkers, WgslEditorLanguage } from './wgslEditorLanguage'
+import { flushWgslLanguageChanges } from './wgslLanguageServer'
 import { wgslLanguageId as language } from './wgslTheme'
 
 export type WgslDiagnostic = {
@@ -32,7 +33,8 @@ export type WgslEditorProps = {
   analyzerEnabled?: boolean
   onAnalyzerReady?: () => void
   onStartError?: () => void
-  files: readonly ShaderFile[]
+  modelFiles: readonly ShaderFile[]
+  readFileSource: (id: string) => string | undefined
   activeFileId: string
   onActiveFileChange: (id: string) => void
   onCloseFile: (id: string) => boolean
@@ -41,7 +43,8 @@ export type WgslEditorProps = {
   onReopenFile: (id: string) => void
   onToggleVim: () => void
   onChange: (fileId: string, source: string) => void
-  onRun: (fileId: string, source: string) => void
+  onRun: (fileId: string) => void
+  onSave: () => void
   vim: boolean
   insertion?: { id: number; fileId: string; text: string }
   onInserted?: (id: number) => void
@@ -55,8 +58,6 @@ export type WgslEditorState = WgslEditorProps & Required<Pick<WgslEditorProps, '
 type FileModel = {
   model: monaco.editor.ITextModel
   changes: monaco.IDisposable
-  source: string
-  pendingEchoes: string[]
 }
 
 function vimEditor(editor: monaco.editor.ICodeEditor) {
@@ -109,20 +110,6 @@ function startVim(editor: monaco.editor.ICodeEditor, host: HTMLDivElement, panel
     editor.removeOverlayWidget(statusWidget)
     delete panel.dataset.vimMode
   }
-}
-
-function acceptModelSource(previous: FileModel, source: string) {
-  if (previous.source === source) return
-  // React can acknowledge an earlier keystroke after Monaco has already
-  // applied the next one. Never reset the text or selection for that echo.
-  previous.source = source
-  const echo = previous.pendingEchoes.lastIndexOf(source)
-  if (echo >= 0) {
-    previous.pendingEchoes.splice(0, echo + 1)
-    return
-  }
-  previous.pendingEchoes.length = 0
-  if (previous.model.getValue() !== source) previous.model.setValue(source)
 }
 
 export class WgslEditorSession {
@@ -180,6 +167,9 @@ export class WgslEditorSession {
       onReopen: id => {
         if (!this.controller.signal.aborted) this.getProps().onReopenFile(id)
       },
+      onSave: () => {
+        if (!this.controller.signal.aborted) this.getProps().onSave()
+      },
       onEditor: editor => {
         if (this.controller.signal.aborted) return
         this.activeEditor = editor
@@ -204,7 +194,7 @@ export class WgslEditorSession {
     this.languageService.configure(this.resources)
     this.registerCommands()
     const actions = await registerShaderProjectActions({
-      getFiles: () => this.getProps().files,
+      getFiles: () => this.getProps().modelFiles,
       getActiveFileId: () => this.getProps().activeFileId,
       onNewFile: kind => this.getProps().onNewFile(kind),
       onRenameFile: (id, name) => this.getProps().onRenameFile(id, name),
@@ -212,7 +202,7 @@ export class WgslEditorSession {
       onToggleVim: () => this.getProps().onToggleVim(),
       onShowPreview: id => bench.showPreview(id),
       onRevealSource: async id => {
-        if (this.getProps().files.find(file => file.id === id)?.closed) this.getProps().onReopenFile(id)
+        if (this.getProps().modelFiles.find(file => file.id === id)?.closed) this.getProps().onReopenFile(id)
         await bench.focusShader(id)
       },
     })
@@ -245,16 +235,18 @@ export class WgslEditorSession {
   }
 
   private assemble(fileId: string) {
+    const { modelFiles, readFileSource } = this.getProps()
     return assembleShaderProject(
-      selectShaderModule(this.getProps().files, fileId).map(file => ({
+      selectShaderModule(modelFiles, fileId).map(file => ({
         ...file,
-        source: this.models.get(file.id)?.model.getValue() ?? file.source,
+        source: readFileSource(file.id) ?? file.source,
       })),
     )
   }
 
   private runFile(fileId: string) {
-    this.getProps().onRun(fileId, this.assemble(fileId).source)
+    flushWgslLanguageChanges()
+    this.getProps().onRun(fileId)
   }
 
   private runInEditor(editor = this.activeEditor) {
@@ -306,12 +298,12 @@ export class WgslEditorSession {
   }
 
   private applyInsertion(focusShader = true) {
-    const { insertion, onInserted, files } = this.getProps()
+    const { insertion, onInserted, modelFiles } = this.getProps()
     if (!insertion || this.insertedId.current === insertion.id) return
     const { fileId } = insertion
     const model = this.activeEditor?.getModel()
     if (!model || this.modelIds.get(model) !== fileId) {
-      const file = files.find(file => file.id === fileId)
+      const file = modelFiles.find(file => file.id === fileId)
       if (!focusShader || !this.workbench || !file || this.focusingForInsertion?.id === insertion.id) return
       const request = { id: insertion.id, fileId }
       this.focusingForInsertion = request
@@ -347,7 +339,7 @@ export class WgslEditorSession {
   updateEditors() {
     this.projectActions?.update(
       this.getProps().vim,
-      this.getProps().files.some(file => file.closed),
+      this.getProps().modelFiles.some(file => file.closed),
     )
     const editors = new Set(this.workbench?.editors() ?? [])
     if (this.activeEditor) editors.add(this.activeEditor)
@@ -397,30 +389,23 @@ export class WgslEditorSession {
   private reconcileModels() {
     this.replacing = true
     const wanted = new Set<string>()
-    for (const file of this.getProps().files) {
+    const { modelFiles, readFileSource } = this.getProps()
+    for (const file of modelFiles) {
       const model = this.workbench?.model(file.id)
       if (!model) continue
       wanted.add(file.id)
-      const source = file.source.replace(/\r\n?/g, '\n')
+      const source = (readFileSource(file.id) ?? file.source).replace(/\r\n?/g, '\n')
+      if (model.getValue() !== source) model.setValue(source)
       const previous = this.models.get(file.id)
-      if (previous?.model === model) {
-        acceptModelSource(previous, source)
-        continue
-      }
+      if (previous?.model === model) continue
       previous?.changes.dispose()
       if (previous) this.modelIds.delete(previous.model)
       model.updateOptions({ tabSize: 2, insertSpaces: true })
-      const pendingEchoes: string[] = []
       this.models.set(file.id, {
         model,
-        source,
-        pendingEchoes,
         changes: model.onDidChangeContent(() => {
           if (this.replacing) return
-          const value = model.getValue()
-          pendingEchoes.push(value)
-          if (pendingEchoes.length > 64) pendingEchoes.shift()
-          this.getProps().onChange(file.id, value)
+          this.getProps().onChange(file.id, model.getValue())
           this.languageService.sync()
         }),
       })
@@ -439,7 +424,6 @@ export class WgslEditorSession {
   }
 
   async reconcile(initial = false) {
-    this.reconcileModels()
     const bench = this.workbench
     if (!bench || !this.canReconcile) return
     if (this.reconciling) {
@@ -450,18 +434,16 @@ export class WgslEditorSession {
     try {
       do {
         this.needsReconcile = false
-        const { files, activeFileId } = this.getProps()
-        if (this.matchesWorkbench(files, activeFileId)) {
-          this.updateEditors()
-          continue
+        const { modelFiles: files, activeFileId } = this.getProps()
+        if (!this.matchesWorkbench(files, activeFileId)) {
+          await bench.sync(
+            files,
+            files.filter(file => !file.closed).map(file => file.id),
+            activeFileId,
+          )
+          if (this.controller.signal.aborted) return
+          this.syncedProject = { files, activeFileId }
         }
-        await bench.sync(
-          files,
-          files.filter(file => !file.closed).map(file => file.id),
-          activeFileId,
-        )
-        if (this.controller.signal.aborted) return
-        this.syncedProject = { files, activeFileId }
         this.reconcileModels()
         this.updateEditors()
       } while (this.needsReconcile)

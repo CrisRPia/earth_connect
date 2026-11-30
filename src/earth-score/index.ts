@@ -58,6 +58,23 @@ export type EarthScoreOptions = Readonly<{
   readAsset?: (url: string | URL, signal: AbortSignal) => Promise<Response>
 }>
 
+export type PackedScoreProgram = Readonly<{
+  pipeline: GPUComputePipeline
+  bindChunk(index: number): GPUBindGroup
+  checkCurrent(): void
+}>
+
+type ShaderOptions = { signal?: AbortSignal; points?: PlanetaryShaderData }
+
+export type PackedEarthScore = EarthScore &
+  Readonly<{
+    dispatchPackedShader<T>(
+      source: string,
+      publication: ShaderOptions & { wgsl: string; bindings: GPUBindGroupLayout },
+      publish: (program: PackedScoreProgram) => Promise<T>,
+    ): Promise<T>
+  }>
+
 const workerCount = Math.min(6, Math.max(3, Math.floor((globalThis.navigator?.hardwareConcurrency || 4) * 0.6)))
 const jobSlots = workerCount + 4
 const shaderChunksPerFence = 4
@@ -70,7 +87,8 @@ function yieldToMain(): Promise<void> {
 }
 
 type AllocateBuffer = (label: string, size: number, usage: number, mappedAtCreation?: boolean) => GPUBuffer
-type ResidentChunk = { output: ScoreChunk; defaultGroup: GPUBindGroup; firstSiteOffset: number }
+type ResidentChunk = ChunkLayout & { packedInput: GPUBuffer }
+type StandaloneChunk = { output: ScoreChunk; defaultGroup: GPUBindGroup }
 
 function createScoreGpuResources(
   device: GPUDevice,
@@ -78,13 +96,17 @@ function createScoreGpuResources(
   layout: ScoreLayout,
   buffer: AllocateBuffer,
 ) {
+  const inputBindings: GPUBindGroupLayoutEntry[] = [0, 2, 3].map(binding => ({
+    binding,
+    visibility: GPUShaderStage.COMPUTE,
+    buffer: { type: 'read-only-storage' },
+  }))
+  const packedInputs = device.createBindGroupLayout({ label: 'Packed Earth score inputs', entries: inputBindings })
   const shaderBindings = device.createBindGroupLayout({
-    label: 'Custom Earth score inputs',
+    label: 'Custom Earth score inputs and output',
     entries: [
-      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+      ...inputBindings,
       { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-      { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-      { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
       { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
     ],
   })
@@ -104,53 +126,66 @@ function createScoreGpuResources(
     GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   )
   device.queue.writeBuffer(firstSites, 0, siteWords)
-  return { shaderLayout, shaderBindings, lookup, emptyPoints, firstSites, firstSiteStride }
+  return { shaderLayout, shaderBindings, packedInputs, lookup, emptyPoints, firstSites, firstSiteStride }
 }
 
 type ScoreGpuResources = ReturnType<typeof createScoreGpuResources>
 
+function scoreInputs(chunk: ResidentChunk, lookup: GPUBuffer, points: GPUBuffer): GPUBindGroupEntry[] {
+  return [
+    { binding: 0, resource: { buffer: chunk.packedInput } },
+    { binding: 2, resource: { buffer: lookup } },
+    { binding: 3, resource: { buffer: points } },
+  ]
+}
+
 function bindScoreChunk(
   device: GPUDevice,
-  { shaderBindings, lookup, firstSites }: ScoreGpuResources,
+  { shaderBindings, lookup, firstSites, firstSiteStride }: ScoreGpuResources,
   chunk: ScoreChunk,
-  firstSiteOffset: number,
   points: GPUBuffer,
 ) {
   return device.createBindGroup({
     layout: shaderBindings,
     entries: [
-      { binding: 0, resource: { buffer: chunk.packedInput } },
+      ...scoreInputs(chunk, lookup, points),
       { binding: 1, resource: { buffer: chunk.scores } },
-      { binding: 2, resource: { buffer: lookup } },
-      { binding: 3, resource: { buffer: points } },
-      { binding: 4, resource: { buffer: firstSites, offset: firstSiteOffset, size: 4 } },
+      { binding: 4, resource: { buffer: firstSites, offset: chunk.index * firstSiteStride, size: 4 } },
     ],
   })
 }
 
-function createResidentChunk(
+function createStandaloneChunks(
   device: GPUDevice,
   resources: ScoreGpuResources,
   buffer: AllocateBuffer,
-  range: ChunkLayout,
-  packedInput: GPUBuffer,
-): ResidentChunk {
-  const scores = buffer(
-    `Earth Score output ${range.index}`,
-    range.rows * 4,
-    GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-  )
-  const firstSiteOffset = range.index * resources.firstSiteStride
-  const output = Object.freeze({ ...range, packedInput, scores })
-  const defaultGroup = bindScoreChunk(device, resources, output, firstSiteOffset, resources.emptyPoints)
-  return { output, defaultGroup, firstSiteOffset }
+  releaseBuffer: (gpuBuffer: GPUBuffer) => void,
+  residents: readonly ResidentChunk[],
+) {
+  const allocated: GPUBuffer[] = []
+  try {
+    const chunks: StandaloneChunk[] = residents.map(chunk => {
+      const scores = buffer(
+        `Earth Score output ${chunk.index}`,
+        chunk.rows * 4,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+      )
+      allocated.push(scores)
+      const output = Object.freeze({ ...chunk, scores })
+      const defaultGroup = bindScoreChunk(device, resources, output, resources.emptyPoints)
+      return { output, defaultGroup }
+    })
+    return { chunks, outputs: Object.freeze(chunks.map(({ output }) => output)) }
+  } catch (error) {
+    for (const scores of allocated) releaseBuffer(scores)
+    throw error
+  }
 }
 
 async function loadScoreChunks(
   device: GPUDevice,
   manifest: ScoreManifest,
   chunks: readonly ChunkLayout[],
-  resources: ScoreGpuResources,
   buffer: AllocateBuffer,
   { base, loading, fetchAsset }: { base: string; loading: AbortSignal; fetchAsset: (url: URL) => Promise<Response> },
 ) {
@@ -208,7 +243,7 @@ async function loadScoreChunks(
             new Uint8Array(input.getMappedRange()).set(new Uint8Array(packed))
             input.unmap()
           }
-          residents[index] = createResidentChunk(device, resources, buffer, range, input)
+          residents[index] = { ...range, packedInput: input }
         },
         `Earth Score upload ${index}`,
       )
@@ -246,17 +281,15 @@ async function loadScoreChunks(
 function submitScoreBatch(
   device: GPUDevice,
   resources: ScoreGpuResources,
-  batch: readonly ResidentChunk[],
+  batch: readonly StandaloneChunk[],
   pipeline: GPUComputePipeline,
-  samplesBuffer: GPUBuffer | undefined,
+  points: GPUBuffer,
 ) {
   const encoder = device.createCommandEncoder({ label: 'Earth Score query' })
   const pass = encoder.beginComputePass()
   pass.setPipeline(pipeline)
-  for (const { output, defaultGroup, firstSiteOffset } of batch) {
-    const group = samplesBuffer
-      ? bindScoreChunk(device, resources, output, firstSiteOffset, samplesBuffer)
-      : defaultGroup
+  for (const { output, defaultGroup } of batch) {
+    const group = points !== resources.emptyPoints ? bindScoreChunk(device, resources, output, points) : defaultGroup
     pass.setBindGroup(0, group)
     pass.dispatchWorkgroups(Math.ceil(output.rows / WORKGROUP_SIZE))
   }
@@ -289,18 +322,108 @@ function createPipelineCache(device: GPUDevice, layout: GPUPipelineLayout) {
   }
 }
 
+async function runStandaloneBatches(
+  device: GPUDevice,
+  resources: ScoreGpuResources,
+  chunks: readonly StandaloneChunk[],
+  { pipeline, points, checkCurrent }: ShaderRun,
+) {
+  let batchSize = shaderChunksPerFence
+  for (let first = 0; first < chunks.length; ) {
+    checkCurrent()
+    const batch = chunks.slice(first, first + batchSize)
+    const batchStart = performance.now()
+    const dispatched = checkedGpu(
+      device,
+      () => submitScoreBatch(device, resources, batch, pipeline, points),
+      'Custom Earth score dispatch',
+    )
+    const completed = await Promise.allSettled([dispatched, device.queue.onSubmittedWorkDone()])
+    const failure = completed.find(result => result.status === 'rejected')
+    if (failure) throw failure.reason
+    first += batch.length
+    const elapsed = performance.now() - batchStart
+    batchSize = elapsed < 15 ? chunks.length - first : Math.max(1, Math.floor((batch.length * 50) / elapsed))
+  }
+  checkCurrent()
+}
+
+type ShaderRun = { pipeline: GPUComputePipeline; points: GPUBuffer; checkCurrent(): void }
+type BufferOwner = { buffer: AllocateBuffer; releaseBuffer: (gpuBuffer: GPUBuffer) => void }
+
+function createShaderRunner(
+  device: GPUDevice,
+  manifest: ScoreManifest,
+  buffers: BufferOwner,
+  emptyPoints: GPUBuffer,
+  checkActive: () => void,
+) {
+  return (layout: GPUPipelineLayout, publication?: string) => {
+    const pipelines = createPipelineCache(device, layout)
+    let shaderRevision = 0
+
+    return {
+      clear: pipelines.clear,
+      async run<T>(source: string, { signal, points }: ShaderOptions, execute: (shader: ShaderRun) => Promise<T>) {
+        signal?.throwIfAborted()
+        checkActive()
+        const limits = device.limits
+        const samples = points?.samples
+        if (
+          planetShaderBytes(samples?.length ?? 0) > Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize)
+        ) {
+          throw new Error('The planetary point data exceeds the device’s storage binding limit.')
+        }
+        const shader = prepareScoreShader(source, manifest, points, publication)
+        const pointData = samples?.length ? packPlanetaryShaderPoints(samples) : undefined
+        const revision = ++shaderRevision
+        function checkCurrent() {
+          signal?.throwIfAborted()
+          if (revision !== shaderRevision) throw new DOMException('The score shader was superseded.', 'AbortError')
+          checkActive()
+        }
+
+        const pipeline = await raceAbort(pipelines.get(shader), signal)
+        checkCurrent()
+        let samplesBuffer: GPUBuffer | undefined
+        try {
+          if (pointData) {
+            await checkedGpu(
+              device,
+              () => {
+                samplesBuffer = buffers.buffer(
+                  'WGSL planetary samples',
+                  pointData.byteLength,
+                  GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+                )
+                device.queue.writeBuffer(samplesBuffer, 0, pointData)
+              },
+              'Uploading WGSL planetary samples',
+            )
+          }
+          checkCurrent()
+          return await execute({ pipeline, points: samplesBuffer ?? emptyPoints, checkCurrent })
+        } finally {
+          if (samplesBuffer) buffers.releaseBuffer(samplesBuffer)
+        }
+      },
+    }
+  }
+}
+
 function createShaderDispatcher(
   device: GPUDevice,
   manifest: ScoreManifest,
   resources: ScoreGpuResources,
   residents: readonly ResidentChunk[],
   lifetime: ReturnType<typeof deviceLifetime>['state'],
-  { buffer, releaseBuffer }: { buffer: AllocateBuffer; releaseBuffer: (gpuBuffer: GPUBuffer) => void },
+  buffers: BufferOwner,
 ) {
-  const queue = device.queue
   let work: readonly ResidentChunk[] | undefined = residents
-  let shaderRevision = 0
-  const pipelines = createPipelineCache(device, resources.shaderLayout)
+  let outputs: ReturnType<typeof createStandaloneChunks> | undefined
+  const createRunner = createShaderRunner(device, manifest, buffers, resources.emptyPoints, activeWork)
+  const standalone = createRunner(resources.shaderLayout)
+  const packed = new Map<GPUBindGroupLayout, ReturnType<typeof createRunner>>()
 
   function activeWork() {
     if (!work) throw new Error('Earth Score instance was destroyed')
@@ -308,68 +431,56 @@ function createShaderDispatcher(
     return work
   }
 
-  async function dispatchShader(source: string, signal?: AbortSignal, points?: PlanetaryShaderData) {
-    signal?.throwIfAborted()
-    const active = activeWork()
-    const limits = device.limits
-    const samples = points?.samples
-    if (planetShaderBytes(samples?.length ?? 0) > Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize)) {
-      throw new Error('The planetary point data exceeds the device’s storage binding limit.')
-    }
-    const shader = prepareScoreShader(source, manifest, points)
-    const pointData = samples?.length ? packPlanetaryShaderPoints(samples) : undefined
-    const revision = ++shaderRevision
-    function current() {
-      signal?.throwIfAborted()
-      if (revision !== shaderRevision) throw new DOMException('The score shader was superseded.', 'AbortError')
-      activeWork()
-    }
+  function standaloneOutputs() {
+    return (outputs ??= createStandaloneChunks(device, resources, buffers.buffer, buffers.releaseBuffer, activeWork()))
+  }
 
-    const compilation = pipelines.get(shader)
-    const pipeline = await raceAbort(compilation, signal)
-    current()
-    let samplesBuffer: GPUBuffer | undefined
-    try {
-      // Start with a small probe batch so slow user shaders stay cancellable
-      // and avoid GPU TDR, then widen to a single submit for fast shaders.
-      let batchSize = shaderChunksPerFence
-      for (let first = 0; first < active.length; ) {
-        current()
-        const batch = active.slice(first, first + batchSize)
-        const batchStart = performance.now()
-        const dispatched = checkedGpu(
-          device,
-          () => {
-            if (pointData && !samplesBuffer) {
-              samplesBuffer = buffer(
-                'WGSL planetary samples',
-                pointData.byteLength,
-                GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-              )
-              queue.writeBuffer(samplesBuffer, 0, pointData)
-            }
-            submitScoreBatch(device, resources, batch, pipeline, samplesBuffer)
-          },
-          'Custom Earth score dispatch',
-        )
-        const completed = await Promise.allSettled([dispatched, queue.onSubmittedWorkDone()])
-        const failure = completed.find(result => result.status === 'rejected')
-        if (failure) throw failure.reason
-        first += batch.length
-        const elapsed = performance.now() - batchStart
-        batchSize = elapsed < 15 ? active.length - first : Math.max(1, Math.floor((batch.length * 50) / elapsed))
-      }
-      current()
-    } finally {
-      if (samplesBuffer) releaseBuffer(samplesBuffer)
+  const dispatchPackedShader: PackedEarthScore['dispatchPackedShader'] = async (source, options, publish) => {
+    options.signal?.throwIfAborted()
+    const active = activeWork()
+    const { wgsl, bindings } = options
+    let runner = packed.get(bindings)
+    if (!runner) {
+      const layout = device.createPipelineLayout({ bindGroupLayouts: [resources.packedInputs, bindings] })
+      runner = createRunner(layout, wgsl)
+      packed.set(bindings, runner)
     }
+    return runner.run(source, options, ({ pipeline, points, checkCurrent }) => {
+      const groups = new Map<number, GPUBindGroup>()
+      return publish({
+        pipeline,
+        checkCurrent,
+        bindChunk(index) {
+          let group = groups.get(index)
+          if (!group) {
+            group = device.createBindGroup({
+              layout: resources.packedInputs,
+              entries: scoreInputs(active[index], resources.lookup, points),
+            })
+            groups.set(index, group)
+          }
+          return group
+        },
+      })
+    })
   }
 
   return {
-    dispatchShader,
+    get chunks() {
+      return standaloneOutputs().outputs
+    },
+    dispatchShader(source: string, signal?: AbortSignal, points?: PlanetaryShaderData) {
+      return standalone.run(source, { signal, points }, async shader => {
+        const { chunks } = await checkedGpu(device, standaloneOutputs, 'Allocating the Earth Score outputs')
+        await runStandaloneBatches(device, resources, chunks, shader)
+      })
+    },
+    dispatchPackedShader,
     destroy() {
       work = undefined
-      pipelines.clear()
+      standalone.clear()
+      for (const runner of packed.values()) runner.clear()
+      packed.clear()
     },
   }
 }
@@ -377,7 +488,7 @@ function createShaderDispatcher(
 export async function loadEarthScore(
   device: GPUDevice,
   { manifestUrl, signal, readAsset = (url, signal) => fetch(url, { signal }) }: EarthScoreOptions,
-): Promise<EarthScore> {
+): Promise<PackedEarthScore> {
   signal?.throwIfAborted()
   const { controller, state: lifetime } = deviceLifetime(device)
   const loading = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
@@ -418,7 +529,7 @@ export async function loadEarthScore(
       checkedGpu(device, () => createScoreGpuResources(device, manifest, layout, buffer), 'Earth Score GPU setup'),
       loading,
     )
-    const residents = await loadScoreChunks(device, manifest, layout.chunks, resources, buffer, {
+    const residents = await loadScoreChunks(device, manifest, layout.chunks, buffer, {
       base,
       loading,
       fetchAsset,
@@ -434,9 +545,12 @@ export async function loadEarthScore(
       baseline: manifest.features,
       layout,
       lookup: resources.lookup,
-      chunks: Object.freeze(residents.map(({ output }) => output)),
+      get chunks() {
+        return dispatcher.chunks
+      },
       dispatchShader: dispatcher.dispatchShader,
-      queryShaderSource(query) {
+      dispatchPackedShader: dispatcher.dispatchPackedShader,
+      queryShaderSource(query: EarthQuery) {
         const limits = device.limits
         return createQueryShaderSource(
           manifest,
