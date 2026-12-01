@@ -1,8 +1,11 @@
 import { BinaryReader } from './binaryReader.ts'
 import type { Av1OpaqueAlbedoDecoder, Ecv3DecodeRequest } from './ecv3Decoders.ts'
-import { readPackRange, type PackHandle } from './virtual-tiles.ts'
+import { recordEcv3ChunkWait } from './ecv3NetProfiler.ts'
+import { ecv3ChunkRangeUrl, readEcv3PackRange, type Ecv3RangeFetchOptions } from './ecv3RangeFetch.ts'
+import type { PackHandle } from './virtual-tiles.ts'
 
 export { Av1Height10Decoder, HeightToNormalEncoder, warmHeightPipelines, type DecodedHeight10 } from './ecv3Decoders.ts'
+export { ecv3ChunkRangeUrl, readEcv3PackRange, type Ecv3RangeFetchOptions }
 
 export const ECV3_MAGIC = 0x33564345 // 'ECV3' little-endian
 export const ECV3_VERSION = 3
@@ -161,35 +164,6 @@ export async function decodeEcv3Albedo(
 
 const INITIAL_HEADER_PROBE_BYTES = 65536
 
-/**
- * Append `?r=start-length` for our ECV3 CDN worker so each 64 KiB chunk has a unique URL:
- * - Eliminates Chromium's per-URL HTTP disk-cache writer lock that serializes concurrent `Range:` requests
- *   to the same pack file.
- * - Eliminates CORS `OPTIONS` preflight round-trips (no custom `Range` request header).
- * - Enables lock-free `HTTP 200 OK` + `immutable` browser disk caching while sharing the exact same
- *   Cloudflare edge cache entry as `Range:` requests.
- */
-export function ecv3ChunkRangeUrl(url: string, start: number, length: number): string {
-  const sep = url.includes('?') ? '&' : '?'
-  return `${url}${sep}r=${start}-${length}`
-}
-
-export async function readEcv3PackRange(
-  handle: PackHandle,
-  start: number,
-  length: number,
-  signal: AbortSignal,
-): Promise<ArrayBuffer> {
-  if (handle.kind === 'url' && !handle.fullBlob && !handle.fullBlobPending && handle.url.includes('/ecv3/')) {
-    const response = await fetch(ecv3ChunkRangeUrl(handle.url, start, length), { signal })
-    if (!response.ok) throw new Error(`Tile range fetch failed (${response.status}).`)
-    const buf = await response.arrayBuffer()
-    signal.throwIfAborted()
-    return buf
-  }
-  return readPackRange(handle, start, length, signal)
-}
-
 function readEcv3Templates(reader: BinaryReader, count: number) {
   const templates = new Map<number, Ecv3Template>()
   for (let i = 0; i < count; i++) {
@@ -284,8 +258,8 @@ export async function loadEcv3PackIndex(
 export const ECV3_CHUNK_SHIFT = 16 // 64 KiB aligned HTTP Range chunks (matches header probe, cuts row-major over-fetch ~2.5-3x)
 export const ECV3_CHUNK_BYTES = 1 << ECV3_CHUNK_SHIFT
 const ECV3_CHUNK_CACHE_MAX = 512 // 32 MiB bounded LRU in-RAM chunk cache
-const DEFAULT_MAX_CONCURRENT_FETCHES = 12
-const DEFAULT_MAX_CONCURRENT_PREFETCHES = 6
+const DEFAULT_MAX_CONCURRENT_FETCHES = 24
+const DEFAULT_MAX_CONCURRENT_PREFETCHES = 3
 export const ECV3_PREFETCH_PRIORITY = 200
 
 type ChunkWaiter = {
@@ -301,6 +275,7 @@ type QueuedChunk = {
   chunkIndex: number
   priority: number
   seq: number
+  enqueuedAtMs: number
   prefetch: boolean
   waiters: Set<ChunkWaiter>
 }
@@ -310,6 +285,7 @@ export type ChunkRangeReader = (
   start: number,
   length: number,
   signal: AbortSignal,
+  opts?: Ecv3RangeFetchOptions,
 ) => Promise<ArrayBuffer>
 
 /**
@@ -409,7 +385,13 @@ export class Ecv3ChunkCache {
           continue
         }
         const isPrefetchOnly = entry.waiters.size === 0 && entry.prefetch
-        if (isPrefetchOnly && this.activePrefetches >= this.maxConcurrentPrefetches) continue
+        const prefetchLoadCap = Math.max(8, this.maxConcurrentFetches >> 1)
+        if (
+          isPrefetchOnly &&
+          (this.activePrefetches >= this.maxConcurrentPrefetches || this.activeFetches >= prefetchLoadCap)
+        ) {
+          continue
+        }
         if (!best || entry.priority < best.priority || (entry.priority === best.priority && entry.seq < best.seq)) {
           best = entry
         }
@@ -417,12 +399,14 @@ export class Ecv3ChunkCache {
       if (!best) return
       this.queued.delete(best.key)
       const isPrefetchOnly = best.waiters.size === 0 && best.prefetch
+      if (!isPrefetchOnly) recordEcv3ChunkWait(performance.now() - best.enqueuedAtMs)
       this.activeFetches++
       if (isPrefetchOnly) this.activePrefetches++
       const { key, handle, chunkIndex, waiters } = best
       const gen = this.generation
       const start = chunkIndex * ECV3_CHUNK_BYTES
-      const promise = this.readRange(handle, start, ECV3_CHUNK_BYTES, this.controller.signal).then(
+      const fetchOpts: Ecv3RangeFetchOptions = { hedge: !isPrefetchOnly, retry: !isPrefetchOnly }
+      const promise = this.readRange(handle, start, ECV3_CHUNK_BYTES, this.controller.signal, fetchOpts).then(
         buf => {
           const bytes = new Uint8Array(buf)
           if (this.inflight.get(key) === promise) this.inflight.delete(key)
@@ -482,7 +466,16 @@ export class Ecv3ChunkCache {
       if (priority < entry.priority) entry.priority = priority
       entry.prefetch = false
     } else {
-      entry = { key, handle, chunkIndex, priority, seq: this.seq++, prefetch: false, waiters: new Set() }
+      entry = {
+        key,
+        handle,
+        chunkIndex,
+        priority,
+        seq: this.seq++,
+        enqueuedAtMs: performance.now(),
+        prefetch: false,
+        waiters: new Set(),
+      }
       this.queued.set(key, entry)
     }
     const queuedEntry = entry
@@ -541,6 +534,7 @@ export class Ecv3ChunkCache {
         chunkIndex: c,
         priority,
         seq: this.seq++,
+        enqueuedAtMs: performance.now(),
         prefetch: true,
         waiters: new Set(),
       })

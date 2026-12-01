@@ -41,6 +41,7 @@ import {
   Ecv3ChunkCache,
   ecv3ChunkRangeUrl,
   ecv3TileKey,
+  readEcv3PackRange,
   loadEcv3PackIndex,
   reassembleEcv3AvifBlob,
   unpackEcv3HeightBounds,
@@ -1359,4 +1360,190 @@ test('CDN worker handles HEAD chunk lengths, R2 InvalidRange 416 with CORS, and 
   } finally {
     g.caches = origCaches
   }
+})
+
+test('readEcv3PackRange retries TTFB timeouts and 503s once without aborting slow bodies or retrying 404/416', async () => {
+  const origFetch = globalThis.fetch
+  const handle = toPackHandle('https://earth-connect-assets.pages.dev/ecv3/earth/earth-ecv3-p233.ecv3?v=e1h')
+  const payload = new Uint8Array([1, 2, 3, 4])
+  try {
+    // 1. Hung TTFB on attempt 1 aborts at ttfbTimeoutMs and recovers on retry.
+    let attempts = 0
+    let firstAborted = false
+    globalThis.fetch = ((_input: unknown, init?: RequestInit) => {
+      attempts++
+      if (attempts === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            firstAborted = true
+            reject(init.signal?.reason)
+          })
+        })
+      }
+      return Promise.resolve(new Response(payload, { status: 200 }))
+    }) as typeof fetch
+
+    const buf1 = await readEcv3PackRange(handle, 0, 4, new AbortController().signal, {
+      ttfbTimeoutMs: 20,
+      retryTtfbTimeoutMs: 100,
+      retryDelayMs: 5,
+    })
+    assert.equal(firstAborted, true)
+    assert.equal(attempts, 2)
+    assert.deepEqual(new Uint8Array(buf1), payload)
+
+    // 2. Transient 503 retries once and succeeds.
+    attempts = 0
+    globalThis.fetch = (() => {
+      attempts++
+      return Promise.resolve(
+        new Response(attempts === 1 ? 'unavailable' : payload, { status: attempts === 1 ? 503 : 200 }),
+      )
+    }) as typeof fetch
+    const buf2 = await readEcv3PackRange(handle, 65536, 4, new AbortController().signal, {
+      ttfbTimeoutMs: 50,
+      retryTtfbTimeoutMs: 100,
+      retryDelayMs: 5,
+    })
+    assert.equal(attempts, 2)
+    assert.deepEqual(new Uint8Array(buf2), payload)
+
+    // 3. Permanent 404 does not retry.
+    attempts = 0
+    globalThis.fetch = (() => {
+      attempts++
+      return Promise.resolve(new Response('not found', { status: 404 }))
+    }) as typeof fetch
+    await assert.rejects(
+      readEcv3PackRange(handle, 0, 4, new AbortController().signal, {
+        ttfbTimeoutMs: 50,
+        retryTtfbTimeoutMs: 100,
+        retryDelayMs: 5,
+      }),
+      /\(404\)/,
+    )
+    assert.equal(attempts, 1)
+
+    // 4. Slow body download after headers arrive within TTFB is NOT aborted by the TTFB timer.
+    attempts = 0
+    globalThis.fetch = (() => {
+      attempts++
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => {
+          await new Promise(resolve => setTimeout(resolve, 45))
+          return payload.buffer.slice(0)
+        },
+      } as Response)
+    }) as typeof fetch
+    const buf4 = await readEcv3PackRange(handle, 0, 4, new AbortController().signal, {
+      ttfbTimeoutMs: 20,
+      retryTtfbTimeoutMs: 100,
+      retryDelayMs: 5,
+    })
+    assert.equal(attempts, 1)
+    assert.deepEqual(new Uint8Array(buf4), payload)
+
+    // 5. Hedged request races a slow primary without aborting it early; faster hedge wins and cancels primary.
+    attempts = 0
+    firstAborted = false
+    let hedgeCacheMode: RequestCache | undefined
+    const hedgePayload = new Uint8Array([9, 8, 7, 6])
+    globalThis.fetch = ((_input: unknown, init?: RequestInit) => {
+      attempts++
+      if (attempts === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            firstAborted = true
+            reject(init.signal?.reason)
+          })
+        })
+      }
+      hedgeCacheMode = init?.cache
+      return Promise.resolve(new Response(hedgePayload, { status: 200 }))
+    }) as typeof fetch
+    const buf5 = await readEcv3PackRange(handle, 0, 4, new AbortController().signal, {
+      hedgeDelayMs: 15,
+      ttfbTimeoutMs: 200,
+      retryTtfbTimeoutMs: 200,
+    })
+    assert.equal(attempts, 2)
+    assert.equal(firstAborted, true)
+    assert.equal(hedgeCacheMode, 'no-store')
+    assert.deepEqual(new Uint8Array(buf5), hedgePayload)
+
+    // 6. If primary finishes after hedge starts but before hedge responds, primary wins and aborts hedge.
+    attempts = 0
+    let hedgeAborted = false
+    globalThis.fetch = ((_input: unknown, init?: RequestInit) => {
+      attempts++
+      if (attempts === 1) {
+        return new Promise<Response>(resolve => {
+          setTimeout(() => resolve(new Response(payload, { status: 200 })), 30)
+        })
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          hedgeAborted = true
+          reject(init.signal?.reason)
+        })
+      })
+    }) as typeof fetch
+    const buf6 = await readEcv3PackRange(handle, 0, 4, new AbortController().signal, {
+      hedgeDelayMs: 10,
+      ttfbTimeoutMs: 200,
+      retryTtfbTimeoutMs: 200,
+    })
+    assert.equal(attempts, 2)
+    assert.equal(hedgeAborted, true)
+    assert.deepEqual(new Uint8Array(buf6), payload)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('formatEcv3ProfileReport summarizes TTFB percentiles, retries, hedges, queue wait, and failures', async () => {
+  const { formatEcv3ProfileReport } = await import('../src/shader-test/ecv3NetProfiler.ts')
+  const report = formatEcv3ProfileReport({
+    windowMs: 2000,
+    chunkOk: 10,
+    chunkRetried: 2,
+    chunkRecovered: 1,
+    chunkHedges: 3,
+    chunkHedgeWins: 2,
+    chunkTimeouts: 1,
+    chunkAborted: 0,
+    chunkErrors: 1,
+    errorCounts: new Map([
+      ['ttfb-timeout(2500ms)', 1],
+      ['http-503', 1],
+    ]),
+    ttfbOkMs: [40, 50, 120, 480, 620, 910],
+    ttfbHitMs: [40, 50],
+    ttfbMissMs: [480, 620, 910],
+    bodyMs: [8, 12, 24],
+    queueWaitMs: [0, 5, 180],
+    tileOk: 6,
+    tileRamHits: 2,
+    tileErrors: 1,
+    tileAborted: 0,
+    tileTotalMs: [30, 520, 960],
+    tileNetMs: [500, 920],
+    tileDecodeMs: [20, 40],
+    packOk: 1,
+    packErrors: 0,
+    packMs: [340],
+    backoffCount: 1,
+  })
+  assert.match(
+    report,
+    /\[Earth Connect ECV3\] 2\.0s \| 12 chunk attempts \(10 ok, 3 hedge \(2 won\), 2 retry \(1 ok\), 1 ttfb-timeout, 1 err\)/,
+  )
+  assert.match(report, /TTFB \(all ok\)/)
+  assert.match(report, /TTFB \(cdn hit\)/)
+  assert.match(report, /TTFB \(cdn miss\)/)
+  assert.match(report, /Chunk queue wait/)
+  assert.match(report, /Tile end-to-end/)
+  assert.match(report, /Failures: 1 ttfb-timeout\(2500ms\), 1 http-503/)
 })

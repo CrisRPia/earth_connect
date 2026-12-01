@@ -116,6 +116,10 @@ export class Ecv3TileScheduler<B extends string> {
     this.hooks = hooks
   }
 
+  invalidateView() {
+    this.viewDirty = true
+  }
+
   resetView() {
     this.cancelTimers()
     this.zoomSettleUntil = 0

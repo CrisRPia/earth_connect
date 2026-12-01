@@ -12,6 +12,7 @@ import {
   type Ecv3Template,
 } from './ecv3.ts'
 import { Av1OpaqueAlbedoDecoder, type Ecv3DecodeRequest } from './ecv3Decoders.ts'
+import { recordEcv3BackoffRetry, recordEcv3PackIndex, recordEcv3TileResult } from './ecv3NetProfiler.ts'
 import { Ecv3TileGpuPool } from './ecv3TileGpuPool.ts'
 import { Ecv3TileScheduler, type Ecv3TileLoupe, type Ecv3ViewCamera } from './ecv3TileScheduler.ts'
 import type { Ecv3BodyState, Ecv3TileCacheConfig, Ecv3TileJob, Ecv3TileSlot } from './ecv3TileTypes.ts'
@@ -22,9 +23,9 @@ export type { Ecv3TileLoupe } from './ecv3TileScheduler.ts'
 export type { Ecv3BodyState } from './ecv3TileTypes.ts'
 
 export const ECV3_CDN_BASE = 'https://earth-connect-assets.pages.dev'
-const MAX_CONCURRENT_ECV3_DECODES = 24
-const MAX_CONCURRENT_NETWORK_JOBS = 14
-const MAX_READY_UPLOADS = 32
+const MAX_CONCURRENT_ECV3_DECODES = 16
+const MAX_CONCURRENT_NETWORK_JOBS = 28
+const MAX_READY_UPLOADS = 40
 
 type DecodedAlbedo = {
   kind: 'albedo'
@@ -36,6 +37,8 @@ type DecodedHeight = { kind: 'height'; image: DecodedHeight10 | ImageBitmap }
 type DecodedTile = DecodedAlbedo | DecodedHeight
 
 type ReadyUpload<B extends string> = { job: Ecv3TileJob<B>; entry: Ecv3TileEntry; tile: DecodedTile }
+
+const FAILURE_RETRY_DELAYS_MS = [1500, 3000, 6000] as const
 
 function closeTile({ image }: DecodedTile) {
   if ('close' in image) image.close()
@@ -73,6 +76,8 @@ export abstract class Ecv3TileCacheBase<B extends string> {
   protected pausedForFlight = false
   protected destroyed = false
   protected packsAttached = false
+  private retryTimer: ReturnType<typeof setTimeout> | null = null
+  private retryStep = 0
   private readonly tileListeners = new Set<() => void>()
   private readonly textureListeners = new Set<() => void>()
 
@@ -183,11 +188,38 @@ export abstract class Ecv3TileCacheBase<B extends string> {
   /** Pause queued and in-flight tile decodes/uploads while flying so camera flights stay stutter-free. */
   pauseForFlight() {
     this.pausedForFlight = true
+    this.clearFailureRetry()
     this.pendingQueue.length = 0
     this.activeDemand.clear()
     this.clearReadyUploads()
     this.chunkCache.cancelQueued()
     this.scheduler.resetView()
+  }
+
+  private clearFailureRetry() {
+    if (this.retryTimer !== null) {
+      clearTimeout(this.retryTimer)
+      this.retryTimer = null
+    }
+  }
+
+  private scheduleFailureRetry() {
+    if (
+      this.destroyed ||
+      this.pausedForFlight ||
+      this.retryTimer !== null ||
+      this.retryStep >= FAILURE_RETRY_DELAYS_MS.length
+    ) {
+      return
+    }
+    const delay = FAILURE_RETRY_DELAYS_MS[this.retryStep++]
+    recordEcv3BackoffRetry()
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null
+      if (this.destroyed || this.pausedForFlight) return
+      this.scheduler.invalidateView()
+      this.notifyTileReady()
+    }, delay)
   }
 
   protected clearReadyUploads() {
@@ -245,12 +277,16 @@ export abstract class Ecv3TileCacheBase<B extends string> {
 
   private async loadPackIndex(body: B, packId: number, signal: AbortSignal) {
     const state = this.bodies[body]
+    const startedMs = performance.now()
     try {
       const handle = toPackHandle(this.packUrl(body, packId))
       const loaded = await loadEcv3PackIndex(handle, packId, signal)
       if (!loaded || signal.aborted || this.destroyed) {
         state.loadingPacks.delete(packId)
-        if (!signal.aborted && !this.destroyed) state.failedPacks.add(packId)
+        if (!signal.aborted && !this.destroyed) {
+          state.failedPacks.add(packId)
+          recordEcv3PackIndex(false, performance.now() - startedMs)
+        }
         return
       }
       state.packs[packId] = loaded.pack
@@ -261,11 +297,18 @@ export abstract class Ecv3TileCacheBase<B extends string> {
       }
       if (!state.indexed && state.index.size > 0) state.indexed = true
       state.indexRevision++
+      this.retryStep = 0
+      recordEcv3PackIndex(true, performance.now() - startedMs)
       if (state.index.size > 0) this.notifyTileReady()
     } catch (error) {
       state.loadingPacks.delete(packId)
-      if (!signal.aborted && !this.destroyed && error instanceof Error && error.message.includes('(404)')) {
-        state.failedPacks.add(packId)
+      if (!signal.aborted && !this.destroyed) {
+        recordEcv3PackIndex(false, performance.now() - startedMs)
+        if (error instanceof Error && error.message.includes('(404)')) {
+          state.failedPacks.add(packId)
+        } else {
+          this.scheduleFailureRetry()
+        }
       }
     }
   }
@@ -282,6 +325,9 @@ export abstract class Ecv3TileCacheBase<B extends string> {
   }
 
   private replaceViewQueue(demand: Set<string>, queue: Ecv3TileJob<B>[]) {
+    if (demand.size !== this.activeDemand.size || Array.from(demand).some(key => !this.activeDemand.has(key))) {
+      this.retryStep = 0
+    }
     this.activeDemand = demand
     this.pruneStaleReadyUploads()
     if (queue.length === 0) {
@@ -296,7 +342,7 @@ export abstract class Ecv3TileCacheBase<B extends string> {
     for (
       let i = 0;
       i < this.pendingQueue.length &&
-      this.activeDecodes < MAX_CONCURRENT_ECV3_DECODES &&
+      (this.activeDecodes < MAX_CONCURRENT_ECV3_DECODES || this.activeNetworkJobs < MAX_CONCURRENT_NETWORK_JOBS) &&
       this.readyUploads.length < MAX_READY_UPLOADS &&
       !this.destroyed;
     ) {
@@ -318,14 +364,18 @@ export abstract class Ecv3TileCacheBase<B extends string> {
         continue
       }
       const isRamHit = this.chunkCache.hasSlice(`${job.body}:${entry.packId}`, entry.offset, entry.length)
+      if (isRamHit && this.activeDecodes >= MAX_CONCURRENT_ECV3_DECODES) {
+        i++
+        continue
+      }
       if (!isRamHit && this.activeNetworkJobs >= MAX_CONCURRENT_NETWORK_JOBS) {
         i++
         continue
       }
       this.pendingQueue.splice(i, 1)
       state.inFlight.add(job.key)
-      this.activeDecodes++
-      if (!isRamHit) this.activeNetworkJobs++
+      if (isRamHit) this.activeDecodes++
+      else this.activeNetworkJobs++
       void this.decodeAndUpload(job, entry, pack, !isRamHit)
     }
   }
@@ -336,12 +386,15 @@ export abstract class Ecv3TileCacheBase<B extends string> {
     let tile: DecodedTile | null = null
     let transferredToUpload = false
     let networkSlotHeld = holdsNetworkSlot
+    let decodeSlotHeld = !holdsNetworkSlot
     const releaseNetworkSlot = () => {
       if (!networkSlotHeld) return
       networkSlotHeld = false
       this.activeNetworkJobs--
       this.pumpQueue()
     }
+    const startedMs = performance.now()
+    const ramHit = !holdsNetworkSlot
     try {
       const tpl = pack.templates.get(entry.tplId)
       if (!tpl) return
@@ -353,28 +406,44 @@ export abstract class Ecv3TileCacheBase<B extends string> {
         signal,
         job.priority,
       )
+      const netDoneMs = performance.now()
+      const netMs = netDoneMs - startedMs
       releaseNetworkSlot()
       const isStale = () => signal.aborted || !this.wantsTile(job)
-      if (isStale()) return
+      if (isStale()) {
+        recordEcv3TileResult({ outcome: 'aborted', ramHit, netMs, decodeMs: 0 })
+        return
+      }
+      if (!decodeSlotHeld) {
+        decodeSlotHeld = true
+        this.activeDecodes++
+      }
       const request = { signal, priority: job.priority, isStale }
       tile =
         job.kind === 0
           ? await this.decodeAlbedo(tpl, obuBytes, request)
           : await this.decodeHeight(tpl, obuBytes, request)
-      if (!tile || isStale()) return
+      const decodeMs = performance.now() - netDoneMs
+      if (!tile || isStale()) {
+        recordEcv3TileResult({ outcome: isStale() ? 'aborted' : 'err', ramHit, netMs, decodeMs })
+        return
+      }
       this.readyUploads.push({ job, entry, tile })
       transferredToUpload = true
+      this.retryStep = 0
+      recordEcv3TileResult({ outcome: 'ok', ramHit, netMs, decodeMs })
       this.workScheduler.requestDrain()
     } catch {
-      // Transient aborts/decode errors degrade gracefully to coarser levels or base textures.
+      const elapsedMs = performance.now() - startedMs
+      const stillWanted = !signal.aborted && this.wantsTile(job)
+      recordEcv3TileResult({ outcome: stillWanted ? 'err' : 'aborted', ramHit, netMs: elapsedMs, decodeMs: 0 })
+      // Transient fetch/decode errors degrade to coarser ancestors and auto-retry while stationary.
+      if (stillWanted) this.scheduleFailureRetry()
     } finally {
       if (tile && !transferredToUpload) closeTile(tile)
-      if (networkSlotHeld) {
-        networkSlotHeld = false
-        this.activeNetworkJobs--
-      }
+      if (networkSlotHeld) this.activeNetworkJobs--
+      if (decodeSlotHeld) this.activeDecodes--
       if (!transferredToUpload) state.inFlight.delete(job.key)
-      this.activeDecodes--
       this.pumpQueue()
     }
   }
@@ -546,6 +615,7 @@ export abstract class Ecv3TileCacheBase<B extends string> {
   destroy() {
     if (this.destroyed) return
     this.destroyed = true
+    this.clearFailureRetry()
     this.unregisterWork()
     this.scheduler.cancelTimers()
     this.clearReadyUploads()

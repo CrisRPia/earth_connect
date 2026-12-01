@@ -6,7 +6,7 @@ const maxCacheableChunkBytes = 4 * 1024 * 1024
 const readMethods = 'GET, HEAD, OPTIONS'
 const cors = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Expose-Headers': 'ETag, Content-Range, Content-Length, Accept-Ranges',
+  'Access-Control-Expose-Headers': 'ETag, Content-Range, Content-Length, Accept-Ranges, Cache-Status',
 }
 
 function parseByteRange(header) {
