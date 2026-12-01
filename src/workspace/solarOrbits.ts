@@ -65,10 +65,10 @@ export class SolarOrbits {
     for (const texture of current?.textures ?? []) texture.destroy()
     const createMask = (batch: number) =>
       this.device.createTexture({
-        label: `Orbit coverage batch ${batch} 4x MSAA`,
+        label: `Orbit coverage batch ${batch}`,
         size: [width, height],
         format: 'rgba8unorm',
-        sampleCount: 4,
+        sampleCount: 1,
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
       })
     const textures = [createMask(0), createMask(1)] as const

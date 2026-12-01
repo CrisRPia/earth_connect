@@ -162,17 +162,17 @@ function registerPlanetAnnotations(
       vertex: { module: annMod, entryPoint: 'vertexMain', buffers: vertexBuffers },
       fragment: { module: annMod, entryPoint: 'fragmentMain', targets: [{ format: 'rgba16float' }] },
       primitive: { topology: 'triangle-list', cullMode: 'back' },
-      multisample: { count: 4 },
+      multisample: { count: 1 },
       depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
     }
   })
   const annotationSmallDeferred = compileQueue.register(64, () => ({
-    label: 'Planetary DEM small per-sample annotations',
+    label: 'Planetary DEM small annotations',
     layout: smallAnnotationPipelineLayout,
     vertex: { module, entryPoint: 'smallVertex' },
     fragment: { module, entryPoint: 'smallAnnotationFragment', targets: [{ format: 'rgba16float' }] },
     primitive: { topology: 'triangle-list', cullMode: 'none' },
-    multisample: { count: 4 },
+    multisample: { count: 1 },
     depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
   }))
   return {

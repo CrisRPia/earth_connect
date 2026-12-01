@@ -118,8 +118,8 @@ fn computeSurfaceVertex(input: EarthPatchIn) -> SurfaceVertex {
 
 struct AnnotationVertex {
   @builtin(position) position: vec4f,
-  @location(0) @interpolate(perspective, sample) uv: vec2f,
-  @location(1) @interpolate(perspective, sample) geodetic: vec3f,
+  @location(0) uv: vec2f,
+  @location(1) geodetic: vec3f,
 }
 
 @vertex fn annotationVertex(input: EarthPatchIn) -> AnnotationVertex {
@@ -1142,16 +1142,12 @@ fn evalEarthRay(destPos: vec2f) -> EarthRayHit {
 struct SmallAnnotationOut {
   @location(0) uv: vec4f,
   @builtin(frag_depth) depth: f32,
-  @builtin(sample_mask) mask: u32,
 }
 
-@fragment fn smallAnnotationFragment(
-  input: SmallSurfaceVertex,
-  @builtin(sample_index) sampleIdx: u32,
-) -> SmallAnnotationOut {
+@fragment fn smallAnnotationFragment(input: SmallSurfaceVertex) -> SmallAnnotationOut {
   let h0 = evalEarthRay(input.position.xy);
   if (!h0.hit) { discard; }
   var clip = u.camera * vec4f(h0.worldPos, 1.);
   if (u.nativeDepth < .5) { clip.z = (clip.z + clip.w) * .5; }
-  return SmallAnnotationOut(vec4f(packSplit16(h0.uv.x), packSplit16(h0.uv.y)), clip.z / clip.w, 1u << sampleIdx);
+  return SmallAnnotationOut(vec4f(packSplit16(h0.uv.x), packSplit16(h0.uv.y)), clip.z / clip.w);
 }

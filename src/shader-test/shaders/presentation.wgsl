@@ -1,8 +1,8 @@
 @group(0) @binding(0) var<uniform> p: PostUniforms;
 @group(0) @binding(1) var source: texture_2d<f32>;
 @group(0) @binding(2) var linearSampler: sampler;
-@group(0) @binding(3) var geography: texture_multisampled_2d<f32>;
-@group(0) @binding(4) var sceneMsaa: texture_multisampled_2d<f32>;
+@group(0) @binding(3) var geography: texture_2d<f32>;
+@group(0) @binding(4) var sceneLinear: texture_2d<f32>;
 @group(0) @binding(5) var bloomTex: texture_2d<f32>;
 
 fn sampleLuma(uv: vec2f) -> f32 {
@@ -59,8 +59,8 @@ fn evalSampleReticle(
   return vec4f(c * s.a, s.a);
 }
 
-fn loadLinearSample(samplePx: vec2i, k: i32, geo: DecodedGeo, bakedSel: bool, hdr: bool) -> vec4f {
-  var s = textureLoad(sceneMsaa, samplePx, k);
+fn loadLinearSample(samplePx: vec2i, geo: DecodedGeo, bakedSel: bool, hdr: bool) -> vec4f {
+  var s = textureLoad(sceneLinear, samplePx, 0);
   if (bakedSel) {
     s = evalWorldMarkerSample(s, geo, p.selEarth, p.selMoon, p.selMars, p.earthMorph, p.exposure, p.pixelRatio, hdr);
   }
@@ -80,7 +80,7 @@ fn finishLinear(s: vec4f, uv: vec2f) -> vec3f {
   let hasSel = !bakedSel && (p.selEarth.opacity > .005 || p.selMoon.opacity > .005 || p.selMars.opacity > .005);
   let hasHover = p.hover.opacity > .5;
   if (!hasSel && !hasHover) { return scene; }
-  // Hover reticles have a hard 16 CSS px tangent-space cutoff; skip all 4x MSAA geography loads
+  // Hover reticles have a hard 16 CSS px tangent-space cutoff; skip geography loads
   // outside a generous 36 CSS px screen-space radius around the cursor when no unbaked selection exists.
   if (!hasSel && p.hasHoverScreen > .5 && length(input.position.xy - p.hoverScreenPx) > 36. * max(p.pixelRatio, 1.)) {
     return scene;
@@ -94,49 +94,31 @@ fn finishLinear(s: vec4f, uv: vec2f) -> vec3f {
     clamp(pixel, vec2i(0), geoSize - vec2i(1)),
     sameRes,
   );
-  let g0 = decodeGeo(textureLoad(geography, samplePx, 0));
-  let g1 = decodeGeo(textureLoad(geography, samplePx, 1));
-  let g2 = decodeGeo(textureLoad(geography, samplePx, 2));
-  let g3 = decodeGeo(textureLoad(geography, samplePx, 3));
-  if (!g0.valid && !g1.valid && !g2.valid && !g3.valid) { return scene; }
+  let geo = decodeGeo(textureLoad(geography, samplePx, 0));
+  if (!geo.valid) { return scene; }
   let hoverBody = i32(round(p.hoverBody));
-  if (!sampleNearReticle(g0, hasSel, hasHover, hoverBody)
-    && !sampleNearReticle(g1, hasSel, hasHover, hoverBody)
-    && !sampleNearReticle(g2, hasSel, hasHover, hoverBody)
-    && !sampleNearReticle(g3, hasSel, hasHover, hoverBody)) { return scene; }
+  if (!sampleNearReticle(geo, hasSel, hasHover, hoverBody)) { return scene; }
   let aa = clamp(.65 / max(p.pixelRatio, 1.), .15, .75);
   let displayOnlyHover = p.displayOnlyHover > .5;
   if (displayOnlyHover) {
     let base = scene.rgb / max(scene.a, .0001);
     let bg = localLuma(input.uv);
     let sBase = vec4f(base, 1.);
-    let h0 = evalSampleReticle(sBase, bg, g0, hasSel, hasHover, hoverBody, aa, false);
-    let h1 = evalSampleReticle(sBase, bg, g1, hasSel, hasHover, hoverBody, aa, false);
-    let h2 = evalSampleReticle(sBase, bg, g2, hasSel, hasHover, hoverBody, aa, false);
-    let h3 = evalSampleReticle(sBase, bg, g3, hasSel, hasHover, hoverBody, aa, false);
-    if (all(h0 == sBase) && all(h1 == sBase) && all(h2 == sBase) && all(h3 == sBase)) { return scene; }
-    let outCol = (h0.rgb + h1.rgb + h2.rgb + h3.rgb) * .25;
-    return vec4f(outCol * scene.a, scene.a);
+    let h = evalSampleReticle(sBase, bg, geo, hasSel, hasHover, hoverBody, aa, false);
+    if (all(h == sBase)) { return scene; }
+    return vec4f(h.rgb * scene.a, scene.a);
   }
   let hdr = p.hdr > .5;
-  let l0 = loadLinearSample(samplePx, 0, g0, bakedSel, hdr);
-  let l1 = loadLinearSample(samplePx, 1, g1, bakedSel, hdr);
-  let l2 = loadLinearSample(samplePx, 2, g2, bakedSel, hdr);
-  let l3 = loadLinearSample(samplePx, 3, g3, bakedSel, hdr);
-  let plainAvg = (l0 + l1 + l2 + l3) * .25;
-  if (plainAvg.a <= .0001) { return scene; }
+  let plain = loadLinearSample(samplePx, geo, bakedSel, hdr);
+  if (plain.a <= .0001) { return scene; }
   let bg = localLuma(input.uv);
-  let h0 = evalSampleReticle(l0, bg, g0, hasSel, hasHover, hoverBody, aa, hdr);
-  let h1 = evalSampleReticle(l1, bg, g1, hasSel, hasHover, hoverBody, aa, hdr);
-  let h2 = evalSampleReticle(l2, bg, g2, hasSel, hasHover, hoverBody, aa, hdr);
-  let h3 = evalSampleReticle(l3, bg, g3, hasSel, hasHover, hoverBody, aa, hdr);
-  if (all(h0 == l0) && all(h1 == l1) && all(h2 == l2) && all(h3 == l3)) { return scene; }
-  let hoverAvg = (h0 + h1 + h2 + h3) * .25;
-  let hoverCol = finishLinear(hoverAvg, input.uv);
+  let hovered = evalSampleReticle(plain, bg, geo, hasSel, hasHover, hoverBody, aa, hdr);
+  if (all(hovered == plain)) { return scene; }
+  let hoverCol = finishLinear(hovered, input.uv);
   let direct = !isMotion && p.hasOrbits < .5 && sameRes;
   if (direct) { return vec4f(hoverCol * scene.a, scene.a); }
   let base = scene.rgb / max(scene.a, .0001);
-  let plainCol = finishLinear(plainAvg, input.uv);
+  let plainCol = finishLinear(plain, input.uv);
   let outCol = clamp(base + (hoverCol - plainCol), vec3f(0.), vec3f(1.));
   return vec4f(outCol * scene.a, scene.a);
 }

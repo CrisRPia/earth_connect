@@ -26,7 +26,6 @@ export type RenderBank = {
   annotationsValid: boolean
   annotationsUpdated: boolean
   bloomValid: boolean
-  hasMultisample: boolean
   needsStaticAtmosphere: boolean
   lastOrbitCoverage: OrbitCoverage | null
   bloom: [TextureTarget, TextureTarget]
@@ -60,9 +59,9 @@ type LoupeTargets = {
 }
 
 export class PostTargets {
-  readonly emptyOrbitMsaa: TextureTarget
+  readonly emptyOrbit: TextureTarget
   private emptyOrbitColors?: GPUBuffer
-  private readonly emptyGeographyMsaa: TextureTarget
+  private readonly emptyGeography: TextureTarget
   private readonly sampler: GPUSampler
   private ready: ReadyTargets | null = null
   loupe?: LoupeTargets
@@ -74,8 +73,8 @@ export class PostTargets {
     private readonly uniforms: PostUniforms,
   ) {
     this.sampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear' })
-    this.emptyOrbitMsaa = this.placeholder('Unused 4x MSAA orbit coverage', 'rgba8unorm', 4)
-    this.emptyGeographyMsaa = this.placeholder('Unused 4x MSAA geography binding', 'rgba16float', 4)
+    this.emptyOrbit = this.placeholder('Unused orbit coverage', 'rgba8unorm', 1)
+    this.emptyGeography = this.placeholder('Unused geography binding', 'rgba16float', 1)
   }
 
   orbitEntries(orbits: OrbitCoverage | null): GPUBindGroupEntry[] {
@@ -85,7 +84,7 @@ export class PostTargets {
         'Unused orbit colors',
         ORBIT_BATCH_LAYOUT.byteSize,
       ))
-      const empty = { view: this.emptyOrbitMsaa.view, colors }
+      const empty = { view: this.emptyOrbit.view, colors }
       orbits = [empty, empty]
     }
     return [
@@ -181,9 +180,9 @@ export class PostTargets {
     pipelines: PostPipelines,
   ): RenderBank {
     const scene = this.target(`${label} HDR scene`, width, height)
-    const multisample = this.target(`${label} 4x MSAA HDR scene`, width, height, 'rgba16float', 4, true)
+    const multisample = this.target(`${label} 4x MSAA HDR scene`, width, height, 'rgba16float', 4, false)
     const depth = this.target(`${label} 4x MSAA surface depth`, width, height, this.depthFormat, 4, this.reverseDepth)
-    const geographyView = this.emptyGeographyMsaa.view
+    const geographyView = this.emptyGeography.view
     const scale = Math.min(0.5, 1024 / Math.max(width, height))
     const bloomWidth = Math.max(1, Math.ceil(width * scale))
     const bloomHeight = Math.max(1, Math.ceil(height * scale))
@@ -201,13 +200,12 @@ export class PostTargets {
       annotationsValid: false,
       annotationsUpdated: false,
       bloomValid: false,
-      hasMultisample: false,
       needsStaticAtmosphere: false,
       lastOrbitCoverage: null,
       bloom: [bloom0, bloom1],
       bloomBlurGroups: [this.bloomBinding(pipelines, bloom0.view, 1), this.bloomBinding(pipelines, bloom1.view, 2)],
       baseSource: this.sceneBindings(pipelines, scene.view, bloom0.view),
-      presentationGroup: this.presentationBinding(pipelines, displayView, geographyView, multisample.view, bloom0.view),
+      presentationGroup: this.presentationBinding(pipelines, displayView, geographyView, scene.view, bloom0.view),
     }
   }
 
@@ -246,7 +244,7 @@ export class PostTargets {
     pipelines: PostPipelines,
     displayView: GPUTextureView,
     geographyView: GPUTextureView,
-    multisampleView: GPUTextureView,
+    sceneView: GPUTextureView,
     bloomView: GPUTextureView,
   ) {
     return this.device.createBindGroup({
@@ -256,7 +254,7 @@ export class PostTargets {
         { binding: 1, resource: displayView },
         { binding: 2, resource: this.sampler },
         { binding: 3, resource: geographyView },
-        { binding: 4, resource: multisampleView },
+        { binding: 4, resource: sceneView },
         { binding: 5, resource: bloomView },
       ],
     })
@@ -265,13 +263,13 @@ export class PostTargets {
   ensureAnnotations(ready: ReadyTargets, bank: RenderBank) {
     if (bank.annotations) return bank.annotations
     const { label, width, height } = bank
-    const geography = this.target(`${label} 4x MSAA Geographic coordinates`, width, height, 'rgba16float', 4, true)
-    const depth = this.target(`${label} 4x MSAA Annotation depth`, width, height, this.depthFormat, 4, false)
+    const geography = this.target(`${label} Geographic coordinates`, width, height, 'rgba16float', 1, true)
+    const depth = this.target(`${label} Annotation depth`, width, height, this.depthFormat, 1, false)
     bank.presentationGroup = this.presentationBinding(
       ready.pipelines,
       ready.display.view,
       geography.view,
-      bank.multisample.view,
+      bank.scene.view,
       bank.bloom[0].view,
     )
     bank.geographyView = geography.view
@@ -347,7 +345,7 @@ export class PostTargets {
     this.loupe?.depth.texture.destroy()
     this.loupe = undefined
     this.emptyOrbitColors?.destroy()
-    this.emptyOrbitMsaa.texture.destroy()
-    this.emptyGeographyMsaa.texture.destroy()
+    this.emptyOrbit.texture.destroy()
+    this.emptyGeography.texture.destroy()
   }
 }

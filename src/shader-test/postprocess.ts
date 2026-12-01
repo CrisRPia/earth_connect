@@ -37,9 +37,7 @@ export type PrepareOrbits = (
 ) => OrbitCoverage | null
 export type PostMotionAtmospheres = (
   encoder: GPUCommandEncoder,
-  multisampleView: GPUTextureView,
-  sceneView: GPUTextureView,
-  motionView: GPUTextureView | null,
+  targetView: GPUTextureView,
   depthView: GPUTextureView,
 ) => void
 export type PostSceneEffect = (
@@ -121,6 +119,7 @@ export class PostProcess {
   private pipelines?: PostPipelines
   private displayValid = false
   private displayedMotion = false
+  private displayedStaticResolve = false
   private bakedStaticMarkers = false
   private cursorGroup?: GPUBindGroup
 
@@ -132,7 +131,7 @@ export class PostProcess {
   ) {
     this.uniforms = new PostUniforms(device)
     this.targets = new PostTargets(device, format, reverseDepth, this.uniforms)
-    this.passes = new PostPasses(this.targets.emptyOrbitMsaa.view, reverseDepth)
+    this.passes = new PostPasses(this.targets.emptyOrbit.view, reverseDepth)
   }
 
   async initialize() {
@@ -219,7 +218,6 @@ export class PostProcess {
    */
   beginHeroDirect(encoder: GPUCommandEncoder, hdr: boolean) {
     const { high: bank } = this.targets.requireReady()
-    bank.hasMultisample = false
     bank.backdropValid = false
     bank.needsStaticAtmosphere = false
     const { color, depth } = this.passes
@@ -242,7 +240,6 @@ export class PostProcess {
   beginHeroBackdrop(encoder: GPUCommandEncoder, hdr: boolean) {
     const { high: bank, pipelines } = this.targets.requireReady()
     const backdrop = this.targets.ensureBackdrop(bank, pipelines.backdropBlit)
-    bank.hasMultisample = false
     bank.backdropValid = Boolean(backdrop)
     bank.needsStaticAtmosphere = false
     const { color, depth } = this.passes
@@ -264,7 +261,6 @@ export class PostProcess {
    */
   beginHeroOverlay(encoder: GPUCommandEncoder, fromCache: boolean) {
     const { high: bank, pipelines } = this.targets.requireReady()
-    bank.hasMultisample = false
     const { color, depth } = this.passes
     color.view = bank.multisample.view
     color.resolveTarget = bank.scene.view
@@ -292,15 +288,13 @@ export class PostProcess {
     const firstTile = !tile || tile.index === 0
     const lastTile = !tile || tile.index === tile.count - 1
     const loadOp = firstTile ? 'clear' : 'load'
-    const keepDepth = storeDepth || !lastTile || this.reverseDepth
-    // Presentation reads sceneMsaa for selected and hovered reticles on later overlay-only frames.
-    bank.hasMultisample = true
+    const keepDepth = storeDepth || !lastTile
     const { color, depth } = this.passes
     color.view = bank.multisample.view
     color.resolveTarget = lastTile ? bank.scene.view : undefined
     color.clearValue = this.transparent ? transparentClear : hdr ? hdrClear : sdrClear
     color.loadOp = loadOp
-    color.storeOp = 'store'
+    color.storeOp = lastTile ? 'discard' : 'store'
     depth.view = bank.depth.view
     depth.depthLoadOp = loadOp
     depth.depthStoreOp = keepDepth ? 'store' : 'discard'
@@ -341,12 +335,11 @@ export class PostProcess {
     const bankSwitched = bank !== ready.active
     ready.active = bank
     const resolved = this.resolveScene(encoder, ready, p, redrawSurface, rebuildDisplay)
-    const motionSource = resolved === 'static' ? null : resolved
-    const motion = motionSource !== null
+    const motion = resolved.motion
     const postScene = redrawSurface ? this.encodePostScene(encoder, ready, p) : null
-    const source = motionSource ?? postScene ?? bank.baseSource
+    const source = resolved.source ?? postScene ?? bank.baseSource
     const motionChanged = motion !== this.displayedMotion
-    const sceneUpdated = redrawSurface || resolved === 'static'
+    const sceneUpdated = redrawSurface || resolved.updated
     if (sceneUpdated || motionChanged) bank.bloomValid = false
     const rebuildBloom = p.hdr && p.glow > 0 && !bank.bloomValid
     if (rebuildBloom) this.encodeBloom(encoder, ready, p.ratio, source)
@@ -406,16 +399,16 @@ export class PostProcess {
     p: Presentation,
     redrawSurface: boolean,
     rebuildDisplay: boolean,
-  ): SceneBindings | 'static' | null {
+  ): { source: SceneBindings | null; motion: boolean; updated: boolean } {
     const { active: bank, high, pipelines } = ready
     const motionInput = redrawSurface && pipelines.getMotion ? p.motion : undefined
     const activeOrbits = redrawSurface ? this.prepareOrbits(encoder, bank, p.prepareOrbits) : bank.lastOrbitCoverage
-    const canBakeStatic = Boolean(pipelines.getStaticResolve && bank.hasMultisample)
+    const canBakeStatic = Boolean(pipelines.getStaticResolve)
     const hasSelectedMarkers = packSelectedMarkers(this.selectedMarkerScratch, p.markers)
     const willBakeStaticMarkers = !motionInput && canBakeStatic && hasSelectedMarkers
-    const sceneNeedsStaticResolve =
-      !motionInput &&
-      canBakeStatic &&
+    const needsStaticTarget = !motionInput && canBakeStatic && (willBakeStaticMarkers || Boolean(activeOrbits))
+    const rebuildStatic =
+      needsStaticTarget &&
       this.needsStaticResolve(redrawSurface, rebuildDisplay, bank, activeOrbits, willBakeStaticMarkers)
     this.uniforms.writePresentation(
       p,
@@ -426,16 +419,17 @@ export class PostProcess {
     )
     const motion = motionInput ? this.encodeMotion(encoder, ready, motionInput, activeOrbits) : null
     const restoredAtmosphere = this.encodePostMotionAtmospheres(encoder, bank, p, redrawSurface, motion)
-    const staticResolved = this.resolveStaticMarkers(
-      encoder,
-      ready,
-      activeOrbits,
-      sceneNeedsStaticResolve,
-      willBakeStaticMarkers,
-      redrawSurface && !motion,
-    )
     bank.annotationsUpdated = false
-    return staticResolved || restoredAtmosphere ? 'static' : motion
+    if (motion) {
+      this.displayedStaticResolve = false
+      return { source: motion, motion: true, updated: true }
+    }
+    return this.resolveStaticTarget(encoder, ready, activeOrbits, {
+      needsTarget: needsStaticTarget,
+      needsRebuild: rebuildStatic || restoredAtmosphere,
+      willBakeMarkers: willBakeStaticMarkers,
+      restoredAtmosphere,
+    })
   }
 
   private encodePostMotionAtmospheres(
@@ -447,7 +441,7 @@ export class PostProcess {
   ) {
     if (redrawSurface) {
       if (motion && p.postMotionAtmospheres) {
-        p.postMotionAtmospheres(encoder, bank.multisample.view, bank.scene.view, motion.view, bank.depth.view)
+        p.postMotionAtmospheres(encoder, motion.view, bank.depth.view)
         bank.needsStaticAtmosphere = true
       } else {
         bank.needsStaticAtmosphere = false
@@ -455,32 +449,40 @@ export class PostProcess {
       return false
     }
     if (!motion && bank.needsStaticAtmosphere && p.postMotionAtmospheres) {
-      p.postMotionAtmospheres(encoder, bank.multisample.view, bank.scene.view, null, bank.depth.view)
+      p.postMotionAtmospheres(encoder, bank.scene.view, bank.depth.view)
       bank.needsStaticAtmosphere = false
       return true
     }
     return false
   }
 
-  private resolveStaticMarkers(
+  private resolveStaticTarget(
     encoder: GPUCommandEncoder,
     ready: ReadyTargets,
     orbits: OrbitCoverage | null,
-    needsResolve: boolean,
-    willBakeMarkers: boolean,
-    clearMarkers: boolean,
-  ) {
-    if (needsResolve) {
-      const resolved = this.encodeStaticResolve(encoder, ready, orbits)
-      this.bakedStaticMarkers = willBakeMarkers
-      this.lastStaticMarkers.set(this.selectedMarkerScratch)
-      return resolved
+    state: {
+      needsTarget: boolean
+      needsRebuild: boolean
+      willBakeMarkers: boolean
+      restoredAtmosphere: boolean
+    },
+  ): { source: SceneBindings | null; motion: boolean; updated: boolean } {
+    if (state.needsTarget) {
+      if (state.needsRebuild || !ready.active.motion) {
+        const target = this.encodeStaticResolve(encoder, ready, orbits)
+        this.bakedStaticMarkers = state.willBakeMarkers
+        this.lastStaticMarkers.set(this.selectedMarkerScratch)
+        this.displayedStaticResolve = Boolean(target)
+        return { source: target, motion: false, updated: Boolean(target) || state.restoredAtmosphere }
+      }
+      this.displayedStaticResolve = true
+      return { source: ready.active.motion, motion: false, updated: false }
     }
-    if (clearMarkers) {
-      this.bakedStaticMarkers = false
-      this.lastStaticMarkers.fill(0)
-    }
-    return false
+    const cleared = this.bakedStaticMarkers || this.displayedStaticResolve
+    this.bakedStaticMarkers = false
+    this.lastStaticMarkers.fill(0)
+    this.displayedStaticResolve = false
+    return { source: null, motion: false, updated: state.restoredAtmosphere || cleared }
   }
 
   private needsStaticResolve(
@@ -508,13 +510,13 @@ export class PostProcess {
     orbits: OrbitCoverage | null,
   ) {
     const pipeline = pipelines.getStaticResolve?.()
-    if (!pipeline) return false
+    if (!pipeline) return null
+    const target = this.targets.ensureMotion(pipelines, bank)
     if (!bank.staticResolveGroup || bank.staticResolveOrbits !== orbits) {
       bank.staticResolveGroup = this.device.createBindGroup({
         layout: pipeline.getBindGroupLayout(0),
         entries: [
-          { binding: 1, resource: bank.multisample.view },
-          { binding: 2, resource: bank.depth.view },
+          { binding: 1, resource: bank.scene.view },
           { binding: 3, resource: { buffer: this.uniforms.composite } },
           { binding: 4, resource: bank.geographyView },
           ...this.targets.orbitEntries(orbits),
@@ -522,12 +524,12 @@ export class PostProcess {
       })
       bank.staticResolveOrbits = orbits
     }
-    const pass = this.passes.beginFullscreen(encoder, 'Per-sample static marker and orbit resolve', bank.scene.view)
+    const pass = this.passes.beginFullscreen(encoder, 'Static marker and orbit resolve', target.view)
     pass.setPipeline(pipeline)
     pass.setBindGroup(0, bank.staticResolveGroup)
     pass.draw(3)
     pass.end()
-    return true
+    return target
   }
 
   private encodeMotion(
@@ -545,12 +547,11 @@ export class PostProcess {
         layout: pipeline.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: motionUniform } },
-          { binding: 1, resource: bank.multisample.view },
+          { binding: 1, resource: bank.scene.view },
           { binding: 2, resource: bank.depth.view },
           { binding: 3, resource: { buffer: this.uniforms.composite } },
           { binding: 4, resource: bank.geographyView },
           ...this.targets.orbitEntries(orbits),
-          { binding: 6, resource: bank.scene.view },
         ],
       })
       bank.motionOrbits = orbits
@@ -638,9 +639,10 @@ export class PostProcess {
   }
 
   private resetDisplay() {
-    this.passes.reset(this.targets.emptyOrbitMsaa.view)
+    this.passes.reset(this.targets.emptyOrbit.view)
     this.displayValid = false
     this.displayedMotion = false
+    this.displayedStaticResolve = false
     this.bakedStaticMarkers = false
     this.lastStaticMarkers.fill(0)
   }

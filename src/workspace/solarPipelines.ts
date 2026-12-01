@@ -149,7 +149,7 @@ function registerSolarAnnotationPipelines(
   })
   const bodyAnnotationDeferred = compileQueue.register(66, () => ({
     layout: bodyAnnotationPipelineLayout,
-    multisample: { count: 4 },
+    multisample: { count: 1 },
     label: 'Billboard body annotation occluders',
     vertex: { module: body, entryPoint: 'bodyVertex' },
     fragment: { module: body, entryPoint: 'bodyAnnotationFragment', targets: [color] },
@@ -194,7 +194,7 @@ function registerOrbitPipelines(device: GPUDevice, compileQueue: ReturnType<type
       const { orbit, layout } = getOrbitCoverageShared()
       return {
         layout,
-        multisample: { count: 4 },
+        multisample: { count: 1 },
         label: `Ephemeris orbit coverage ${i}`,
         vertex: {
           module: orbit,

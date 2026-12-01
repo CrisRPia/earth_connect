@@ -180,6 +180,7 @@ function surfacePipelineDescriptors(layout: GPUPipelineLayout, module: GPUShader
     targets: GPUColorTargetState[],
     vertexEntry: string,
     constants?: Record<string, number>,
+    sampleCount = 4,
   ): GPURenderPipelineDescriptor => ({
     label,
     layout,
@@ -211,13 +212,14 @@ function surfacePipelineDescriptors(layout: GPUPipelineLayout, module: GPUShader
       depthWriteEnabled: true,
       depthCompare: reverseDepth ? 'greater' : 'less',
     },
-    multisample: { count: 4 },
+    multisample: { count: sampleCount },
   })
   const smallPipeline = (
     label: string,
     entryPoint: string,
     targets: GPUColorTargetState[],
     constants?: Record<string, number>,
+    sampleCount = 4,
   ): GPURenderPipelineDescriptor => ({
     label,
     layout,
@@ -229,7 +231,7 @@ function surfacePipelineDescriptors(layout: GPUPipelineLayout, module: GPUShader
       depthWriteEnabled: true,
       depthCompare: reverseDepth ? 'greater' : 'less',
     },
-    multisample: { count: 4 },
+    multisample: { count: sampleCount },
   })
   return { pipeline, smallPipeline }
 }
@@ -272,7 +274,14 @@ async function compileSurfacePipelines(
     layout: bindLayout,
     surface,
     annotation: compileQueue.register(20, () =>
-      pipeline('Geographic annotations', 'annotationFragment', [{ format: 'rgba16float' }], 'annotationVertex'),
+      pipeline(
+        'Geographic annotations',
+        'annotationFragment',
+        [{ format: 'rgba16float' }],
+        'annotationVertex',
+        undefined,
+        1,
+      ),
     ),
     surfaceSmall: reverseDepth
       ? compileQueue.register(40, () =>
@@ -286,9 +295,13 @@ async function compileSurfacePipelines(
       : undefined,
     annotationSmall: reverseDepth
       ? compileQueue.register(60, () =>
-          smallPipeline('4x MSAA Earth small per-sample annotations', 'smallAnnotationFragment', [
-            { format: 'rgba16float' },
-          ]),
+          smallPipeline(
+            'Earth small annotations',
+            'smallAnnotationFragment',
+            [{ format: 'rgba16float' }],
+            undefined,
+            1,
+          ),
         )
       : undefined,
   }

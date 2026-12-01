@@ -70,9 +70,7 @@ export type SolarDrawArgs = {
 }
 
 export type SolarPostMotionAtmoArgs = {
-  multisampleView: GPUTextureView
-  sceneView: GPUTextureView
-  motionView: GPUTextureView | null
+  targetView: GPUTextureView
   depthView: GPUTextureView
   frame: SolarFrame
   renderEarth: boolean

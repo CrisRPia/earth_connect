@@ -17,46 +17,37 @@ struct OrbitVertex {
   return OrbitVertex(position, segA.xy, segA.z, segA.w, segB.xy, segB.z);
 }
 
-struct OrbitCovOut {
-  @location(0) cov: vec4f,
-  @builtin(sample_mask) mask: u32,
-}
-
-@fragment fn orbitCoverageFragment(
-  input: OrbitVertex,
-  @builtin(sample_index) sampleIdx: u32,
-) -> OrbitCovOut {
+@fragment fn orbitCoverageFragment(input: OrbitVertex) -> @location(0) vec4f {
   // Analytically clip each segment to its exact reverse-Z depth-visible sub-interval [t0, t1]
-  // against the per-sample scene depth, then evaluate capsule distance in pixel coordinates.
-  // Because 1/w (reverse-Z) is strictly affine in screen parameter t, this is exact under
-  // collinear subdivision and continuous at every distance scale.
+  // against all 4 MSAA scene depth samples and average into a 1x coverage mask.
   let basePx = floor(input.position.xy);
+  let pixel = vec2i(basePx);
   let destCenter = basePx + vec2f(.5);
-  let occ = textureLoad(sceneDepth, vec2i(basePx), i32(sampleIdx));
   let a = input.startPx;
   let b = input.endPx;
   let zA = input.startDepth;
   let zB = input.endDepth;
-  let visA = zA > occ;
-  let visB = zB > occ;
-  if (!visA && !visB) { discard; }
-  var t0 = 0.;
-  var t1 = 1.;
-  if (visA != visB) {
-    let dz = zB - zA;
-    let tCut = select(select(1., 0., visA), clamp((occ - zA) / dz, 0., 1.), abs(dz) > 0.);
-    if (visA) { t1 = tCut; } else { t0 = tCut; }
-  }
+  let dz = zB - zA;
   let ab = b - a;
   let abLenSq = dot(ab, ab);
-  var dist: f32;
-  if (abLenSq <= 1e-12) {
-    dist = length(destCenter - (a + b) * .5);
-  } else {
-    let t = clamp(dot(destCenter - a, ab) / abLenSq, t0, t1);
-    dist = length(destCenter - (a + ab * t));
+  let tUnclamped = select(0., dot(destCenter - a, ab) / abLenSq, abLenSq > 1e-12);
+  let midDist = length(destCenter - (a + b) * .5);
+  var covSum = 0.;
+  for (var s = 0; s < 4; s++) {
+    let occ = textureLoad(sceneDepth, pixel, s);
+    let visA = zA > occ;
+    let visB = zB > occ;
+    if (!visA && !visB) { continue; }
+    var t0 = 0.;
+    var t1 = 1.;
+    if (visA != visB) {
+      let tCut = select(select(1., 0., visA), clamp((occ - zA) / dz, 0., 1.), abs(dz) > 0.);
+      if (visA) { t1 = tCut; } else { t0 = tCut; }
+    }
+    let dist = select(length(destCenter - (a + ab * clamp(tUnclamped, t0, t1))), midDist, abLenSq <= 1e-12);
+    covSum += clamp(input.halfWidthPx + .5 - dist, 0., 1.);
   }
-  let cov = clamp(input.halfWidthPx + .5 - dist, 0., 1.);
+  let cov = covSum * .25;
   if (cov <= .002) { discard; }
-  return OrbitCovOut(vec4f(cov), 1u << sampleIdx);
+  return vec4f(cov);
 }

@@ -166,18 +166,7 @@ export class SolarAtmosphere {
     terrain: PlanetTerrainRenderer | undefined,
     args: SolarPostMotionAtmoArgs,
   ) {
-    const {
-      multisampleView,
-      sceneView,
-      motionView,
-      depthView,
-      frame,
-      renderEarth,
-      earthMorph,
-      clientHeight,
-      earthSmall,
-      marsSmall,
-    } = args
+    const { targetView, depthView, frame, renderEarth, earthMorph, clientHeight, earthSmall, marsSmall } = args
     const showEarth =
       renderEarth && earthMorph > 0.001 && this.prepareEarth(bodies, frame, earthMorph, clientHeight, earthSmall)
     const showMars =
@@ -186,31 +175,17 @@ export class SolarAtmosphere {
       this.prepareMars(bodies, frame, clientHeight, marsSmall)
     if (!showEarth && !showMars) return
 
-    if (motionView) {
-      // Motion frames present the motion-filtered HDR target; skip the 4x MSAA scene round-trip
-      // and only composite depth-tested atmospheres onto motionView. PostProcess restores the
-      // static MSAA/scene atmosphere once on the first stationary follow-up frame.
-      const pipeline = this.pipelines.getEarthAtmoMotionPipeline()
-      const { earth, mars } = this.getMotionGroups(depthView, pipeline)
-      const motionPass = encoder.beginRenderPass({
-        label: 'Earth/Mars atmospheres post-motion',
-        colorAttachments: [{ view: motionView, loadOp: 'load', storeOp: 'store' }],
-      })
-      motionPass.setPipeline(pipeline)
-      this.drawVisible(motionPass, earth, mars, showEarth, showMars)
-      motionPass.end()
-      return
-    }
-
-    // Static frames (or first stationary follow-up after motion): update 4x MSAA + resolved HDR scene.
-    const msaaPass = encoder.beginRenderPass({
-      label: 'Earth/Mars atmospheres to 4x MSAA scene',
-      colorAttachments: [{ view: multisampleView, resolveTarget: sceneView, loadOp: 'load', storeOp: 'store' }],
-      depthStencilAttachment: { view: depthView, depthReadOnly: true },
+    // Composite exact 4-sample depth-tested atmospheres onto the 1x HDR target (motionView
+    // during drag, or resolved sceneView once on the first stationary follow-up frame).
+    const pipeline = this.pipelines.getEarthAtmoMotionPipeline()
+    const { earth, mars } = this.getMotionGroups(depthView, pipeline)
+    const pass = encoder.beginRenderPass({
+      label: 'Earth/Mars atmospheres post-motion',
+      colorAttachments: [{ view: targetView, loadOp: 'load', storeOp: 'store' }],
     })
-    msaaPass.setPipeline(this.pipelines.earthAtmoPipeline)
-    this.drawVisible(msaaPass, this.earth.group, this.mars.group, showEarth, showMars)
-    msaaPass.end()
+    pass.setPipeline(pipeline)
+    this.drawVisible(pass, earth, mars, showEarth, showMars)
+    pass.end()
   }
 
   private drawVisible(

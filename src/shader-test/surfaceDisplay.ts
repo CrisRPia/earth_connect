@@ -54,21 +54,13 @@ export class SurfaceDisplay {
       : null
   }
 
-  private readonly postMotionAtmospheres: PostMotionAtmospheres = (
-    encoder,
-    multisampleView,
-    sceneView,
-    motionView,
-    depthView,
-  ) => {
+  private readonly postMotionAtmospheres: PostMotionAtmospheres = (encoder, targetView, depthView) => {
     const frame = this.presenting
     if (!frame) return
     const { solar, sceneFrame } = frame.view
     if (!solar || !sceneFrame) return
     const args = (this.atmosphereArgs ??= {
-      multisampleView,
-      sceneView,
-      motionView,
+      targetView,
       depthView,
       frame: sceneFrame,
       renderEarth: false,
@@ -77,9 +69,7 @@ export class SurfaceDisplay {
       earthSmall: false,
       marsSmall: false,
     })
-    args.multisampleView = multisampleView
-    args.sceneView = sceneView
-    args.motionView = motionView
+    args.targetView = targetView
     args.depthView = depthView
     args.frame = sceneFrame
     args.renderEarth = frame.renderEarth

@@ -108,10 +108,9 @@ struct Pixel {
 struct BodyAnnotation {
   @location(0) geo: vec4f,
   @builtin(frag_depth) depth: f32,
-  @builtin(sample_mask) mask: u32,
 }
 
-@fragment fn bodyAnnotationFragment(input: Quad, @builtin(sample_index) sampleIdx: u32) -> BodyAnnotation {
-  let hit = evalBodyRay(input, sampleIdx);
-  return BodyAnnotation(vec4f(0., 0., -1., 0.), hit.depth, hit.mask);
+@fragment fn bodyAnnotationFragment(input: Quad) -> BodyAnnotation {
+  let hit = evalBodyRay(input, 0u);
+  return BodyAnnotation(vec4f(0., 0., -1., 0.), hit.depth);
 }

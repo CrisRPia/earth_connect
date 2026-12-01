@@ -549,13 +549,9 @@ fn computeSmallHeightDiff(
 struct SmallAnnotationOut {
   @location(0) geo: vec4f,
   @builtin(frag_depth) depth: f32,
-  @builtin(sample_mask) mask: u32,
 }
 
-@fragment fn smallAnnotationFragment(
-  input: SmallVertex,
-  @builtin(sample_index) sampleIdx: u32,
-) -> SmallAnnotationOut {
+@fragment fn smallAnnotationFragment(input: SmallVertex) -> SmallAnnotationOut {
   let rSurf = u.radiusMeters * .001;
   let h0 = evalPlanetRay(input.position.xy, rSurf);
   if (!h0.hit) { discard; }
@@ -564,6 +560,5 @@ struct SmallAnnotationOut {
   return SmallAnnotationOut(
     vec4f(packSplit16(h0.uv.x + bodyOffset), packSplit16(1. - h0.uv.y)),
     clip.z / clip.w,
-    1u << sampleIdx,
   );
 }

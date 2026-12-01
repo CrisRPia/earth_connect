@@ -12,7 +12,7 @@ struct AnnotationView {
 
 struct Vertex {
   @builtin(position) position: vec4f,
-  @location(0) @interpolate(perspective, sample) local: vec3f,
+  @location(0) local: vec3f,
 }
 
 @vertex fn vertexMain(input: CubePatchIn) -> Vertex {
