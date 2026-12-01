@@ -85,6 +85,7 @@ function useBridgeHero({
   const stateRef = useRef<BridgeHeroState>({
     renderer: null,
     ctaOverlay: null,
+    cueHovered: false,
     scrollProgress: 0,
     exitProgress: 0,
     scrollPaused: false,
@@ -179,7 +180,7 @@ function ExploreLink({
       ref={stageRef}
       className={`bridge-hero-cta bridge-hero-cta--${placement}`}
       href="/find"
-      aria-label="Explore workspace"
+      aria-label="Open workspace"
       aria-busy={opening || undefined}
       aria-disabled={opening || undefined}
       onPointerEnter={() => updateInteraction('hover', true)}
@@ -201,7 +202,7 @@ function ExploreLink({
         onOpenWorkspace()
       }}
     >
-      <span className="bridge-hero-cta-a11y">Explore</span>
+      <span className="bridge-hero-cta-a11y">Open Workspace</span>
     </a>
   )
 }
@@ -212,7 +213,7 @@ function ScrollCue({
   label,
   destination,
   duration,
-  hero: { scrollerRef, cancelScrollAnimRef },
+  hero: { scrollerRef, cancelScrollAnimRef, stateRef },
 }: {
   placement: Placement
   buttonRef: RefObject<HTMLButtonElement | null>
@@ -221,28 +222,25 @@ function ScrollCue({
   duration: number
   hero: HeroControls['hero']
 }) {
+  const setCueHover = (hovered: boolean) => {
+    stateRef.current.cueHovered = hovered
+    stateRef.current.renderer?.invalidateHeroFrame()
+  }
+
   return (
     <button
       ref={buttonRef}
       type="button"
       className={`bridge-hero-scroll-cue bridge-hero-scroll-cue--${placement}`}
       aria-label={label}
+      onPointerEnter={() => setCueHover(true)}
+      onPointerLeave={() => setCueHover(false)}
       onClick={() => {
+        setCueHover(false)
         const top = destination()
         if (top !== undefined) smoothScrollTo(scrollerRef.current, cancelScrollAnimRef, top, duration)
       }}
-    >
-      <svg viewBox="0 0 28 14" width="28" height="14" aria-hidden="true">
-        <path
-          d="M4.5 3.5L14 11L23.5 3.5"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.35"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-      </svg>
-    </button>
+    />
   )
 }
 

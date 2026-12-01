@@ -4,7 +4,15 @@ import type { EarthWorkspaceResources } from '../workspace/earthWorkspaceResourc
 import type { SolarBodies, SolarFrame } from '../workspace/solarCamera.ts'
 import { SolarScene } from '../workspace/solarScene.ts'
 import { scoreManifestUrl, type WorkspaceAssets } from '../workspace/workspaceAssets.ts'
-import { BlackHoleLensPass, computeBlackHoleGeometry, computeExitBlackHoleGeometry } from './blackHoleLens.ts'
+import {
+  applyBlackHoleHoverWake,
+  BlackHoleLensPass,
+  computeBlackHoleGeometry,
+  computeExitBlackHoleGeometry,
+  computeLensedBoxMatrix3d,
+  createBlackHoleCueState,
+  updateBlackHoleCueState,
+} from './blackHoleLens.ts'
 import { type BridgeHeroState, isHeroPaused } from './bridgeHeroScroll.ts'
 import { BridgeOverlay, type BridgeOverlayFrame } from './bridgeOverlay.ts'
 import {
@@ -111,6 +119,9 @@ class BridgeHeroScene {
   private readonly reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
   private readonly pointerTarget = { x: 0, y: 0 }
   private readonly pointerSmooth = { x: 0, y: 0 }
+  private cueHover = 0
+  private lastCueTime = -1
+  private readonly cueState = createBlackHoleCueState()
   private readonly layoutObserver = new ResizeObserver(() => this.syncRestLayout())
 
   private currentAspect: number
@@ -205,6 +216,7 @@ class BridgeHeroScene {
   private readonly onPointerLeave = () => {
     this.titleOverlay?.setPointer(null, null)
     this.ctaOverlay?.setPointer(null, null)
+    this.state.cueHovered = false
     this.pointerTarget.x = 0
     this.pointerTarget.y = 0
   }
@@ -307,6 +319,11 @@ class BridgeHeroScene {
 
     this.pointerSmooth.x += (this.pointerTarget.x - this.pointerSmooth.x) * 0.06
     this.pointerSmooth.y += (this.pointerTarget.y - this.pointerSmooth.y) * 0.06
+    const dt = this.lastCueTime < 0 ? 1 / 60 : Math.min(0.05, Math.max(0.001, timeSeconds - this.lastCueTime))
+    this.lastCueTime = timeSeconds
+    const targetHover = this.state.cueHovered ? 1 : 0
+    const rate = targetHover > this.cueHover ? 5.2 : 3.8
+    this.cueHover += (targetHover - this.cueHover) * (this.reducedMotion.matches ? 1 : 1 - Math.exp(-dt * rate))
     return buildBridgeFrame(
       aspect,
       timeSeconds,
@@ -317,9 +334,17 @@ class BridgeHeroScene {
     )
   }
 
+  private cueVisibility() {
+    return this.frameSource === 'moon'
+      ? Math.max(0, Math.min(1, (this.frameProgress - 0.88) / 0.1))
+      : Math.max(0, Math.min(1, 1 - this.frameProgress / 0.1))
+  }
+
   private lensGeometry(width: number, height: number) {
-    const geometry = this.frameSource === 'moon' ? computeExitBlackHoleGeometry : computeBlackHoleGeometry
-    return geometry(this.frameProgress, width / Math.max(1, height))
+    const inExit = this.frameSource === 'moon'
+    const geometry = inExit ? computeExitBlackHoleGeometry : computeBlackHoleGeometry
+    const geom = geometry(this.frameProgress, width / Math.max(1, height))
+    return applyBlackHoleHoverWake(geom, this.cueHover * this.cueVisibility(), inExit, this.reducedMotion.matches)
   }
 
   private prepareOverlay(
@@ -343,15 +368,30 @@ class BridgeHeroScene {
     titleFrame.timeSeconds = timeSeconds
     titleFrame.reducedMotion = this.reducedMotion.matches
     titleFrame.blackHole = this.lensGeometry(width, height)
+    const ctaInkInset = { left: 6 / 378, top: 6 / 62, right: 372 / 378, bottom: 55 / 62 }
     const prepareSkyOverlay = (
       target: ConstellationTitleOverlay | StardustCtaOverlay | undefined,
       restBox: { left: number; top: number; width: number; height: number } | null,
       domEl: HTMLElement | null,
+      warpDomWithLens: boolean,
     ) => {
       if (!target || !restBox) return
       const skyBox = projectSkyBox(restBox, canvasRect.width, canvasRect.height, frame)
       if (!skyBox) return
-      if (domEl) domEl.style.transform = `translate3d(${skyBox.dx.toFixed(2)}px, ${skyBox.dy.toFixed(2)}px, 0)`
+      if (domEl) {
+        const lensedMatrix =
+          warpDomWithLens && titleFrame.blackHole
+            ? computeLensedBoxMatrix3d(
+                restBox,
+                skyBox,
+                canvasRect.width,
+                canvasRect.height,
+                titleFrame.blackHole,
+                ctaInkInset,
+              )
+            : null
+        domEl.style.transform = lensedMatrix ?? `translate3d(${skyBox.dx.toFixed(2)}px, ${skyBox.dy.toFixed(2)}px, 0)`
+      }
       const stageRect = this.titleStageRect
       stageRect.leftPx = skyBox.left * scaleX
       stageRect.topPx = skyBox.top * scaleY
@@ -360,10 +400,10 @@ class BridgeHeroScene {
       target.prepare(encoder, stageRect, titleFrame)
     }
     if (inExit) {
-      prepareSkyOverlay(this.ctaOverlay, this.restExitCtaBox, this.layout.exitCtaStageRef.current)
+      prepareSkyOverlay(this.ctaOverlay, this.restExitCtaBox, this.layout.exitCtaStageRef.current, true)
     } else {
-      prepareSkyOverlay(this.titleOverlay, this.restTitleBox, this.layout.titleStageRef.current)
-      prepareSkyOverlay(this.ctaOverlay, this.restCtaBox, this.layout.ctaStageRef.current)
+      prepareSkyOverlay(this.titleOverlay, this.restTitleBox, this.layout.titleStageRef.current, false)
+      prepareSkyOverlay(this.ctaOverlay, this.restCtaBox, this.layout.ctaStageRef.current, true)
     }
   }
 
@@ -404,7 +444,16 @@ class BridgeHeroScene {
   ) {
     if (!this.blackHoleLens) return null
     const geom = this.lensGeometry(width, height)
-    return this.blackHoleLens.apply(encoder, sceneView, width, height, timeSeconds, geom)
+    const cueOpacity = this.cueVisibility()
+    const cue = updateBlackHoleCueState(
+      this.cueState,
+      this.frameSource === 'moon',
+      cueOpacity,
+      this.cueHover * cueOpacity,
+      this.titleFrame.ratio || window.devicePixelRatio || 1,
+      this.reducedMotion.matches,
+    )
+    return this.blackHoleLens.apply(encoder, sceneView, { width, height, timeSeconds, geom, cue })
   }
 
   private registerCriticalTasks(boot: BootGraph, attempt: HeroBootResources, existing?: ExistingRenderer) {

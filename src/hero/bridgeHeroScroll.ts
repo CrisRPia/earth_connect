@@ -5,6 +5,7 @@ import type { StardustCtaOverlay } from './stardustCtaOverlay.ts'
 export type BridgeHeroState = {
   renderer: SurfaceRenderer | null
   ctaOverlay: StardustCtaOverlay | null
+  cueHovered: boolean
   scrollProgress: number
   exitProgress: number
   scrollPaused: boolean
@@ -89,7 +90,7 @@ type ScrollControls = {
 function syncScrollControls(
   sticky: HTMLElement,
   controls: ScrollControls,
-  ctaOverlay: StardustCtaOverlay | null,
+  state: BridgeHeroState,
   progress: number,
   exitProgress: number,
 ) {
@@ -103,9 +104,10 @@ function syncScrollControls(
   setControlHidden(controls.scrollCueRef.current, progress > 0.06)
   setControlHidden(controls.ctaStageRef.current, progress > 0.36)
   setControlHidden(controls.exitCtaStageRef.current, exitProgress < 0.62)
+  if (progress > 0.06 && exitProgress < 0.9) state.cueHovered = false
   if (progress > 0.36 && exitProgress < 0.62) {
-    ctaOverlay?.setHovered(false)
-    ctaOverlay?.setPressed(false)
+    state.ctaOverlay?.setHovered(false)
+    state.ctaOverlay?.setPressed(false)
   }
   if (controls.exitStickyRef.current) {
     const exitCueOpacity = Math.max(0, Math.min(1, (exitProgress - 0.88) / 0.1))
@@ -163,6 +165,28 @@ export function bindBridgeHeroScroll(
     siteHeight: 0,
   }
 
+  const applyCueArc = (cue: HTMLButtonElement | null, radiusPx: number, capHeightPx: number, vw: number) => {
+    if (!cue) return
+    const clampedCap = Math.max(1, capHeightPx)
+    const verticalOffset = Math.max(0, radiusPx - clampedCap)
+    const chord = Math.sqrt(Math.max(1, radiusPx * radiusPx - verticalOffset * verticalOffset))
+    const widthPx = Math.min(vw, chord * 2)
+    cue.style.setProperty('--cue-r', `${radiusPx.toFixed(2)}px`)
+    cue.style.setProperty('--cue-h', `${clampedCap.toFixed(2)}px`)
+    cue.style.setProperty('--cue-w', `${widthPx.toFixed(2)}px`)
+  }
+
+  const syncCueGeometry = (vw: number, vh: number, progress: number, exitProgress: number) => {
+    if (progress <= 0.12) {
+      const geom = computeBlackHoleGeometry(progress, vw / vh)
+      applyCueArc(controls.scrollCueRef.current, geom.rh * vh, (1 - (geom.cy - geom.rh)) * vh, vw)
+    }
+    if (exitProgress >= 0.84) {
+      const geom = computeExitBlackHoleGeometry(exitProgress, vw / vh)
+      applyCueArc(controls.exitScrollCueRef.current, geom.rh * vh, (geom.cy + geom.rh) * vh, vw)
+    }
+  }
+
   const measureLayout = () => {
     const scrollerTop = scroller.getBoundingClientRect().top
     const siteRect = siteShell.getBoundingClientRect()
@@ -193,8 +217,9 @@ export function bindBridgeHeroScroll(
     const prevExit = state.exitProgress
     state.exitProgress = exitProgress
 
+    syncCueGeometry(vw, vh, progress, exitProgress)
     syncSiteClip(siteShell, siteTop, vw, vh, progress, exitProgress)
-    syncScrollControls(sticky, controls, state.ctaOverlay, progress, exitProgress)
+    syncScrollControls(sticky, controls, state, progress, exitProgress)
     syncScrollRendering(state, progress, exitProgress, prevProgress, prevExit)
   }
 

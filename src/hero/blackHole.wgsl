@@ -15,9 +15,20 @@ struct LensParams {
   ringIntensity: f32,
 }
 
+struct CueParams {
+  hoverUv: vec2f,     // cursor viewport UV (0..1)
+  opacity: f32,       // 0..1 horizon texture visibility (fades out on scroll)
+  direction: f32,     // +1 entry (downward), -1 exit (upward)
+  hoverStrength: f32, // 0..1 smooth cursor proximity wake
+  dpr: f32,           // device pixel ratio for CSS-px crisp strokes
+  reducedMotion: f32, // 0/1
+  _pad: f32,
+}
+
 struct BlackHoleUniform {
   hole: HoleGeometry,
   params: LensParams,
+  cue: CueParams,
   viewportHeightPx: f32,
   _pad0: f32,
   _pad1: f32,
@@ -60,6 +71,149 @@ fn sampleLensedScene(uv: vec2f, offset: vec2f) -> vec3f {
   return textureSampleLevel(sceneTex, linearSampler, boundedUv, 0.).rgb;
 }
 
+fn sdSegment(p: vec2f, a: vec2f, b: vec2f) -> f32 {
+  let pa = p - a;
+  let ba = b - a;
+  let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0., 1.);
+  return length(pa - ba * h);
+}
+
+// GSAP-style single-cell envelope: snappy power3.out attack (0..0.24), silky exponential release (0.24..1),
+// with physical downward dip lagging slightly behind brightness so each cell conveys downward momentum.
+fn cueCellEnvelope(localT: f32) -> vec3f {
+  if (localT <= 0. || localT >= 1.) {
+    return vec3f(0., 0., 1.);
+  }
+  let attack = .24;
+  var glow = 0.;
+  if (localT < attack) {
+    let u = localT / attack;
+    glow = 1. - pow(1. - u, 3.);
+  } else {
+    let u = (localT - attack) / (1. - attack);
+    glow = pow(1. - u, 2.6);
+  }
+  let dipPeak = .34;
+  var dip = 0.;
+  if (localT < dipPeak) {
+    let u = localT / dipPeak;
+    dip = 1. - pow(1. - u, 2.4);
+  } else {
+    let u = (localT - dipPeak) / (1. - dipPeak);
+    dip = pow(1. - u, 2.1);
+  }
+  return vec3f(glow, dip, 1. + glow * .11);
+}
+
+// Dense staggered double-nested hex-chevron texture etched inside the peeking event horizon void.
+// Uses analytical O(1) segment SDF in CSS pixels (12px cell) with GSAP-style Stardust Cascade stagger:
+// discrete per-cell row cascade + organic hash jitter, physical 2px downward dip, trailing inner echo, and rest beat.
+fn evalHorizonCue(uv: vec2f, dr: f32) -> vec3f {
+  let cueOp = bh.cue.opacity;
+  if (cueOp <= .001 || dr >= .002) {
+    return vec3f(0.);
+  }
+
+  let dpr = max(bh.cue.dpr, .5);
+  let pxH = bh.viewportHeightPx / dpr;
+  let aspect = bh.hole.aspect;
+  let pxW = pxH * aspect;
+  let depthPx = -dr * pxH;
+  if (depthPx <= 1.8) {
+    return vec3f(0.);
+  }
+
+  let dirSign = bh.cue.direction;
+  let cx = bh.hole.center.x;
+  let cy = bh.hole.center.y;
+  let rh = bh.hole.rh;
+  let xPx = (uv.x - cx) * pxW;
+  let yPx = uv.y * pxH;
+
+  let rimMask = smoothstep(2.0, 8.0, depthPx);
+  let halfSpanPx = min(pxW * .30, pxH * .36);
+  let pxHorizRatio = abs(xPx) / max(halfSpanPx, 1.);
+  if (pxHorizRatio >= 1.05) {
+    return vec3f(0.);
+  }
+
+  // Measure vertical coordinate along travel direction from the horizon apex (0 at apex, + toward viewport edge).
+  let isEntry = dirSign > 0.;
+  let crestY = select((cy + rh) * pxH, (cy - rh) * pxH, isEntry);
+  let yLocal = select(crestY - yPx, yPx - crestY, isEntry);
+  let capH = max(select(crestY, pxH - crestY, isEntry), 28.);
+
+  let cell = 12.0;
+  let colStep = cell * 1.15;
+  let rowStep = cell * .82;
+  let gridY = yLocal - 2.0;
+  let baseRow = floor(gridY / rowStep);
+  let aaPx = .55 / max(dpr, 1.);
+  let cycleT = fract(bh.params.timeSeconds / 3.4);
+  let activeDur = .36;
+  let reduced = bh.cue.reducedMotion > .5;
+  let hoverLift = 1. + bh.cue.hoverStrength * .10;
+
+  var bestIntensity = 0.;
+  // Evaluate own row and the row directly above so cells dipping up to 3px downward never clip cell bounds.
+  for (var drRow = -1; drRow <= 0; drRow++) {
+    let r = baseRow + f32(drRow);
+    let rowParity = abs(r - 2. * floor(r * .5));
+    let xShifted = xPx - rowParity * (colStep * .5);
+    let c = floor(xShifted / colStep + .5);
+
+    let cellX = c * colStep + rowParity * (colStep * .5);
+    let cellY = (r + .5) * rowStep;
+    let localX = xPx - cellX;
+    let localY = gridY - cellY;
+
+    let cellHorizRatio = abs(cellX) / max(halfSpanPx, 1.);
+    let cellHorizMask = pow(max(0., 1. - cellHorizRatio), 1.15);
+    let cellMask = rimMask * cellHorizMask;
+
+    let rn = clamp((cellY + 2.0) / capH, 0., 1.);
+    let jitter = hash21(vec2f(c + 37.5, r + 19.3)) * .22;
+    let delay = rn * .28 + min(cellHorizRatio, 1.) * .06 + jitter;
+
+    var outerEnv = vec3f(.28 + jitter * .75, 0., 1.);
+    var innerEnv = vec3f(.26 + jitter * .75, 0., 1.);
+    if (!reduced) {
+      outerEnv = cueCellEnvelope((cycleT - delay) / activeDur);
+      innerEnv = cueCellEnvelope((cycleT - delay - .025) / activeDur);
+    }
+
+    let outerDip = outerEnv.y * 2.0;
+    let innerDip = innerEnv.y * 2.0;
+
+    let hw = colStep * .34 * outerEnv.z;
+    let hh = rowStep * .28 * outerEnv.z;
+    let qOuter = vec2f(abs(localX), localY - 1.0 - outerDip);
+    let dOuter = sdSegment(qOuter, vec2f(0., hh), vec2f(hw, -hh));
+
+    let hw2 = colStep * .34 * .58 * innerEnv.z;
+    let hh2 = rowStep * .28 * .58 * innerEnv.z;
+    let innerY = -1.15 * (rowStep * .28 * innerEnv.z);
+    let qInner = vec2f(abs(localX), localY - 1.0 - innerDip);
+    let dInner = sdSegment(qInner, vec2f(0., innerY + hh2), vec2f(hw2, innerY - hh2));
+
+    let outerCov = 1. - smoothstep(.70 - aaPx, .70 + aaPx, dOuter);
+    let innerCov = 1. - smoothstep(.48 - aaPx, .48 + aaPx, dInner);
+
+    let outerAlpha = clamp((0.24 + outerEnv.x * 0.88) * cellMask * 0.82 * hoverLift * cueOp, 0., 1.);
+    let innerAlpha = clamp((0.20 + innerEnv.x * 0.88) * cellMask * 0.82 * 0.56 * hoverLift * cueOp, 0., 1.);
+
+    bestIntensity = max(bestIntensity, max(outerCov * outerAlpha, innerCov * innerAlpha));
+  }
+
+  if (bestIntensity <= .001) {
+    return vec3f(0.);
+  }
+
+  // Convert calibrated obsidian champagne sRGB intensity into linear HDR light.
+  let srgb = vec3f(.975, .855, .645) * bestIntensity;
+  return pow(max(srgb, vec3f(0.)), vec3f(2.2));
+}
+
 @fragment fn lensFragment(input: ScreenVertex) -> @location(0) vec4f {
   let uv = input.uv;
   let cx = bh.hole.center.x;
@@ -80,15 +234,15 @@ fn sampleLensedScene(uv: vec2f, offset: vec2f) -> vec3f {
   // Pure pitch-black event horizon shadow void (#000000) with crisp sub-pixel anti-aliasing.
   let aa = max(1.5 / max(bh.viewportHeightPx, 1.), .0016);
   let outsideMask = smoothstep(-aa, aa * 1.35, dr);
-  let voidColor = vec3f(0., 0., 0.);
+  let voidColor = evalHorizonCue(uv, dr);
 
   if (outsideMask <= .0005) {
     return vec4f(voidColor, 1.);
   }
 
   // Smooth gravitational influence zone outside the event horizon.
-  // Tighter at scroll=0 so bottom-right Explore stays level while bottom-center Mars & Milky Way visibly bend.
-  let reach = mix(.33, .54, smoothstep(0., .35, scroll));
+  // Tighter at scroll=0 so bottom-right CTA stays level; expands gently on horizon hover.
+  let reach = mix(.33, .54, smoothstep(0., .35, scroll)) + bh.cue.hoverStrength * .07;
   let prox = smoothstep(reach, 0., dr);
 
   // Fast path outside the gravity well: zero extra texture samples, pixel-exact passthrough.

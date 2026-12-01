@@ -17,14 +17,14 @@ import {
 } from './stardustSampling.ts'
 
 export const MAX_DUST_PARTICLES = 20000
-export const CTA_VIEW_W = 248
+export const CTA_VIEW_W = 378
 export const CTA_VIEW_H = 62
 export const CTA_PAD = 24
 export const CTA_FIELD_W = CTA_VIEW_W + CTA_PAD * 2
 export const CTA_FIELD_H = CTA_VIEW_H + CTA_PAD * 2
 export const CTA_STATE_FLOATS = 6 // CtaDustState: pos(2), settleFlash(1), releaseDelay(1), fallProgress(1), _pad(1)
-const MAX_CTA_PARTICLES = 3600
-const CTA_STREAM_MOTES = 150
+const MAX_CTA_PARTICLES = 6400
+const CTA_STREAM_MOTES = 220
 
 export type CtaStar = {
   x: number
@@ -39,10 +39,10 @@ export type CtaStar = {
 export const CTA_STARS: readonly CtaStar[] = [
   { x: 11, y: 12, z: 0.9, mag: 2, tint: 'warm', delay: 0.4, spiked: false },
   { x: 14, y: 50, z: 0.55, mag: 3, tint: 'white', delay: 1.5, spiked: false },
-  { x: 184, y: 50, z: 0.48, mag: 3, tint: 'blue', delay: 2.6, spiked: false },
-  { x: 230, y: 34, z: 0.96, mag: 1, tint: 'warm', delay: 0.9, spiked: true },
-  { x: 217, y: 29, z: 0.72, mag: 3, tint: 'white', delay: 2.1, spiked: false },
-  { x: 222, y: 46, z: 0.72, mag: 3, tint: 'white', delay: 3.1, spiked: false },
+  { x: 318, y: 50, z: 0.48, mag: 3, tint: 'blue', delay: 2.6, spiked: false },
+  { x: 362, y: 34, z: 0.96, mag: 1, tint: 'warm', delay: 0.9, spiked: true },
+  { x: 349, y: 29, z: 0.72, mag: 3, tint: 'white', delay: 2.1, spiked: false },
+  { x: 354, y: 46, z: 0.72, mag: 3, tint: 'white', delay: 3.1, spiked: false },
 ]
 
 export const CTA_EDGES: readonly (readonly [number, number])[] = [
@@ -344,32 +344,43 @@ function collectTitleCandidates(
 
 async function buildCtaDustAssets(): Promise<TitleDustAssets> {
   const supersample = 3
-  const letters: readonly { glyph: string; size: number }[] = [
-    { glyph: 'E', size: 36 },
-    { glyph: 'x', size: 30 },
-    { glyph: 'p', size: 30 },
-    { glyph: 'l', size: 30 },
-    { glyph: 'o', size: 30 },
-    { glyph: 'r', size: 30 },
-    { glyph: 'e', size: 30 },
+  const letters: readonly { glyph: string; size: number; advance?: number }[] = [
+    { glyph: 'O', size: 32 },
+    { glyph: 'p', size: 26 },
+    { glyph: 'e', size: 26 },
+    { glyph: 'n', size: 26 },
+    { glyph: ' ', size: 26, advance: 11 },
+    { glyph: 'W', size: 32 },
+    { glyph: 'o', size: 26 },
+    { glyph: 'r', size: 26 },
+    { glyph: 'k', size: 26 },
+    { glyph: 's', size: 26 },
+    { glyph: 'p', size: 26 },
+    { glyph: 'a', size: 26 },
+    { glyph: 'c', size: 26 },
+    { glyph: 'e', size: 26 },
   ]
   const { texW, texH, strokePixels, fillPixels } = await rasterizeDualTextCanvas({
-    fonts: ['400 36px "Cinzel Decorative"', '400 30px "Cinzel Decorative"'],
+    fonts: ['400 32px "Cinzel Decorative"', '400 26px "Cinzel Decorative"'],
     fieldW: CTA_FIELD_W,
     fieldH: CTA_FIELD_H,
     pad: CTA_PAD,
     supersample,
     textAlign: 'left',
-    lineWidth: 0.72,
+    lineWidth: 0.68,
     draw: (sCtx, fCtx) => {
       let cursorX = 14
       for (const item of letters) {
+        if (item.advance !== undefined) {
+          cursorX += item.advance
+          continue
+        }
         const font = `400 ${item.size}px "Cinzel Decorative", Georgia, serif`
         sCtx.font = font
         fCtx.font = font
         sCtx.strokeText(item.glyph, cursorX, 41)
         fCtx.fillText(item.glyph, cursorX, 41)
-        cursorX += sCtx.measureText(item.glyph).width + 5.2
+        cursorX += sCtx.measureText(item.glyph).width + 3.6
       }
     },
   })

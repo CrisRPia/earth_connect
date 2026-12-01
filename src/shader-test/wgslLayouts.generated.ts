@@ -67,23 +67,25 @@ export const BC7_PARAMS_LAYOUT = {
 
 // src/hero/blackHole.wgsl: BlackHoleUniform
 export const BLACK_HOLE_UNIFORM_LAYOUT = {
-  byteSize: 48,
-  floatSize: 12,
+  byteSize: 80,
+  floatSize: 20,
   offsets: {
     hole: 0,
     params: 4,
-    viewportHeightPx: 8,
-    _pad0: 9,
-    _pad1: 10,
-    _pad2: 11,
+    cue: 8,
+    viewportHeightPx: 16,
+    _pad0: 17,
+    _pad1: 18,
+    _pad2: 19,
   },
   byteOffsets: {
     hole: 0, // HoleGeometry
     params: 16, // LensParams
-    viewportHeightPx: 32, // f32
-    _pad0: 36, // f32
-    _pad1: 40, // f32
-    _pad2: 44, // f32
+    cue: 32, // CueParams
+    viewportHeightPx: 64, // f32
+    _pad0: 68, // f32
+    _pad1: 72, // f32
+    _pad2: 76, // f32
   },
 } as const
 
@@ -178,6 +180,30 @@ export const CTA_INPUT_LAYOUT = {
     pressed: 20, // f32
     _pad0: 24, // f32
     _pad1: 28, // f32
+  },
+} as const
+
+// src/hero/blackHole.wgsl: CueParams
+export const CUE_PARAMS_LAYOUT = {
+  byteSize: 32,
+  floatSize: 8,
+  offsets: {
+    hoverUv: 0,
+    opacity: 2,
+    direction: 3,
+    hoverStrength: 4,
+    dpr: 5,
+    reducedMotion: 6,
+    _pad: 7,
+  },
+  byteOffsets: {
+    hoverUv: 0, // vec2f
+    opacity: 8, // f32
+    direction: 12, // f32
+    hoverStrength: 16, // f32
+    dpr: 20, // f32
+    reducedMotion: 24, // f32
+    _pad: 28, // f32
   },
 } as const
 
