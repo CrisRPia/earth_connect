@@ -1305,6 +1305,57 @@ test('CDN worker handles HEAD chunk lengths, R2 InvalidRange 416 with CORS, and 
     assert.equal((await goodChunk.arrayBuffer()).byteLength, 65536)
     await Promise.all(pending)
     assert.equal(cacheStore.size, 1)
+
+    // Transient R2 read failure retries once and succeeds transparently.
+    let transientCalls = 0
+    const flakyBucket = {
+      head: bucket.head,
+      get: async (key: string, opts?: { range?: { offset: number; length?: number } }) => {
+        if (++transientCalls === 1) throw new Error('R2 internal timeout')
+        return bucket.get(key, opts)
+      },
+    }
+    const recovered = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/ecv3/moon/moon-ecv3-p00.ecv3?v=q92h&r=131072-65536'),
+      { EARTH_ASSETS: flakyBucket },
+      ctx,
+    )
+    assert.equal(recovered.status, 200)
+    assert.equal(transientCalls, 2)
+    assert.equal((await recovered.arrayBuffer()).byteLength, 65536)
+
+    // Persistent R2 failure on an in-bounds range returns 503 with CORS, never a bogus 416.
+    const brokenGetBucket = {
+      head: bucket.head,
+      get: async () => {
+        throw new Error('R2 internal timeout')
+      },
+    }
+    const validRangeErr = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/ecv3/moon/moon-ecv3-p00.ecv3?v=q92h&r=0-32768'),
+      { EARTH_ASSETS: brokenGetBucket },
+      ctx,
+    )
+    assert.equal(validRangeErr.status, 503)
+    assert.equal(validRangeErr.headers.get('Access-Control-Allow-Origin'), '*')
+    assert.equal(validRangeErr.headers.get('Retry-After'), '1')
+
+    // Complete R2 outage returns 503 with CORS instead of throwing an uncaught 1101.
+    const outageBucket = {
+      head: async () => {
+        throw new Error('R2 unreachable')
+      },
+      get: async () => {
+        throw new Error('R2 unreachable')
+      },
+    }
+    const outageRes = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/manifest.json'),
+      { EARTH_ASSETS: outageBucket },
+      ctx,
+    )
+    assert.equal(outageRes.status, 503)
+    assert.equal(outageRes.headers.get('Access-Control-Allow-Origin'), '*')
   } finally {
     g.caches = origCaches
   }

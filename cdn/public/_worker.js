@@ -73,13 +73,30 @@ function unsatisfiableRange(request, size) {
   return message(request, 416, 'Range not satisfiable', { 'Content-Range': `bytes */${size}` })
 }
 
+function storageUnavailable(request) {
+  return message(request, 503, 'Upstream storage unavailable', { 'Retry-After': '1' })
+}
+
+function isInvalidRangeError(err) {
+  return /\bInvalidRange\b|not satisfiable|\b10039\b/i.test(String(err?.message ?? err))
+}
+
+async function readR2WithRetry(read) {
+  try {
+    return await read()
+  } catch (err) {
+    if (isInvalidRangeError(err)) throw err
+    return await read()
+  }
+}
+
 function ecv3RangeResponse(body, headers, viaQuery) {
   if (viaQuery) headers.delete('Content-Range')
   return new Response(body, { status: viaQuery ? 200 : 206, headers })
 }
 
 async function handleEcv3Head(request, bucket, key, cacheControl, range, viaQuery) {
-  const head = await bucket.head(key)
+  const head = await readR2WithRetry(() => bucket.head(key))
   if (!head) return message(request, 404, 'Asset not found')
   if (!range) return sendObject(request, ecv3Headers(head, cacheControl), null)
   const { offset } = range
@@ -101,7 +118,7 @@ function ecv3RangeCacheKey(url, { offset, length }) {
 
 async function handleEcv3Range(request, bucket, key, context, { range, viaQuery, cacheControl, cacheKey }) {
   if (cacheKey) {
-    const cached = await caches.default.match(cacheKey)
+    const cached = await caches.default.match(cacheKey).catch(() => undefined)
     if (cached) {
       const headers = new Headers(cached.headers)
       headers.set('Cache-Control', cacheControl)
@@ -111,11 +128,12 @@ async function handleEcv3Range(request, bucket, key, context, { range, viaQuery,
   }
   let object
   try {
-    object = await bucket.get(key, { range })
+    object = await readR2WithRetry(() => bucket.get(key, { range }))
   } catch {
-    const head = await bucket.head(key)
+    const head = await readR2WithRetry(() => bucket.head(key))
     if (!head) return message(request, 404, 'Asset not found')
-    return unsatisfiableRange(request, head.size)
+    if (range.offset >= head.size) return unsatisfiableRange(request, head.size)
+    return storageUnavailable(request)
   }
   if (!object) return message(request, 404, 'Asset not found')
   const offset = object.range?.offset ?? 0
@@ -134,7 +152,7 @@ async function handleEcv3Range(request, bucket, key, context, { range, viaQuery,
 }
 
 async function handleEcv3Full(request, bucket, key, cacheControl) {
-  const object = await bucket.get(key)
+  const object = await readR2WithRetry(() => bucket.get(key))
   if (!object) return message(request, 404, 'Asset not found')
   return sendObject(request, ecv3Headers(object, cacheControl), object.body)
 }
@@ -159,12 +177,12 @@ function handleEcv3(request, bucket, key, url, context) {
 }
 
 async function readAssetObject(request, bucket, key) {
-  if (request.method === 'HEAD') return bucket.head(key)
+  if (request.method === 'HEAD') return readR2WithRetry(() => bucket.head(key))
   if (request.headers.has('If-None-Match')) {
-    const head = await bucket.head(key)
+    const head = await readR2WithRetry(() => bucket.head(key))
     if (!head || matchesEtag(request, head.httpEtag)) return head
   }
-  return bucket.get(key)
+  return readR2WithRetry(() => bucket.get(key))
 }
 
 async function handleAsset(request, bucket, key, url, immutable, context) {
@@ -173,7 +191,7 @@ async function handleAsset(request, bucket, key, url, immutable, context) {
   url.search = ''
   const cacheKey = new Request(url)
   if (immutable) {
-    const cached = await caches.default.match(cacheKey)
+    const cached = await caches.default.match(cacheKey).catch(() => undefined)
     if (cached) {
       const headers = new Headers(cached.headers)
       headers.set('Cache-Status', 'EarthConnect; hit')
@@ -230,7 +248,11 @@ export default {
     }
 
     const bucket = env.EARTH_ASSETS
-    if (isEcv3) return handleEcv3(request, bucket, key, url, context)
-    return handleAsset(request, bucket, key, url, immutable, context)
+    try {
+      if (isEcv3) return await handleEcv3(request, bucket, key, url, context)
+      return await handleAsset(request, bucket, key, url, immutable, context)
+    } catch {
+      return storageUnavailable(request)
+    }
   },
 }
