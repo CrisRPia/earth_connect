@@ -12,6 +12,7 @@ import {
   type ScoreBatch as Batch,
 } from './computed-score-layout.ts'
 import { createAsyncDeviceCache, createDeviceCache, uploadBuffer } from './gpu.ts'
+import { getGpuWorkScheduler } from './gpuWorkScheduler.ts'
 import computedScoresWgsl from './shaders/computed-scores.wgsl?raw'
 import { BATCH_PARAMS_LAYOUT } from './wgslLayouts.generated.ts'
 import { MISSING, SIZE } from './world-grid.ts'
@@ -126,28 +127,13 @@ function acquireScratch(device: GPUDevice, packBytes: number, peakBytes: number)
   const pool = getScratchPool(device)
   const index = pool.findIndex(item => item.pack.size >= packBytes && item.peaks.size >= peakBytes)
   if (index >= 0) return pool.splice(index, 1)[0]
-  const storage = GPUBufferUsage.STORAGE
+  const buf = (label: string, size: number, extra: number) =>
+    device.createBuffer({ label, size, usage: GPUBufferUsage.STORAGE | extra })
   return {
-    pack: device.createBuffer({
-      label: 'Score tile copy rows',
-      size: packBytes,
-      usage: storage | GPUBufferUsage.COPY_SRC,
-    }),
-    histogram: device.createBuffer({
-      label: 'Score histogram shards',
-      size: histogramBytes * histogramShards,
-      usage: storage | GPUBufferUsage.COPY_DST,
-    }),
-    peaks: device.createBuffer({
-      label: 'Tile peak addresses',
-      size: peakBytes,
-      usage: storage | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-    }),
-    summary: device.createBuffer({
-      label: 'Score histogram',
-      size: histogramBytes,
-      usage: storage | GPUBufferUsage.COPY_SRC,
-    }),
+    pack: buf('Score tile copy rows', packBytes, GPUBufferUsage.COPY_SRC),
+    histogram: buf('Score histogram shards', histogramBytes * histogramShards, GPUBufferUsage.COPY_DST),
+    peaks: buf('Tile peak addresses', peakBytes, GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST),
+    summary: buf('Score histogram', histogramBytes, GPUBufferUsage.COPY_SRC),
   }
 }
 
@@ -455,9 +441,11 @@ async function publishPackedTiles(
   program: PackedScoreProgram,
   layout: ScoreLayout,
   { bankSize, sites }: MapConfig,
+  signal?: AbortSignal,
 ) {
   const capacity = Math.min(lod0Capacity(encoding.scratch), maxBatchLayers)
   const queue = device.queue
+  const scheduler = getGpuWorkScheduler(device)
   let encoder = encoding.encoder
   // Probe one tile, then adapt the pending GPU work before each new submission.
   let layers = 1
@@ -479,9 +467,19 @@ async function publishPackedTiles(
     if (failure) throw failure.reason
     program.checkCurrent()
     const elapsed = Math.max(1, performance.now() - start)
-    layers = Math.max(1, Math.min(capacity, (end - first) * 4, Math.floor(((end - first) * 35) / elapsed)))
+    const count = end - first
+    const targetMs = scheduler.sliceBudgetMs(35)
+    // Always grow when the fenced wall time is within budget so Chromium's ~8–10 ms
+    // onSubmittedWorkDone() IPC floor never traps guarded batches at 1 tile per submit.
+    const scaled = Math.floor((count * targetMs) / elapsed)
+    const nextLayers = elapsed <= targetMs ? Math.max(count * 2, scaled) : scaled
+    layers = Math.max(1, Math.min(capacity, count * 4, nextLayers))
     first = end
-    if (first < sites) encoder = device.createCommandEncoder({ label: 'Publish Earth Score tiles' })
+    if (first < sites) {
+      await scheduler.yieldBetweenSlices(signal)
+      program.checkCurrent()
+      encoder = device.createCommandEncoder({ label: 'Publish Earth Score tiles' })
+    }
   }
 }
 
@@ -653,7 +651,7 @@ export async function prepareFusedComputedScores(
         config,
         layout,
         async encoding => {
-          await publishPackedTiles(device, encoding, program, earth.layout, config)
+          await publishPackedTiles(device, encoding, program, earth.layout, config, signal)
           return device.createCommandEncoder({ label: 'Build Earth Score mips and statistics' })
         },
         { signal, checkCurrent: program.checkCurrent },

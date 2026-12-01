@@ -27,6 +27,7 @@ export type RenderBank = {
   annotationsUpdated: boolean
   bloomValid: boolean
   hasMultisample: boolean
+  needsStaticAtmosphere: boolean
   lastOrbitCoverage: OrbitCoverage | null
   bloom: [TextureTarget, TextureTarget]
   bloomBlurGroups: [GPUBindGroup, GPUBindGroup]
@@ -201,6 +202,7 @@ export class PostTargets {
       annotationsUpdated: false,
       bloomValid: false,
       hasMultisample: false,
+      needsStaticAtmosphere: false,
       lastOrbitCoverage: null,
       bloom: [bloom0, bloom1],
       bloomBlurGroups: [this.bloomBinding(pipelines, bloom0.view, 1), this.bloomBinding(pipelines, bloom1.view, 2)],

@@ -22,6 +22,23 @@ function scoreBankBindings(banks: number) {
     `@group(0) @binding(${10 + banks}) var<uniform> earthTileFades: array<vec4f, 80>;`,
   ].join('\n')
 
+  if (banks === 1) {
+    return `${declarations}
+fn loadScoreBank(bank: u32, pixel: vec2i, layer: i32, lod: i32) -> u32 {
+  _ = bank;
+  return textureLoad(scores0, pixel, layer, lod).r;
+}
+fn loadScoreQuadBank(bank: u32, local: vec2i, layer: i32, lod: i32) -> vec4u {
+  _ = bank;
+  return vec4u(
+    textureLoad(scores0, local, layer, lod).r,
+    textureLoad(scores0, local + vec2i(1, 0), layer, lod).r,
+    textureLoad(scores0, local + vec2i(0, 1), layer, lod).r,
+    textureLoad(scores0, local + vec2i(1, 1), layer, lod).r,
+  );
+}`
+  }
+
   const singleBranches = Array.from(
     { length: banks },
     (_, i) => `${i ? '  else ' : '  '}if (bank == ${i}u) { return textureLoad(scores${i}, pixel, layer, lod).r; }`,

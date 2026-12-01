@@ -50,7 +50,7 @@ export class EarthTileCache extends Ecv3TileCacheBase<'earth'> {
     return this.bodies.earth.pageTexture
   }
   get ready() {
-    return this.poolAllocated
+    return this.poolAllocated && this.residentCount > 0
   }
   get attached() {
     return this.packsAttached

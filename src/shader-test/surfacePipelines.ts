@@ -302,6 +302,6 @@ export const getSharedMeshGpu = createDeviceCache(device => ({
     magFilter: 'linear',
     minFilter: 'linear',
     mipmapFilter: 'linear',
-    maxAnisotropy: 16,
+    maxAnisotropy: 4,
   }),
 }))

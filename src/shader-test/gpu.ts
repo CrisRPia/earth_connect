@@ -1,6 +1,7 @@
 import { checkedGpu } from '../earth-score/gpu.ts'
 import { transcodeSrgbTextureToBc7Gpu } from './bc7-gpu.ts'
 import { createDeviceCache, raceAbort } from './gpuCache.ts'
+import { isGpuFrameGuarded } from './gpuWorkScheduler.ts'
 import { getPipelineCompileQueue, type DeferredComputePipeline } from './pipeline-queue.ts'
 import fullscreenWgsl from './shaders/fullscreen.wgsl?raw'
 import mipBlitWgsl from './shaders/mip-blit.wgsl?raw'
@@ -66,6 +67,8 @@ function waitForQueue(queue: GPUQueue, signal?: AbortSignal) {
   return raceAbort(queue.onSubmittedWorkDone(), signal)
 }
 
+const GUARDED_UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024
+
 // Stream large texture mip levels in bounded strips, flushing the GPU queue
 // between strips so Dawn reuses a single small IPC shared-memory slab instead
 // of growing its MappedMemoryManager pool to tens/hundreds of MiB.
@@ -76,7 +79,9 @@ export async function writeTextureChunkedAsync(
   options?: { signal?: AbortSignal; maxChunkBytes?: number },
 ) {
   const { texture, mipLevel, width, height, bytesPerPixel } = target
-  const { signal, maxChunkBytes = 32 * 1024 * 1024 } = options ?? {}
+  const requestedBytes = options?.maxChunkBytes ?? 32 * 1024 * 1024
+  const maxChunkBytes = isGpuFrameGuarded() ? Math.min(requestedBytes, GUARDED_UPLOAD_CHUNK_BYTES) : requestedBytes
+  const signal = options?.signal
   const bytesPerRow = width * bytesPerPixel
   const rowsPerChunk = Math.max(1, Math.floor(maxChunkBytes / bytesPerRow))
   if (height <= rowsPerChunk) {
@@ -134,11 +139,12 @@ export async function copyExternalImageChunked(
   signal?: AbortSignal,
   maxChunkBytes = 32 * 1024 * 1024,
 ) {
+  const effectiveBytes = isGpuFrameGuarded() ? Math.min(maxChunkBytes, GUARDED_UPLOAD_CHUNK_BYTES) : maxChunkBytes
   const bytesPerRow = source.width * 4
-  const rowsPerChunk = Math.max(1, Math.floor(maxChunkBytes / bytesPerRow))
+  const rowsPerChunk = Math.max(1, Math.floor(effectiveBytes / bytesPerRow))
   if (source.height <= rowsPerChunk) {
     queue.copyExternalImageToTexture({ source }, { texture }, [source.width, source.height])
-    if (source.width * source.height * 4 >= maxChunkBytes / 2) await waitForQueue(queue, signal)
+    if (source.width * source.height * 4 >= effectiveBytes / 2) await waitForQueue(queue, signal)
     return
   }
   for (let y = 0; y < source.height; y += rowsPerChunk) {
@@ -436,12 +442,8 @@ export async function loadSrgbMipmappedTexture(
       : buildMips()
     signal.throwIfAborted()
     if (useBc7) {
-      const bc7Texture = transcodeSrgbTextureToBc7Gpu(device, finished, options.label)
-      // Release the temporary RGBA texture as soon as the GPU finishes reading it for BC7 encode.
-      void device.queue
-        .onSubmittedWorkDone()
-        .catch(() => undefined)
-        .finally(() => finished.destroy())
+      const bc7Texture = await transcodeSrgbTextureToBc7Gpu(device, finished, options.label, signal)
+      finished.destroy()
       texture = bc7Texture
       return bc7Texture
     }

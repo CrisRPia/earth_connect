@@ -260,7 +260,7 @@ export class EarthQuadtree {
    */
   selectPatches(
     out: Float32Array,
-    { matrix, eye, width, height, morph, activeRelief, targetErrorPx = 0.75 }: EarthPatchSelectArgs,
+    { matrix, eye, width, height, morph, activeRelief, targetErrorPx = 1.25 }: EarthPatchSelectArgs,
   ): number {
     const view = extractCameraView(matrix, width, height)
     const eyeDist = Math.hypot(eye[0], eye[1], eye[2])

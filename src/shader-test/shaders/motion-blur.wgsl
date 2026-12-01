@@ -13,6 +13,7 @@ struct Motion {
 
 struct BlurVelocity {
   velocity: vec2f,
+  speed: f32,
   skip: bool,
 }
 
@@ -90,13 +91,14 @@ fn computeBlurVelocity(uv: vec2f, dk: f32, size: vec2f) -> BlurVelocity {
   // Reverse-Z stores near / viewDistance. Divide the transformed position by
   // that distance before projecting. Clear sky is at infinity and only rotates.
   let previous = motion.currentToPrevious * ray + motion.eyeDelta * (dk / motion.near);
-  if (previous.z >= -0.0001) { return BlurVelocity(vec2f(0.), true); }
+  if (previous.z >= -0.0001) { return BlurVelocity(vec2f(0.), 0., true); }
   let previousNdc = previous.xy / (-previous.z * motion.projectionScale);
   var velocity = (previousNdc - ndc) * vec2f(.5, -.5) * size * motion.shutterFraction;
   let speed = length(velocity);
-  if (speed < motion.minTrailPx) { return BlurVelocity(vec2f(0.), true); }
-  velocity *= min(1., motion.maxTrailPx / speed);
-  return BlurVelocity(velocity, false);
+  if (speed < motion.minTrailPx) { return BlurVelocity(vec2f(0.), 0., true); }
+  let clampedSpeed = min(speed, motion.maxTrailPx);
+  velocity *= clampedSpeed / speed;
+  return BlurVelocity(velocity, clampedSpeed, false);
 }
 
 fn blurUniformResolved(
@@ -106,25 +108,34 @@ fn blurUniformResolved(
   let blur = computeBlurVelocity(uv, dk, size);
   if (blur.skip) { return color; }
   let velocity = blur.velocity;
+  // Short drag trails (<= 7 px) are well sampled with 4 taps; reserve 8 taps for fast whips.
+  let halfTaps = select(2, 4, blur.speed > 7.);
+  let invSpan = 1. / f32(halfTaps * 2);
 
   let isSolid = dk > 0.;
   var sum = color;
   var weights = 1.;
-  for (var tap = -4; tap <= 4; tap++) {
+  for (var tap = -halfTaps; tap <= halfTaps; tap++) {
     if (tap == 0) { continue; }
-    let offset = f32(tap) / 8.;
+    let offset = f32(tap) * invSpan;
     let q = vec2i(floor(pos + velocity * offset));
     if (any(q < vec2i(0)) || any(q >= vec2i(size))) { continue; }
     let dq0 = textureLoad(sceneDepth, q, 0);
     if ((dq0 > 0.) != isSolid) { continue; }
-    let dq1 = textureLoad(sceneDepth, q, 1);
-    let dq2 = textureLoad(sceneDepth, q, 2);
     let dq3 = textureLoad(sceneDepth, q, 3);
-    if ((dq1 > 0.) != isSolid || (dq2 > 0.) != isSolid || (dq3 > 0.) != isSolid) { continue; }
+    if ((dq3 > 0.) != isSolid) { continue; }
+    var dqMax = max(dq0, dq3);
+    var dqMin = min(dq0, dq3);
+    // Only load the remaining two MSAA depth samples when solid diagonal samples diverge.
+    if (isSolid && dqMax - dqMin > .005 * dqMax) {
+      let dq1 = textureLoad(sceneDepth, q, 1);
+      let dq2 = textureLoad(sceneDepth, q, 2);
+      if ((dq1 > 0.) != isSolid || (dq2 > 0.) != isSolid) { continue; }
+      dqMax = max(dqMax, max(dq1, dq2));
+      dqMin = min(dqMin, min(dq1, dq2));
+    }
     var weight = 1. - abs(offset);
     if (isSolid) {
-      let dqMax = max(max(dq0, dq1), max(dq2, dq3));
-      let dqMin = min(min(dq0, dq1), min(dq2, dq3));
       if (dqMax - dqMin > .035 * dqMax) { continue; }
       let separation = abs(dqMax - dk) / max(dqMax, dk);
       weight *= 1. - smoothstep(.025, .12, separation);

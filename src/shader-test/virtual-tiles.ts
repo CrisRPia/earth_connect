@@ -73,7 +73,7 @@ export function createTileSampler(device: GPUDevice, label: string): GPUSampler 
     magFilter: 'linear',
     minFilter: 'linear',
     mipmapFilter: 'linear',
-    maxAnisotropy: 16,
+    maxAnisotropy: 4,
   })
 }
 

@@ -50,8 +50,8 @@ export const BC7_PARAMS_LAYOUT = {
     blocksY: 3,
     rowStrideBlocks: 4,
     outOffsetBlocks: 5,
-    _pad0: 6,
-    _pad1: 7,
+    startBlockY: 6,
+    stripBlocksY: 7,
   },
   byteOffsets: {
     width: 0, // u32
@@ -60,8 +60,8 @@ export const BC7_PARAMS_LAYOUT = {
     blocksY: 12, // u32
     rowStrideBlocks: 16, // u32
     outOffsetBlocks: 20, // u32
-    _pad0: 24, // u32
-    _pad1: 28, // u32
+    startBlockY: 24, // u32
+    stripBlocksY: 28, // u32
   },
 } as const
 

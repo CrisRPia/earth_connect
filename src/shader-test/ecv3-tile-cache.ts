@@ -175,6 +175,11 @@ export abstract class Ecv3TileCacheBase<B extends string> {
     this.packsAttached = true
   }
 
+  /** Preallocate the physical GPU tile pool and page tables during loading to avoid first-zoom hitches. */
+  preallocateGpuPool() {
+    this.ensureGpuPool()
+  }
+
   /** Pause queued and in-flight tile decodes/uploads while flying so camera flights stay stutter-free. */
   pauseForFlight() {
     this.pausedForFlight = true

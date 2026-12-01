@@ -2,7 +2,8 @@ import { raceAbort } from './abort.ts'
 import { createDecoderPool } from './decoder-pool.ts'
 import { makeScorePipeline, prepareScoreShader } from './custom-shader.ts'
 import { EPB2_MAGIC, Epb2GpuUnpacker } from './epb2-gpu.ts'
-import { checkDeviceLimits, checkedGpu, deviceLifetime } from './gpu.ts'
+import { checkedGpu, checkDeviceLimits, deviceLifetime } from './gpu.ts'
+import { GUARDED_GPU_SLICE_BUDGET_MS, isGpuFrameGuarded, waitForGpuFrameYield } from './gpuFrameGuard.ts'
 import { planetShaderBytes, packPlanetaryShaderPoints, type PlanetaryShaderData } from './planetShaderSchema.ts'
 import { createLayout, PIXELS_PER_SITE, type ChunkLayout, type ScoreLayout } from './layout.ts'
 import { parseManifest, WORKGROUP_SIZE, type FieldEncoding, type ScoreFeature, type ScoreManifest } from './manifest.ts'
@@ -182,6 +183,41 @@ function createStandaloneChunks(
   }
 }
 
+function createChunkUploadPacer(queue: GPUQueue, loading: AbortSignal) {
+  let uploaded = 0
+  let epb2Pending = 0
+  let sliceStart = performance.now()
+
+  return {
+    async afterChunk(isEpb2: boolean, hasMore: boolean) {
+      if (isEpb2) {
+        if (isGpuFrameGuarded() && ++epb2Pending >= 4) {
+          // Bound queued EPB2 unpack depth without sleeping a full rAF; awaiting the
+          // queue fence lets foreground worker draws interleave between 4-chunk bursts.
+          await raceAbort(queue.onSubmittedWorkDone(), loading)
+          epb2Pending = 0
+          sliceStart = performance.now()
+          return
+        }
+      } else if ((++uploaded & 3) === 0) {
+        // Flush pending unmap copies every 4 chunks without stalling on a CPU/GPU fence
+        // so Dawn reclaims staging memory incrementally at full decode speed.
+        queue.submit([])
+      }
+      // Yield briefly only when continuous main-thread copy time exceeds ~6 ms so pointer
+      // events stay responsive while Zstd decoder workers continue in parallel.
+      if (hasMore && performance.now() - sliceStart >= uploadMainThreadBudgetMs) {
+        await yieldToMain()
+        loading.throwIfAborted()
+        sliceStart = performance.now()
+      }
+    },
+    flushPending() {
+      if (uploaded & 3) queue.submit([])
+    },
+  }
+}
+
 async function loadScoreChunks(
   device: GPUDevice,
   manifest: ScoreManifest,
@@ -218,8 +254,7 @@ async function loadScoreChunks(
 
     for (let i = 0; i < jobSlots; i++) launch()
     const checks: Promise<unknown>[] = []
-    let uploaded = 0
-    let sliceStart = performance.now()
+    const pacer = createChunkUploadPacer(queue, loading)
     while (jobs.size) {
       const ready = await Promise.race(jobs.values())
       loading.throwIfAborted()
@@ -253,18 +288,9 @@ async function loadScoreChunks(
           error => error,
         ),
       )
-      // Flush pending unmap copies every 4 chunks without stalling on a CPU/GPU fence
-      // so Dawn reclaims staging memory incrementally at full decode speed.
-      if (!isEpb2 && (++uploaded & 3) === 0) queue.submit([])
-      // Yield briefly only when continuous main-thread copy time exceeds ~6 ms so pointer
-      // events stay responsive while Zstd decoder workers continue in parallel.
-      if (jobs.size && performance.now() - sliceStart >= uploadMainThreadBudgetMs) {
-        await yieldToMain()
-        loading.throwIfAborted()
-        sliceStart = performance.now()
-      }
+      await pacer.afterChunk(isEpb2, jobs.size > 0)
     }
-    if (uploaded & 3) queue.submit([])
+    pacer.flushPending()
     const completed = await raceAbort(Promise.all(checks), loading)
     const error = completed.find(Boolean)
     if (error) throw error
@@ -327,8 +353,9 @@ async function runStandaloneBatches(
   resources: ScoreGpuResources,
   chunks: readonly StandaloneChunk[],
   { pipeline, points, checkCurrent }: ShaderRun,
+  signal?: AbortSignal,
 ) {
-  let batchSize = shaderChunksPerFence
+  let batchSize = isGpuFrameGuarded() ? 1 : shaderChunksPerFence
   for (let first = 0; first < chunks.length; ) {
     checkCurrent()
     const batch = chunks.slice(first, first + batchSize)
@@ -342,8 +369,14 @@ async function runStandaloneBatches(
     const failure = completed.find(result => result.status === 'rejected')
     if (failure) throw failure.reason
     first += batch.length
-    const elapsed = performance.now() - batchStart
-    batchSize = elapsed < 15 ? chunks.length - first : Math.max(1, Math.floor((batch.length * 50) / elapsed))
+    const elapsed = Math.max(1, performance.now() - batchStart)
+    if (isGpuFrameGuarded()) {
+      const scaled = Math.floor((batch.length * GUARDED_GPU_SLICE_BUDGET_MS) / elapsed)
+      batchSize = Math.max(1, elapsed <= GUARDED_GPU_SLICE_BUDGET_MS ? Math.max(batch.length * 2, scaled) : scaled)
+      if (first < chunks.length) await waitForGpuFrameYield(signal)
+    } else {
+      batchSize = elapsed < 15 ? chunks.length - first : Math.max(1, Math.floor((batch.length * 50) / elapsed))
+    }
   }
   checkCurrent()
 }
@@ -472,7 +505,7 @@ function createShaderDispatcher(
     dispatchShader(source: string, signal?: AbortSignal, points?: PlanetaryShaderData) {
       return standalone.run(source, { signal, points }, async shader => {
         const { chunks } = await checkedGpu(device, standaloneOutputs, 'Allocating the Earth Score outputs')
-        await runStandaloneBatches(device, resources, chunks, shader)
+        await runStandaloneBatches(device, resources, chunks, shader, signal)
       })
     },
     dispatchPackedShader,

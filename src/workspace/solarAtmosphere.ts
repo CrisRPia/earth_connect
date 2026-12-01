@@ -186,7 +186,23 @@ export class SolarAtmosphere {
       this.prepareMars(bodies, frame, clientHeight, marsSmall)
     if (!showEarth && !showMars) return
 
-    // Keep both HDR scene targets updated for display-only follow-up frames.
+    if (motionView) {
+      // Motion frames present the motion-filtered HDR target; skip the 4x MSAA scene round-trip
+      // and only composite depth-tested atmospheres onto motionView. PostProcess restores the
+      // static MSAA/scene atmosphere once on the first stationary follow-up frame.
+      const pipeline = this.pipelines.getEarthAtmoMotionPipeline()
+      const { earth, mars } = this.getMotionGroups(depthView, pipeline)
+      const motionPass = encoder.beginRenderPass({
+        label: 'Earth/Mars atmospheres post-motion',
+        colorAttachments: [{ view: motionView, loadOp: 'load', storeOp: 'store' }],
+      })
+      motionPass.setPipeline(pipeline)
+      this.drawVisible(motionPass, earth, mars, showEarth, showMars)
+      motionPass.end()
+      return
+    }
+
+    // Static frames (or first stationary follow-up after motion): update 4x MSAA + resolved HDR scene.
     const msaaPass = encoder.beginRenderPass({
       label: 'Earth/Mars atmospheres to 4x MSAA scene',
       colorAttachments: [{ view: multisampleView, resolveTarget: sceneView, loadOp: 'load', storeOp: 'store' }],
@@ -195,18 +211,6 @@ export class SolarAtmosphere {
     msaaPass.setPipeline(this.pipelines.earthAtmoPipeline)
     this.drawVisible(msaaPass, this.earth.group, this.mars.group, showEarth, showMars)
     msaaPass.end()
-
-    if (!motionView) return
-    // Overlay crisp depth-tested atmospheres onto the motion-blurred target.
-    const pipeline = this.pipelines.getEarthAtmoMotionPipeline()
-    const { earth, mars } = this.getMotionGroups(depthView, pipeline)
-    const motionPass = encoder.beginRenderPass({
-      label: 'Earth/Mars atmospheres post-motion',
-      colorAttachments: [{ view: motionView, loadOp: 'load', storeOp: 'store' }],
-    })
-    motionPass.setPipeline(pipeline)
-    this.drawVisible(motionPass, earth, mars, showEarth, showMars)
-    motionPass.end()
   }
 
   private drawVisible(

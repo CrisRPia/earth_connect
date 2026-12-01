@@ -182,7 +182,7 @@ export class SurfaceResources {
       alphaMode: this.transparent ? 'premultiplied' : 'opaque',
     })
     this.onDevice?.(device)
-    this.state.bankSize = Math.min(256, device.limits.maxTextureArrayLayers)
+    this.state.bankSize = Math.min(512, device.limits.maxTextureArrayLayers)
     const banks = Math.ceil(tileCount / this.state.bankSize)
     const reverseDepth = Boolean(this.state.solarSettings)
     const enableEarthTiles = !this.state.heroStage && !this.state.peakLoupe
@@ -205,7 +205,7 @@ export class SurfaceResources {
     }
     const sunlight = this.state.solar?.sunlight('earth') as Vec3 | undefined
     if (this.state.destroyed || this.state.device !== device) return
-    this.createSurfaceResources(device, banks)
+    this.createSurfaceResources(device, banks, enableEarthTiles)
     this.writeDeviceTelemetry(sunlight, filterable)
     this.bindResources()
     this.finishInitialization(restoreScores)
@@ -280,7 +280,7 @@ export class SurfaceResources {
       : Promise.resolve(undefined)
   }
 
-  private createSurfaceResources(device: GPUDevice, banks: number) {
+  private createSurfaceResources(device: GPUDevice, banks: number, enableEarthTiles: boolean) {
     const uniformBytes = this.state.uniformValues.byteLength
     this.state.uniformBuffer = createUniformBuffer(device, 'Surface parameters', uniformBytes)
     this.state.loupeUniform = createUniformBuffer(device, 'Optical loupe surface parameters', uniformBytes)
@@ -307,6 +307,8 @@ export class SurfaceResources {
     const surfaceDeviceCache = getSurfaceCache(device)
     const earthTiles = (surfaceDeviceCache.earthTiles ??= new EarthTileCache(device))
     this.state.earthTiles = earthTiles
+    earthTiles.attachPacks()
+    if (enableEarthTiles) earthTiles.preallocateGpuPool()
     this.unsubscribeEarthTiles = earthTiles.subscribe(
       () => {
         if (!this.state.destroyed && !this.state.lost) this.state.frameLoop.invalidate(false)
@@ -318,7 +320,6 @@ export class SurfaceResources {
         }
       },
     )
-    earthTiles.attachPacks()
     this.terrainTexture = createSolidTexture(device, 'Terrain placeholder', 'rg32float', new Float32Array([0, 32]))
     this.terrainOwned = true
     this.terrainNormalsTexture = createSolidTexture(

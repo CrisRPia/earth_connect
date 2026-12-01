@@ -82,7 +82,7 @@ export function pixelsPerUnitForSphere(view: CameraView, cx: number, cy: number,
  * chains always refine while flat plains/oceans stay at 0.
  */
 export function exceedsPatchError(cellPx: number, screenErrorPx: number, targetErrorPx: number) {
-  return (cellPx > 6.5 && screenErrorPx > targetErrorPx) || cellPx > 32
+  return (cellPx > 12 && screenErrorPx > targetErrorPx) || cellPx > 40
 }
 
 export function probeCellRoughness(sample: (fx: number, fy: number) => number) {

@@ -14,8 +14,8 @@ struct Bc7Params {
   blocksY: u32,
   rowStrideBlocks: u32,
   outOffsetBlocks: u32,
-  _pad0: u32,
-  _pad1: u32,
+  startBlockY: u32,
+  stripBlocksY: u32,
 }
 
 @group(0) @binding(0) var srcTex: texture_2d<f32>;
@@ -55,8 +55,10 @@ fn packEndpoints(u0: vec4u, u1: vec4u, hasAlpha: bool) -> vec3u {
 @compute @workgroup_size(8, 8)
 fn encodeBc7Mode6(@builtin(global_invocation_id) gid: vec3u) {
   let bx = gid.x;
-  let by = gid.y;
-  if (bx >= params.blocksX || by >= params.blocksY) {
+  let localBy = gid.y;
+  let by = params.startBlockY + localBy;
+  let maxBy = select(params.blocksY, min(params.blocksY, params.startBlockY + params.stripBlocksY), params.stripBlocksY > 0u);
+  if (bx >= params.blocksX || by >= maxBy) {
     return;
   }
 
@@ -81,7 +83,7 @@ fn encodeBc7Mode6(@builtin(global_invocation_id) gid: vec3u) {
       mean = mean + c;
     }
   }
-  let outIndex = params.outOffsetBlocks + by * params.rowStrideBlocks + bx;
+  let outIndex = params.outOffsetBlocks + localBy * params.rowStrideBlocks + bx;
   if (all(maxC == minC)) {
     let color = vec4u(floor(minC + 0.5));
     outBlocks[outIndex] = vec4u(packEndpoints(color, color, minC.w < 254.0), 0u);

@@ -203,8 +203,21 @@ fn surfaceUv(input: SurfaceVertex) -> vec2f {
 }
 
 fn loadScore(address: vec2f, lod: i32) -> u32 {
-  if (address.x < 0. || address.x >= 36. || address.y < 0. || address.y >= 18.) { return 65535u; }
-  let cell = clamp(address, vec2f(0.), vec2f(35.99999, 17.99999));
+  if (address.y < 0. || address.y >= 18.) { return 65535u; }
+  var ax = address.x;
+  if (u.morph > .5) {
+    let lat = (.5 - address.y / 18.) * PI;
+    let halfSpan = 18. * cos(lat);
+    if (halfSpan <= 1e-5) { return 65535u; }
+    let rel = ax - 18.;
+    if (abs(rel) >= halfSpan) {
+      let span = 2. * halfSpan;
+      ax = 18. + (rel - floor((rel + halfSpan) / span) * span);
+    }
+  } else if (ax < 0. || ax >= 36.) {
+    return 65535u;
+  }
+  let cell = clamp(vec2f(ax, address.y), vec2f(0.), vec2f(35.99999, 17.99999));
   let slot = textureLoad(lookup, vec2i(floor(cell)), 0).r;
   if (slot == 65535u) { return 65535u; }
   let bank = slot / BANK_SIZE;
@@ -243,12 +256,10 @@ fn loadScoreBilinear(address: vec2f, lod: i32, cellStep: vec2f) -> ScoreSample {
     codes = loadScoreQuadBank(bank, local, layer, lod);
   } else {
     let invSize = 1. / size;
-    codes = vec4u(
-      loadScore((baseF + vec2f(.5, .5)) * invSize, lod),
-      loadScore((baseF + vec2f(1.5, .5)) * invSize, lod),
-      loadScore((baseF + vec2f(.5, 1.5)) * invSize, lod),
-      loadScore((baseF + vec2f(1.5, 1.5)) * invSize, lod),
-    );
+    for (var c = 0u; c < 4u; c++) {
+      let off = vec2f(f32(c & 1u) + .5, f32(c >> 1u) + .5);
+      codes[c] = loadScore((baseF + off) * invSize, lod);
+    }
   }
   let wx0 = 1. - f.x;
   let wy0 = 1. - f.y;
@@ -265,15 +276,15 @@ fn loadScoreBilinear(address: vec2f, lod: i32, cellStep: vec2f) -> ScoreSample {
   return ScoreSample(avg, wSum, density);
 }
 
-struct ScorePointSample {
-  score: f32,
-  valid: f32,
-}
-
 struct ScoreProjection {
   address: vec2f,
   dx: vec2f,
   dy: vec2f,
+}
+
+fn sinusoidalAddress(uv: vec2f) -> vec2f {
+  let latitude = (uv.y - .5) * PI;
+  return vec2f(18. + (uv.x - .5) * 36. * cos(latitude), (1. - uv.y) * 18.);
 }
 
 fn projectScoreUv(uv: vec2f, uvDx: vec2f, uvDy: vec2f) -> ScoreProjection {
@@ -286,54 +297,6 @@ fn projectScoreUv(uv: vec2f, uvDx: vec2f, uvDy: vec2f) -> ScoreProjection {
   return ScoreProjection(address, dx, dy);
 }
 
-fn sampleScoreTrilinear(address: vec2f, lodF: f32, cellStep: vec2f) -> ScoreSample {
-  let maxLod = i32(u.scoreMipCount) - 1;
-  let clamped = clamp(lodF, 0., f32(maxLod));
-  let lo = i32(floor(clamped));
-  let hi = min(lo + 1, maxLod);
-  let t = clamped - f32(lo);
-  let a = loadScoreBilinear(address, lo, cellStep);
-  if (hi == lo || t <= .001) { return a; }
-  let b = loadScoreBilinear(address, hi, cellStep);
-  if (a.valid <= .001 && b.valid <= .001) { return ScoreSample(0., 0., 0.); }
-  if (a.valid <= .001) { return ScoreSample(b.score, b.valid * t, b.density); }
-  if (b.valid <= .001) { return ScoreSample(a.score, a.valid * (1. - t), a.density); }
-  return ScoreSample(mix(a.score, b.score, t), mix(a.valid, b.valid, t), mix(a.density, b.density, t));
-}
-
-fn loadScorePointTrilinear(address: vec2f, lodF: f32) -> ScorePointSample {
-  if (address.x < 0. || address.x >= 36. || address.y < 0. || address.y >= 18.) { return ScorePointSample(0., 0.); }
-  let cell = clamp(address, vec2f(0.), vec2f(35.99999, 17.99999));
-  let slot = textureLoad(lookup, vec2i(floor(cell)), 0).r;
-  if (slot == 65535u) { return ScorePointSample(0., 0.); }
-  let bank = slot / BANK_SIZE;
-  let layer = i32(slot % BANK_SIZE);
-  let frac = fract(cell);
-  let maxLod = i32(u.scoreMipCount) - 1;
-  let clamped = clamp(lodF, 0., f32(maxLod));
-  let lo = i32(floor(clamped));
-  let hi = min(lo + 1, maxLod);
-  let t = clamped - f32(lo);
-  let sizeLo = TILE_SIZE >> u32(lo);
-  let pxLo = clamp(vec2i(frac * f32(sizeLo)), vec2i(0), vec2i(i32(sizeLo) - 1));
-  let cLo = loadScoreBank(bank, pxLo, layer, lo);
-  if (hi == lo || t <= .001) {
-    if (cLo == 65535u) { return ScorePointSample(0., 0.); }
-    return ScorePointSample(f32(cLo) / 65534., 1.);
-  }
-  let sizeHi = TILE_SIZE >> u32(hi);
-  let pxHi = clamp(vec2i(frac * f32(sizeHi)), vec2i(0), vec2i(i32(sizeHi) - 1));
-  let cHi = loadScoreBank(bank, pxHi, layer, hi);
-  let vLo = select(0., 1., cLo != 65535u);
-  let vHi = select(0., 1., cHi != 65535u);
-  let valid = mix(vLo, vHi, t);
-  if (valid <= .001) { return ScorePointSample(0., 0.); }
-  let sLo = select(0., f32(cLo) / 65534., cLo != 65535u);
-  let sHi = select(0., f32(cHi) / 65534., cHi != 65535u);
-  let score = (sLo * vLo * (1. - t) + sHi * vHi * t) / valid;
-  return ScorePointSample(score, valid);
-}
-
 fn sampleScore(uv: vec2f, uvDx: vec2f, uvDy: vec2f) -> ScoreSample {
   let proj = projectScoreUv(uv, uvDx, uvDy);
   let address = proj.address;
@@ -341,63 +304,88 @@ fn sampleScore(uv: vec2f, uvDx: vec2f, uvDy: vec2f) -> ScoreSample {
   let addressDy = proj.dy;
   let tileSizeF = f32(TILE_SIZE);
   let cellStep = max(abs(addressDx), abs(addressDy)) * tileSizeF;
-  if (u.preservePeaks <= .5) {
-    let s = loadScoreBilinear(address, 0, cellStep);
-    return ScoreSample(s.score, s.valid, 1.);
-  }
-  let dxLength = length(addressDx);
-  let dyLength = length(addressDy);
-  let majorLength = max(dxLength, dyLength);
-  let singleLodF = clamp(log2(max(1., majorLength * tileSizeF)), 0., u.scoreMipCount - 1.);
-  if (singleLodF <= .001) {
-    let s = loadScoreBilinear(address, 0, cellStep);
-    return ScoreSample(s.score, s.valid, 1.);
+  let maxLod = i32(u.scoreMipCount) - 1;
+
+  // Exact 2x2 SVD of the screen-to-sinusoidal Jacobian gives a rotation-invariant
+  // elliptical footprint (major/minor singular values and screen-space major axis).
+  var singleLodF = 0.;
+  var anisoRatio = 1.;
+  var width = 0.;
+  var span = 0.;
+  var gxy = 0.;
+  var diff = 0.;
+  if (u.preservePeaks > .5) {
+    let gxx = dot(addressDx, addressDx);
+    let gyy = dot(addressDy, addressDy);
+    gxy = dot(addressDx, addressDy);
+    let trace = gxx + gyy;
+    diff = gxx - gyy;
+    let disc = sqrt(diff * diff + 4. * gxy * gxy);
+    span = sqrt(max(0., .5 * (trace + disc)));
+    width = sqrt(max(0., .5 * (trace - disc)));
+    singleLodF = clamp(log2(max(1., span * tileSizeF)), 0., f32(maxLod));
+    anisoRatio = span / max(width, 1e-6);
   }
 
-  // Smoothly blend isotropic trilinear sampling with an anisotropic footprint walk along
-  // grazing limbs. Average valid coverage across taps so NO_SCORE boundaries never smear.
-  let xLonger = dxLength > dyLength;
-  let major = select(addressDy, addressDx, xLonger);
-  let crossStep = select(addressDx, addressDy, xLonger);
-  let axis = major / max(majorLength, .000001);
-  let span = majorLength + abs(dot(crossStep, axis));
-  let width = abs(axis.x * crossStep.y - axis.y * crossStep.x);
-  let anisoRatio = span / max(width, 1e-6);
-  let anisoW = smoothstep(1.35, 2.2, anisoRatio) * smoothstep(.05, .45, singleLodF);
+  // Smoothly transition into a compact wrapped-UV anisotropic footprint walk on grazing limbs
+  // (anisoRatio > 2.0) while keeping a single unified loop so loadScoreBilinear inlines once.
+  let anisoW = smoothstep(2.0, 2.8, anisoRatio) * smoothstep(.15, .55, singleLodF);
   let mipWeight = smoothstep(0., 2.2, singleLodF);
-  if (anisoW <= .001) {
-    let center = sampleScoreTrilinear(address, singleLodF, cellStep);
-    let balanced = mix(1., center.density, mipWeight * .45);
-    return ScoreSample(center.score, center.valid, balanced);
+
+  var uvMajor = vec2f(0.);
+  var taps = 1u;
+  var lodF = singleLodF;
+  if (anisoW > .001) {
+    let theta = .5 * atan2(2. * gxy, diff);
+    let screenMajor = vec2f(cos(theta), sin(theta));
+    uvMajor = (uvDx * screenMajor.x + uvDy * screenMajor.y) * anisoW;
+    let uvMajorLen = length(uvMajor);
+    if (uvMajorLen > .08) { uvMajor *= .08 / uvMajorLen; }
+    taps = select(3u, 4u, anisoRatio > 3.4);
+    let anisoLodF = clamp(log2(max(1., max(span / f32(taps), width) * tileSizeF)), 0., f32(maxLod));
+    lodF = mix(singleLodF, anisoLodF, anisoW);
   }
-  let maxTaps = select(7., 3., singleLodF >= 3.);
-  let anisoLodF = clamp(log2(max(1., max(span / maxTaps, width) * tileSizeF)), 0., u.scoreMipCount - 1.);
-  let taps = u32(clamp(2. * ceil((anisoRatio - 1.) * .5) + 1., 3., maxTaps));
+
+  let lo = i32(floor(lodF));
+  let hi = min(lo + 1, maxLod);
+  let frac = lodF - f32(lo);
+  let useTrilinear = hi != lo && frac > .001 && (taps == 1u || (frac > .12 && frac < .88));
+  let lodPasses = select(1u, 2u, useTrilinear);
+  let singleLod = select(lo, hi, !useTrilinear && hi != lo && frac >= .5);
+  let tapStep = select(vec2f(1.), cellStep, taps == 1u);
+
   var sumScore = 0.;
   var sumValid = 0.;
+  var sumDensity = 0.;
   var bestScore = 0.;
-  for (var tap = 0u; tap < taps; tap++) {
-    let offset = ((f32(tap) + .5) / f32(taps) - .5) * span;
-    let s = loadScorePointTrilinear(address + axis * offset, anisoLodF);
+  let totalSteps = taps * lodPasses;
+  for (var stepIdx = 0u; stepIdx < totalSteps; stepIdx++) {
+    let tap = select(stepIdx, stepIdx >> 1u, useTrilinear);
+    let isHi = useTrilinear && (stepIdx & 1u) != 0u;
+    let lod = select(singleLod, select(lo, hi, isHi), useTrilinear);
+    let lodW = select(1., select(1. - frac, frac, isHi), useTrilinear);
+    var tapAddress = address;
+    if (taps > 1u) {
+      let offset = (f32(tap) + .5) / f32(taps) - .5;
+      let rawTapUv = uv + uvMajor * offset;
+      let tapX = select(clamp(rawTapUv.x, 0., 1.), fract(rawTapUv.x), u.morph > .5);
+      tapAddress = sinusoidalAddress(vec2f(tapX, clamp(rawTapUv.y, .0001, .9999)));
+    }
+    let s = loadScoreBilinear(tapAddress, lod, tapStep);
     if (s.valid > .001) {
-      sumScore += s.score * s.valid;
-      sumValid += s.valid;
+      let vw = s.valid * lodW;
+      sumScore += s.score * vw;
+      sumValid += vw;
+      sumDensity += s.density * vw;
       bestScore = max(bestScore, s.score);
     }
   }
-  let anisoValid = sumValid / f32(taps);
-  let anisoAvg = select(0., sumScore / max(sumValid, 1e-4), sumValid > .001);
-  let anisoDensity = select(0., clamp(anisoAvg / max(bestScore, 1e-4), 0., 1.), sumValid > .001);
-  if (anisoW >= .999) {
-    if (anisoValid <= .001) { return ScoreSample(0., 0., 0.); }
-    let balanced = mix(1., anisoDensity, mipWeight * .45);
-    return ScoreSample(anisoAvg, anisoValid, balanced);
-  }
-  let center = sampleScoreTrilinear(address, singleLodF, cellStep);
-  let finalValid = mix(center.valid, anisoValid, anisoW);
+
+  let finalValid = sumValid / f32(taps);
   if (finalValid <= .001) { return ScoreSample(0., 0., 0.); }
-  let finalScore = (center.score * center.valid * (1. - anisoW) + anisoAvg * anisoValid * anisoW) / finalValid;
-  let rawDensity = mix(center.density, anisoDensity, anisoW);
+  let finalScore = sumScore / max(sumValid, 1e-4);
+  let avgDensity = sumDensity / max(sumValid, 1e-4);
+  let rawDensity = select(avgDensity, clamp(finalScore / max(bestScore, 1e-4), 0., 1.) * avgDensity, taps > 1u);
   let balanced = mix(1., rawDensity, mipWeight * .45);
   return ScoreSample(finalScore, finalValid, balanced);
 }
@@ -516,7 +504,7 @@ fn sampleEarthImagery(uv: vec2f, uvDx: vec2f, uvDy: vec2f, coast: f32) -> EarthI
   let imgDx = vec2f(uvDx.x, -uvDx.y);
   let imgDy = vec2f(uvDy.x, -uvDy.y);
   let coarseLand = smoothstep(-.25, .25, coast);
-  var outColor = textureSampleGrad(earth, geographicSampler, imgUv, imgDx, imgDy).rgb;
+  var outColor = vec3f(0.);
   var outTileW = 0.;
   var outLand = coarseLand;
   var outNormal = vec3f(0., 0., 1.);
@@ -552,7 +540,7 @@ fn sampleEarthImagery(uv: vec2f, uvDx: vec2f, uvDy: vec2f, coast: f32) -> EarthI
       if (fade >= .999) {
         if (primary.w > .001) {
           let w = primary.w * u.earthTilesReady;
-          outColor = mix(outColor, primary.rgb, w);
+          outColor = primary.rgb;
           outTileW = w;
           outLand = mix(coarseLand, primary.land, w);
         }
@@ -561,56 +549,65 @@ fn sampleEarthImagery(uv: vec2f, uvDx: vec2f, uvDy: vec2f, coast: f32) -> EarthI
         let parent = sampleEarthAlbedoSlot(entry.b, entry.a, cell, tileCoord, imgDx, imgDy, cosLat);
         let pW = parent.w * parentFade * u.earthTilesReady;
         let cW = primary.w * u.earthTilesReady;
-        let parentColor = mix(outColor, parent.rgb, pW);
-        let childColor = mix(outColor, primary.rgb, cW);
-        let parentLand = mix(coarseLand, parent.land, pW);
-        let childLand = mix(coarseLand, primary.land, cW);
-        outColor = mix(parentColor, childColor, fade);
-        outTileW = mix(pW, cW, fade);
-        outLand = mix(parentLand, childLand, fade);
+        let w = mix(pW, cW, fade);
+        if (w > .001) {
+          let mixT = clamp((cW * fade) / w, 0., 1.);
+          outColor = mix(parent.rgb, primary.rgb, mixT);
+          outTileW = w;
+          let parentLand = mix(coarseLand, parent.land, pW);
+          let childLand = mix(coarseLand, primary.land, cW);
+          outLand = mix(parentLand, childLand, fade);
+        }
       } else if (primary.w * fade > .001) {
         let w = primary.w * fade * u.earthTilesReady;
-        outColor = mix(outColor, primary.rgb, w);
+        outColor = primary.rgb;
         outTileW = w;
         outLand = mix(coarseLand, primary.land, w);
       }
     }
 
-    // Bottom half of earthTilePage: 60 m Copernicus 10-bit DEM tangent-space normals
-    let nEntry = textureLoad(earthTilePage, cell + vec2i(0, halfH), 0);
+    // Bottom half of earthTilePage: 60 m Copernicus 10-bit DEM tangent-space normals (land only)
     let polarNormalSafe = smoothstep(.03, .12, cosLat);
-    if (nEntry.r < 255u && polarNormalSafe > .001) {
-      var nSlot = nEntry.r;
-      var nLevel = nEntry.g;
-      let nGrad0 = baseGrid * exp2(f32(nLevel)) * innerScale;
-      let nd0x = imgDx * nGrad0;
-      let nd0y = imgDy * nGrad0;
-      let nMip0 = log2(max(1., max(length(vec2f(nd0x.x * cosLat, nd0x.y)), length(vec2f(nd0y.x * cosLat, nd0y.y))) * VIRTUAL_TILE_SIZE));
-      var usedNFallback = false;
-      if (nMip0 > 1.75 && nEntry.b < 255u) {
-        nSlot = nEntry.b;
-        nLevel = nEntry.a;
-        usedNFallback = true;
-      }
-      let nFade = earthSlotFade(160u + nSlot);
-      let primaryN = sampleEarthNormalSlot(nSlot, nLevel, cell, tileCoord, imgDx, imgDy, cosLat);
-      if (nFade >= .999) {
-        outNormal = primaryN.xyz;
-        outNormalW = primaryN.w * polarNormalSafe * u.earthTilesReady;
-      } else if (!usedNFallback && nEntry.b < 255u) {
-        let parentNFade = earthSlotFade(160u + nEntry.b);
-        let parentN = sampleEarthNormalSlot(nEntry.b, nEntry.a, cell, tileCoord, imgDx, imgDy, cosLat);
-        let pNW = parentN.w * parentNFade;
-        let cNW = primaryN.w;
-        let nwSum = pNW * (1. - nFade) + cNW * nFade;
-        let nMixT = select(1., (cNW * nFade) / max(1e-5, nwSum), nwSum > 1e-4);
-        outNormal = normalize(mix(parentN.xyz, primaryN.xyz, nMixT));
-        outNormalW = mix(pNW, cNW, nFade) * polarNormalSafe * u.earthTilesReady;
-      } else {
-        outNormal = primaryN.xyz;
-        outNormalW = primaryN.w * nFade * polarNormalSafe * u.earthTilesReady;
+    if (outLand > .01 && polarNormalSafe > .001) {
+      let nEntry = textureLoad(earthTilePage, cell + vec2i(0, halfH), 0);
+      if (nEntry.r < 255u) {
+        var nSlot = nEntry.r;
+        var nLevel = nEntry.g;
+        let nGrad0 = baseGrid * exp2(f32(nLevel)) * innerScale;
+        let nd0x = imgDx * nGrad0;
+        let nd0y = imgDy * nGrad0;
+        let nMip0 = log2(max(1., max(length(vec2f(nd0x.x * cosLat, nd0x.y)), length(vec2f(nd0y.x * cosLat, nd0y.y))) * VIRTUAL_TILE_SIZE));
+        var usedNFallback = false;
+        if (nMip0 > 1.75 && nEntry.b < 255u) {
+          nSlot = nEntry.b;
+          nLevel = nEntry.a;
+          usedNFallback = true;
+        }
+        let nFade = earthSlotFade(160u + nSlot);
+        let primaryN = sampleEarthNormalSlot(nSlot, nLevel, cell, tileCoord, imgDx, imgDy, cosLat);
+        if (nFade >= .999) {
+          outNormal = primaryN.xyz;
+          outNormalW = primaryN.w * polarNormalSafe * u.earthTilesReady;
+        } else if (!usedNFallback && nEntry.b < 255u) {
+          let parentNFade = earthSlotFade(160u + nEntry.b);
+          let parentN = sampleEarthNormalSlot(nEntry.b, nEntry.a, cell, tileCoord, imgDx, imgDy, cosLat);
+          let pNW = parentN.w * parentNFade;
+          let cNW = primaryN.w;
+          let nwSum = pNW * (1. - nFade) + cNW * nFade;
+          let nMixT = select(1., (cNW * nFade) / max(1e-5, nwSum), nwSum > 1e-4);
+          outNormal = normalize(mix(parentN.xyz, primaryN.xyz, nMixT));
+          outNormalW = mix(pNW, cNW, nFade) * polarNormalSafe * u.earthTilesReady;
+        } else {
+          outNormal = primaryN.xyz;
+          outNormalW = primaryN.w * nFade * polarNormalSafe * u.earthTilesReady;
+        }
       }
     }
+  }
+  // Skip the 8K orbital texture fetch whenever a high-res virtual tile has full opaque coverage.
+  if (outTileW < .999) {
+    let baseEarth = textureSampleGrad(earth, geographicSampler, imgUv, imgDx, imgDy).rgb;
+    outColor = mix(baseEarth, outColor, outTileW);
   }
   return EarthImagery(outColor, outTileW, outLand, outNormal, outNormalW);
 }
@@ -661,20 +658,23 @@ fn oceanWindRoughness(n: vec3f, nDx: vec3f, nDy: vec3f) -> f32 {
   if (w0 <= .001 && w1 <= .001 && w2 <= .001) { return OCEAN_WIND_MEAN_ROUGHNESS; }
   var warp = vec3f(0.);
   if (wWarp > .001) {
-    warp = (vec3f(
-      oceanNoise3(flow * 5.2 + vec3f(3.1, 1.7, 5.3)),
-      oceanNoise3(flow * 5.2 + vec3f(8.4, 2.9, 1.2)),
-      oceanNoise3(flow * 5.2 + vec3f(1.5, 7.6, 4.8)),
-    ) - vec3f(.5)) * wWarp;
+    let warpOffsets = array<vec3f, 3>(vec3f(3.1, 1.7, 5.3), vec3f(8.4, 2.9, 1.2), vec3f(1.5, 7.6, 4.8));
+    for (var i = 0u; i < 3u; i++) {
+      warp[i] = (oceanNoise3(flow * 5.2 + warpOffsets[i]) - .5) * wWarp;
+    }
   }
   let p = flow + warp * .22;
-  var o0 = .5;
-  if (w0 > .001) { o0 = mix(.5, oceanNoise3(p * 7.5), w0); }
-  var o1 = .5;
-  if (w1 > .001) { o1 = mix(.5, oceanNoise3(p * 17.5 + vec3f(4.2, 1.9, 6.7)), w1); }
-  var o2 = .5;
-  if (w2 > .001) { o2 = mix(.5, oceanNoise3(p * 38. + vec3f(9.1, 5.3, 2.4)), w2); }
-  let wind = o0 * .52 + o1 * .32 + o2 * .16;
+  let freqs = array<f32, 3>(7.5, 17.5, 38.);
+  let octWeights = array<f32, 3>(w0, w1, w2);
+  let octMix = array<f32, 3>(.52, .32, .16);
+  let octOffsets = array<vec3f, 3>(vec3f(0.), vec3f(4.2, 1.9, 6.7), vec3f(9.1, 5.3, 2.4));
+  var wind = 0.;
+  for (var i = 0u; i < 3u; i++) {
+    let wi = octWeights[i];
+    var oi = .5;
+    if (wi > .001) { oi = mix(.5, oceanNoise3(p * freqs[i] + octOffsets[i]), wi); }
+    wind += oi * octMix[i];
+  }
   return mix(.66, 1.52, smoothstep(.24, .78, wind));
 }
 
@@ -710,7 +710,8 @@ fn evalEarthPalette(sample: ScoreSample) -> f32 {
 fn evalHeatColor(displayPalette: f32, palette: f32, localRelief: f32, contour: f32, pGrad: f32, showIso: bool) -> vec3f {
   // Day/night-independent local relief hillshade draped onto the heatmap so mountains,
   // ridges, and basins stay legible beneath highlighted scores.
-  let reliefShade = mix(1., localRelief, .55 * (1. - .60 * pow(displayPalette, 3.)));
+  let dp3 = displayPalette * displayPalette * displayPalette;
+  let reliefShade = mix(1., localRelief, .55 * (1. - .60 * dp3));
   var heat = magma(displayPalette) * reliefShade;
   // Let subtle elevation contours etch through zoomed-in hotspots.
   heat = mix(heat, heat * .80, contour * u.contourOpacity * .38);
@@ -881,11 +882,12 @@ fn shadeEarth(
     let sssTint = mix(vec3f(.025, .145, .185), clamp(satellite * vec3f(.32, .56, .58), vec3f(.02, .10, .14), vec3f(.12, .28, .30)), .45);
     waterSssLinear = sssTint * sssDepth * sssSun * .11 * waterMask * (1. - coverage);
   }
-  let contour = select(
-    0.,
-    terrainContoursSplit(height, hGrad, u.landContourInterval, u.depthContourInterval, u.contourDetail, u.pixelRatio),
-    u.contourOpacity > .001,
-  );
+  var contour = 0.;
+  if (u.contourOpacity > .001) {
+    contour = terrainContoursSplit(
+      height, hGrad, u.landContourInterval, u.depthContourInterval, u.contourDetail, u.pixelRatio,
+    );
+  }
   let contourColor = select(vec3f(.40, .43, .47), vec3f(.24, .44, .58), height < 0.);
   background = mix(background, contourColor, contour * u.contourOpacity * select(.55, 1., u.showImagery < .5 && u.earthReady < .5));
   let coastPixels = abs(coast) / max(.0001, coastGrad);
@@ -930,11 +932,15 @@ fn shadeEarth(
     specLinear = specRaw / (vec3f(1.) + specRaw * .10);
   }
   let fresnel = pow(oneMinusV, 4.2);
-  let horizon = pow(oneMinusV, 8.0);
+  let omv2 = oneMinusV * oneMinusV;
+  let omv4 = omv2 * omv2;
+  let horizon = omv4 * omv4;
   // Subtle warm sunset scatter along the grazing terminator limb, boosted by Mie forward scatter when backlit.
-  let backScatter = pow(max(0., dot(-V, L)), 5.0);
+  let bs = max(0., dot(-V, L));
+  let bs2 = bs * bs;
+  let backScatter = bs2 * bs2 * bs;
   let tw = (ndotl + .01) / .13;
-  let twilight = exp(-(tw * tw)) * pow(oneMinusV, 4.2) * (1. + 2.4 * backScatter);
+  let twilight = exp(-(tw * tw)) * fresnel * (1. + 2.4 * backScatter);
   let atmoLinear = (
     vec3f(.20, .52, 1.0) * (fresnel * .28 + horizon * .52) * sunDay +
     vec3f(1., .42, .12) * twilight * .13 +
@@ -943,15 +949,21 @@ fn shadeEarth(
   let baseLinear = toLinear(background);
   let litLinear = baseLinear * lightLinear;
   let pGrad = max(1e-4, pGradIn);
+  var contextHeat = vec3f(0.);
+  if (contextCoverage > .001) {
+    contextHeat = magma(.08 + .11 * sqrt(contextStrength));
+  }
+  var heat = vec3f(0.);
+  if (coverage > .001) {
+    heat = evalHeatColor(displayPalette, palette, localRelief, contour, pGrad, visibleScore && best > base);
+  }
   var result: vec3f;
   if (u.hdr > .5) {
     var surfaceLinear = litLinear + waterSssLinear + specLinear;
     if (contextCoverage > .001) {
-      let contextHeat = magma(.08 + .11 * sqrt(contextStrength));
       surfaceLinear = mix(surfaceLinear, toLinear(contextHeat), contextCoverage);
     }
     if (coverage > .001) {
-      let heat = evalHeatColor(displayPalette, palette, localRelief, contour, pGrad, visibleScore && best > base);
       let heatLinear = toLinear(clamp(heat, vec3f(0.), vec3f(1.))) * mix(.68, 1.16, farEmberFade);
       let peakGlow = pow(select(strength, palette, automatic), 5.5) * densityMod * farEmberFade;
       let ember = mix(heatLinear, vec3f(1., .58, .14), .28) * (u.emission * 1.15 * peakGlow);
@@ -961,11 +973,9 @@ fn shadeEarth(
   } else {
     var litDisplay = pow(max(litLinear, vec3f(0.)), vec3f(1. / 2.2));
     if (contextCoverage > .001) {
-      let contextHeat = magma(.08 + .11 * sqrt(contextStrength));
       litDisplay = mix(litDisplay, contextHeat, contextCoverage);
     }
     if (coverage > .001) {
-      let heat = evalHeatColor(displayPalette, palette, localRelief, contour, pGrad, visibleScore && best > base);
       litDisplay = mix(litDisplay, heat, coverage);
     }
     result = litDisplay + pow(max(waterSssLinear + specLinear + atmoLinear, vec3f(0.)), vec3f(1. / 2.2));

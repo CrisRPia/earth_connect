@@ -221,6 +221,7 @@ export class PostProcess {
     const { high: bank } = this.targets.requireReady()
     bank.hasMultisample = false
     bank.backdropValid = false
+    bank.needsStaticAtmosphere = false
     const { color, depth } = this.passes
     color.view = bank.multisample.view
     color.resolveTarget = bank.scene.view
@@ -243,6 +244,7 @@ export class PostProcess {
     const backdrop = this.targets.ensureBackdrop(bank, pipelines.backdropBlit)
     bank.hasMultisample = false
     bank.backdropValid = Boolean(backdrop)
+    bank.needsStaticAtmosphere = false
     const { color, depth } = this.passes
     color.view = bank.multisample.view
     color.resolveTarget = backdrop?.view
@@ -423,9 +425,7 @@ export class PostProcess {
       Boolean(activeOrbits),
     )
     const motion = motionInput ? this.encodeMotion(encoder, ready, motionInput, activeOrbits) : null
-    if (redrawSurface && p.postMotionAtmospheres) {
-      p.postMotionAtmospheres(encoder, bank.multisample.view, bank.scene.view, motion?.view ?? null, bank.depth.view)
-    }
+    const restoredAtmosphere = this.encodePostMotionAtmospheres(encoder, bank, p, redrawSurface, motion)
     const staticResolved = this.resolveStaticMarkers(
       encoder,
       ready,
@@ -435,7 +435,31 @@ export class PostProcess {
       redrawSurface && !motion,
     )
     bank.annotationsUpdated = false
-    return staticResolved ? 'static' : motion
+    return staticResolved || restoredAtmosphere ? 'static' : motion
+  }
+
+  private encodePostMotionAtmospheres(
+    encoder: GPUCommandEncoder,
+    bank: RenderBank,
+    p: Presentation,
+    redrawSurface: boolean,
+    motion: SceneBindings | null,
+  ) {
+    if (redrawSurface) {
+      if (motion && p.postMotionAtmospheres) {
+        p.postMotionAtmospheres(encoder, bank.multisample.view, bank.scene.view, motion.view, bank.depth.view)
+        bank.needsStaticAtmosphere = true
+      } else {
+        bank.needsStaticAtmosphere = false
+      }
+      return false
+    }
+    if (!motion && bank.needsStaticAtmosphere && p.postMotionAtmospheres) {
+      p.postMotionAtmospheres(encoder, bank.multisample.view, bank.scene.view, null, bank.depth.view)
+      bank.needsStaticAtmosphere = false
+      return true
+    }
+    return false
   }
 
   private resolveStaticMarkers(

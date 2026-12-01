@@ -1,5 +1,6 @@
 import { strict as assert } from 'node:assert'
 import test from 'node:test'
+import { BC7_TARGET_STRIP_BLOCKS, computeBc7StripPlan } from '../src/shader-test/bc7Layout.ts'
 import { Av1Height10Decoder, Ecv3ChunkCache, ecv3TileKey } from '../src/shader-test/ecv3.ts'
 import { Ecv3TileScheduler } from '../src/shader-test/ecv3TileScheduler.ts'
 import {
@@ -8,7 +9,7 @@ import {
   type Ecv3BodyState,
   type Ecv3TileJob,
 } from '../src/shader-test/ecv3TileTypes.ts'
-import { GpuWorkScheduler } from '../src/shader-test/gpuWorkScheduler.ts'
+import { acquireGpuFrameGuard, GpuWorkScheduler, isGpuFrameGuarded } from '../src/shader-test/gpuWorkScheduler.ts'
 import { intersectUnitSphere } from '../src/shader-test/virtual-tiles.ts'
 
 function fakeDevice() {
@@ -380,4 +381,360 @@ test('Av1Height10Decoder batches bursts in priority order, skips stale tiles, an
     g.VideoDecoder = origVD
     g.EncodedVideoChunk = origEVC
   }
+})
+
+function fakeEncoderDevice() {
+  const base = fakeDevice()
+  let encodersCreated = 0
+  let submits = 0
+  const device = Object.assign(base.device, {
+    createCommandEncoder() {
+      encodersCreated++
+      return {
+        finish: () => ({ id: encodersCreated }) as unknown as GPUCommandBuffer,
+      } as unknown as GPUCommandEncoder
+    },
+  })
+  const origQueue = base.device.queue
+  Object.defineProperty(device, 'queue', {
+    value: {
+      onSubmittedWorkDone: origQueue.onSubmittedWorkDone.bind(origQueue),
+      submit() {
+        submits++
+      },
+    },
+  })
+  return {
+    ...base,
+    device,
+    get encodersCreated() {
+      return encodersCreated
+    },
+    get submits() {
+      return submits
+    },
+  }
+}
+
+test('runUnits enforces priority order, shares one command encoder per batch, and awaits the final fence', async () => {
+  const gpu = fakeEncoderDevice()
+  const idleCallbacks: (() => void)[] = []
+  const scheduler = new GpuWorkScheduler(gpu.device, {
+    now: () => 1000,
+    scheduleIdle: fn => {
+      idleCallbacks.push(fn)
+      return () => {
+        const idx = idleCallbacks.indexOf(fn)
+        if (idx >= 0) idleCallbacks.splice(idx, 1)
+      }
+    },
+    maxIdleUnits: 4,
+  })
+
+  const order: string[] = []
+  let bootDone = false
+  let interactiveDone = false
+
+  const bootJob = scheduler
+    .runUnits({
+      priority: 'boot',
+      count: 3,
+      run(i, batch) {
+        batch.getEncoder()
+        order.push(`boot:${i}`)
+      },
+    })
+    .then(() => {
+      bootDone = true
+    })
+
+  const streamingJob = scheduler.runUnits({
+    priority: 'streaming',
+    count: 2,
+    run(i, batch) {
+      batch.getEncoder()
+      order.push(`stream:${i}`)
+    },
+  })
+
+  const interactiveJob = scheduler
+    .runUnits({
+      priority: 'interactive',
+      count: 2,
+      run(i, batch) {
+        batch.getEncoder()
+        order.push(`interactive:${i}`)
+      },
+    })
+    .then(() => {
+      interactiveDone = true
+    })
+
+  assert.equal(idleCallbacks.length, 1)
+  // Batch 1 (maxIdleUnits = 4): both interactive units, then both streaming units, sharing 1 encoder & 1 submit.
+  idleCallbacks.shift()?.()
+  assert.deepEqual(order, ['interactive:0', 'interactive:1', 'stream:0', 'stream:1'])
+  assert.equal(gpu.encodersCreated, 1)
+  assert.equal(gpu.submits, 1)
+  // Final fence has not resolved yet.
+  await Promise.resolve()
+  assert.equal(interactiveDone, false)
+
+  gpu.flushNextFence()
+  await Promise.all([interactiveJob, streamingJob])
+  assert.equal(interactiveDone, true)
+  assert.equal(bootDone, false)
+
+  // Batch 2 drains all 3 boot units.
+  assert.equal(idleCallbacks.length, 1)
+  idleCallbacks.shift()?.()
+  assert.deepEqual(order, ['interactive:0', 'interactive:1', 'stream:0', 'stream:1', 'boot:0', 'boot:1', 'boot:2'])
+  assert.equal(gpu.encodersCreated, 2)
+  assert.equal(gpu.submits, 2)
+  assert.equal(bootDone, false)
+
+  gpu.flushNextFence()
+  await bootJob
+  assert.equal(bootDone, true)
+  scheduler.dispose()
+})
+
+test('runUnits cancels cleanly mid-job on AbortSignal and isolates per-job errors', async () => {
+  const gpu = fakeEncoderDevice()
+  const idleCallbacks: (() => void)[] = []
+  const scheduler = new GpuWorkScheduler(gpu.device, {
+    now: () => 1000,
+    scheduleIdle: fn => {
+      idleCallbacks.push(fn)
+      return () => {
+        const idx = idleCallbacks.indexOf(fn)
+        if (idx >= 0) idleCallbacks.splice(idx, 1)
+      }
+    },
+    maxIdleUnits: 2,
+  })
+
+  const controller = new AbortController()
+  const ranAbort: number[] = []
+  const abortedJob = scheduler.runUnits({
+    priority: 'boot',
+    count: 5,
+    signal: controller.signal,
+    run(i, batch) {
+      batch.getEncoder()
+      ranAbort.push(i)
+    },
+  })
+
+  // Batch 1 executes units 0 and 1, then aborts before fence 1 completes.
+  idleCallbacks.shift()?.()
+  assert.deepEqual(ranAbort, [0, 1])
+  controller.abort(new DOMException('Cancelled', 'AbortError'))
+  await assert.rejects(abortedJob, { name: 'AbortError' })
+  gpu.flushNextFence()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(idleCallbacks.length, 0, 'cancelled job must not schedule further slices')
+
+  // Error isolation: a throwing job rejects itself while a sibling job finishes cleanly.
+  const healthyUnits: number[] = []
+  const failingJob = scheduler.runUnits({
+    priority: 'interactive',
+    count: 2,
+    run(i) {
+      if (i === 0) throw new Error('boom')
+    },
+  })
+  const healthyJob = scheduler.runUnits({
+    priority: 'boot',
+    count: 2,
+    run(i, batch) {
+      batch.getEncoder()
+      healthyUnits.push(i)
+    },
+  })
+
+  idleCallbacks.shift()?.()
+  await assert.rejects(failingJob, { message: 'boom' })
+  assert.deepEqual(healthyUnits, [0, 1])
+  gpu.flushNextFence()
+  await healthyJob
+  scheduler.dispose()
+})
+
+test('global GPU frame guard paces slices adaptively and resumes full idle bursts on release', async () => {
+  const gpu = fakeEncoderDevice()
+  let nowMs = 100
+  const idleCallbacks: (() => void)[] = []
+  const scheduler = new GpuWorkScheduler(gpu.device, {
+    now: () => nowMs,
+    scheduleIdle: fn => {
+      idleCallbacks.push(fn)
+      return () => {
+        const idx = idleCallbacks.indexOf(fn)
+        if (idx >= 0) idleCallbacks.splice(idx, 1)
+      }
+    },
+    initialGuardedUnits: 2,
+    maxGuardedUnits: 4,
+    maxIdleUnits: 16,
+    guardedSliceBudgetMs: 6,
+  })
+
+  assert.equal(isGpuFrameGuarded(), false)
+  assert.equal(scheduler.sliceBudgetMs(35), 35)
+
+  const release1 = acquireGpuFrameGuard()
+  const release2 = acquireGpuFrameGuard()
+  try {
+    assert.equal(isGpuFrameGuarded(), true)
+    assert.equal(scheduler.sliceBudgetMs(35), 6)
+
+    const ran: number[] = []
+    const job = scheduler.runUnits({
+      priority: 'boot',
+      count: 15,
+      run(i, batch) {
+        batch.getEncoder()
+        ran.push(i)
+      },
+    })
+
+    // First guarded drain submits only initialGuardedUnits = 2 (never full idle 16).
+    idleCallbacks.shift()?.()
+    assert.equal(ran.length, 2)
+
+    // Fast fence (2 ms <= 6 ms) ramps guarded batch size up: 2 -> 3.
+    nowMs += 2
+    gpu.flushNextFence()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(scheduler.currentGuardedBatchUnits, 3)
+
+    // Second guarded drain submits 3 units.
+    idleCallbacks.shift()?.()
+    assert.equal(ran.length, 5)
+
+    // Slow fence (> 1.5 * guardedSliceBudgetMs = 9 ms) halves guarded batch size: 3 -> 1.
+    nowMs += 12
+    gpu.flushNextFence()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(scheduler.currentGuardedBatchUnits, 1)
+
+    // Releasing only one of two nested guards (including duplicate call) keeps guarded mode active.
+    release1()
+    release1()
+    assert.equal(isGpuFrameGuarded(), true)
+    idleCallbacks.shift()?.()
+    assert.equal(ran.length, 6)
+    nowMs += 2
+    gpu.flushNextFence()
+    await new Promise(resolve => setTimeout(resolve, 0))
+
+    // Releasing the final guard kicks the remaining 9 units in one full idle burst via microtask.
+    release2()
+    assert.equal(isGpuFrameGuarded(), false)
+    assert.equal(scheduler.sliceBudgetMs(35), 35)
+    await Promise.resolve()
+    assert.equal(ran.length, 15)
+    gpu.flushNextFence()
+    await job
+  } finally {
+    release1()
+    release2()
+    scheduler.dispose()
+  }
+})
+
+test('computeBc7StripPlan partitions 8K and odd mip chains contiguously with bounded staging memory', () => {
+  const plan8k = computeBc7StripPlan(8192, 4096, 14)
+  assert.equal(plan8k.units.length, 11, '8K×4K should split into 8 mip0 + 2 mip1 + 1 coalesced tail unit')
+  assert.equal(plan8k.maxUnitBytes, BC7_TARGET_STRIP_BLOCKS * 16)
+  assert.ok(
+    plan8k.maxUnitBytes * 10 < plan8k.layout.totalBytes,
+    'staging buffer must be >10x smaller than full mip chain',
+  )
+
+  for (const [width, height, mips] of [
+    [8192, 4096, 14],
+    [4096, 2048, 13],
+    [1000, 777, 10],
+    [5, 3, 3],
+  ] as const) {
+    const plan = computeBc7StripPlan(width, height, mips)
+    const stripsByMip = new Map<number, (typeof plan.units)[number]['strips']>()
+    let expectedParamIndex = 0
+    for (const unit of plan.units) {
+      let localOffset = 0
+      for (const strip of unit.strips) {
+        assert.equal(strip.paramIndex, expectedParamIndex++)
+        assert.equal(strip.localOffsetBlocks, localOffset)
+        assert.equal(strip.localOffsetBytes, localOffset * 16)
+        assert.equal(strip.startBlockY % 8, 0)
+        localOffset += strip.blocks
+        const list = stripsByMip.get(strip.mip.mip) ?? []
+        list.push(strip)
+        stripsByMip.set(strip.mip.mip, list)
+      }
+      assert.equal(localOffset, unit.totalBlocks)
+      assert.ok(unit.totalBytes <= plan.maxUnitBytes)
+    }
+    assert.equal(expectedParamIndex, plan.totalStrips)
+    for (const mip of plan.layout.mips) {
+      const list = stripsByMip.get(mip.mip) ?? []
+      assert.ok(list.length >= 1, `mip ${mip.mip} must have at least one strip`)
+      let cursor = 0
+      for (const strip of list) {
+        assert.equal(strip.startBlockY, cursor, `mip ${mip.mip} strips must be contiguous`)
+        assert.ok(strip.stripBlocksY > 0)
+        cursor += strip.stripBlocksY
+      }
+      assert.equal(cursor, mip.blocksY, `mip ${mip.mip} strips must cover full blocksY`)
+    }
+  }
+})
+
+test('post-frame batches hold steady near budget and back off before missing vsync', async () => {
+  const { device, flushNextFence } = fakeDevice()
+  let nowMs = 100
+  const scheduler = new GpuWorkScheduler(device, {
+    now: () => nowMs,
+    scheduleIdle: () => () => {},
+    initialUnits: 3,
+    maxActiveUnits: 4,
+    maxIdleUnits: 6,
+  })
+  let pending = 12
+  scheduler.register({
+    hasWork: () => pending > 0,
+    runUnit: () => {
+      pending--
+      return true
+    },
+  })
+
+  // Slow fence (> 13.5 ms) backs off proactively even without a frame overrun.
+  scheduler.notifyFrameSubmitted(nowMs)
+  await Promise.resolve()
+  nowMs += 14.5
+  flushNextFence()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(scheduler.currentBatchUnits, 2)
+
+  // Mid-range fence (10–13.5 ms) holds steady without ramping into the vsync deadline.
+  nowMs += 3
+  scheduler.notifyFrameSubmitted(nowMs)
+  await Promise.resolve()
+  nowMs += 11.5
+  flushNextFence()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(scheduler.currentBatchUnits, 2)
+
+  // Fast fence (<= 10 ms) ramps back up.
+  nowMs += 6
+  scheduler.notifyFrameSubmitted(nowMs)
+  await Promise.resolve()
+  nowMs += 7
+  flushNextFence()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(scheduler.currentBatchUnits, 3)
+  scheduler.dispose()
 })

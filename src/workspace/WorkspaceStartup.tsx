@@ -11,6 +11,9 @@ const mb = (bytes: number) => decimal.format(bytes / 1_000_000)
 // Hold route-transition overlay long enough after the constellation logo finishes
 // fading in (~360ms) so fast transitions never flash and cut away abruptly.
 const MIN_TRANSITION_LOGO_HOLD_MS = 550
+// Cap how long warm-cache startup waits for ConstellationLogo's first painted frame
+// before launching heavy main-device WebGPU initialization.
+const MAX_LOGO_FIRST_PAINT_WAIT_MS = 250
 
 type StartupProps = {
   open(assets: WorkspaceAssets, onReady: (ready?: boolean) => void, signal: AbortSignal): Promise<ReactNode>
@@ -64,6 +67,38 @@ function useTransitionReveal() {
   return { scheduleTransitionReveal, markLogoReady, resetLogoTime, cancelReveal }
 }
 
+function useLogoFirstPaint() {
+  const logoReadyRef = useRef(false)
+  const logoWaitersRef = useRef<Set<() => void>>(new Set())
+
+  const notifyLogoFirstPaint = useCallback(() => {
+    logoReadyRef.current = true
+    for (const notify of [...logoWaitersRef.current]) notify()
+    logoWaitersRef.current.clear()
+  }, [])
+
+  const resetLogoFirstPaint = useCallback(() => {
+    logoReadyRef.current = false
+  }, [])
+
+  const waitForLogoFirstPaint = useCallback((signal: AbortSignal): Promise<void> => {
+    if (logoReadyRef.current || signal.aborted) return Promise.resolve()
+    return new Promise<void>(resolve => {
+      const done = () => {
+        window.clearTimeout(timer)
+        logoWaitersRef.current.delete(done)
+        signal.removeEventListener('abort', done)
+        resolve()
+      }
+      const timer = window.setTimeout(done, MAX_LOGO_FIRST_PAINT_WAIT_MS)
+      logoWaitersRef.current.add(done)
+      signal.addEventListener('abort', done, { once: true })
+    })
+  }, [])
+
+  return { notifyLogoFirstPaint, resetLogoFirstPaint, waitForLogoFirstPaint }
+}
+
 function useStartupView(open: StartupProps['open'], setError: (error: string) => void) {
   const [workspace, setWorkspace] = useState<{ id: number; view: ReactNode }>()
   const [ready, setReady] = useState(false)
@@ -74,6 +109,7 @@ function useStartupView(open: StartupProps['open'], setError: (error: string) =>
   const nextView = useRef(0)
   const readyToken = useRef(0)
   const isTransitioningRef = useRef(false)
+  const { notifyLogoFirstPaint, resetLogoFirstPaint, waitForLogoFirstPaint } = useLogoFirstPaint()
   const { scheduleTransitionReveal, markLogoReady, resetLogoTime, cancelReveal } = useTransitionReveal()
 
   const openView = useCallback(
@@ -95,6 +131,7 @@ function useStartupView(open: StartupProps['open'], setError: (error: string) =>
         cancelReveal()
         if (!isReady) {
           isTransitioningRef.current = true
+          resetLogoFirstPaint()
           resetLogoTime()
           setTransitioning(true)
           setReady(false)
@@ -136,13 +173,14 @@ function useStartupView(open: StartupProps['open'], setError: (error: string) =>
         if (isCurrent()) setError(cause instanceof Error ? cause.message : String(cause))
       }
     },
-    [open, setError, resetLogoTime, cancelReveal, scheduleTransitionReveal],
+    [open, setError, resetLogoFirstPaint, resetLogoTime, cancelReveal, scheduleTransitionReveal],
   )
 
   const handleLogoReady = useCallback(() => {
+    notifyLogoFirstPaint()
     setLogoReady(true)
     markLogoReady()
-  }, [markLogoReady])
+  }, [notifyLogoFirstPaint, markLogoReady])
 
   const clearView = useCallback(() => {
     nextView.current++
@@ -152,6 +190,7 @@ function useStartupView(open: StartupProps['open'], setError: (error: string) =>
   function resetView() {
     clearView()
     readyToken.current++
+    resetLogoFirstPaint()
     setReady(false)
     setTransitioning(false)
     setLogoReady(false)
@@ -171,6 +210,7 @@ function useStartupView(open: StartupProps['open'], setError: (error: string) =>
     logoDismissed,
     setLogoDismissed,
     handleLogoReady,
+    waitForLogoFirstPaint,
   }
 }
 
@@ -211,6 +251,7 @@ function useStartupRelease(
   openView: OpenView,
   clearView: () => void,
   setError: (error: string) => void,
+  waitForLogoFirstPaint: (signal: AbortSignal) => Promise<void>,
 ) {
   const [attempt, setAttempt] = useState(0)
   const [progress, setProgress] = useState<DownloadProgress>()
@@ -241,7 +282,10 @@ function useStartupRelease(
       const release = await load(signal, onProgress, {
         refresh,
         onAssets: assets => {
-          if (!signal.aborted) void openView(assets, signal)
+          if (signal.aborted) return
+          void waitForLogoFirstPaint(signal).then(() => {
+            if (!signal.aborted) void openView(assets, signal)
+          })
         },
       })
       signal.throwIfAborted()
@@ -257,7 +301,7 @@ function useStartupRelease(
       setError(cause instanceof Error ? cause.message : String(cause))
     })
     return () => controller.abort()
-  }, [attempt, embedded, loadInitialRelease, openView, clearView, setError])
+  }, [attempt, embedded, loadInitialRelease, openView, clearView, setError, waitForLogoFirstPaint])
 
   function retryRelease() {
     setProgress(undefined)
@@ -397,6 +441,7 @@ export function WorkspaceStartup({ open, embedded, loadInitialRelease }: Startup
     logoDismissed,
     setLogoDismissed,
     handleLogoReady,
+    waitForLogoFirstPaint,
   } = useStartupView(open, setError)
   const { progress, unsaved, opening, setOpening, retryRelease } = useStartupRelease(
     embedded,
@@ -404,6 +449,7 @@ export function WorkspaceStartup({ open, embedded, loadInitialRelease }: Startup
     openView,
     clearView,
     setError,
+    waitForLogoFirstPaint,
   )
   const revealed = opening && ready && !error
   const finalizing = !!progress?.total && progress.downloaded === progress.total

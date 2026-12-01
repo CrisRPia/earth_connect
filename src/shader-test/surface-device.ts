@@ -1,3 +1,5 @@
+import { installGpuPassProfiler } from './gpuPassProfiler.ts'
+
 export const WEBGPU_UNAVAILABLE_MESSAGE =
   'Earth Connect requires WebGPU. Open this page in Chrome, Edge, or Safari 26+, or enable dom.webgpu.enabled in Firefox (about:config; Firefox WebGPU may experience performance issues).'
 
@@ -14,15 +16,35 @@ async function createSurfaceDevice(): Promise<SurfaceDevice> {
       'WebGPU is enabled, but no compatible GPU adapter was found. Make sure hardware acceleration is turned on in your browser settings.',
     )
   }
-  const requiredFeatures = (['float32-filterable', 'texture-compression-bc'] as const).filter(feature =>
+  const baseFeatures = (['float32-filterable', 'texture-compression-bc'] as const).filter(feature =>
     adapter.features.has(feature),
   )
-  try {
-    return { adapter, device: await adapter.requestDevice({ requiredFeatures }) }
-  } catch (error) {
-    if (!requiredFeatures.length) throw error
-    return { adapter, device: await adapter.requestDevice() }
+  const requiredFeatures: GPUFeatureName[] = adapter.features.has('timestamp-query')
+    ? [...baseFeatures, 'timestamp-query']
+    : [...baseFeatures]
+  const requiredLimits: Record<string, number> =
+    adapter.limits.maxTextureArrayLayers >= 512 ? { maxTextureArrayLayers: 512 } : {}
+  const attempts: GPUDeviceDescriptor[] = [
+    { requiredFeatures, requiredLimits },
+    ...(Object.keys(requiredLimits).length ? [{ requiredFeatures }] : []),
+    ...(baseFeatures.length && requiredFeatures.length > baseFeatures.length
+      ? [{ requiredFeatures: baseFeatures, requiredLimits }, { requiredFeatures: baseFeatures }]
+      : []),
+    {},
+  ]
+  let device: GPUDevice | undefined
+  let lastError: unknown
+  for (const descriptor of attempts) {
+    try {
+      device = await adapter.requestDevice(descriptor)
+      break
+    } catch (error) {
+      lastError = error
+    }
   }
+  if (!device) throw lastError
+  installGpuPassProfiler(device)
+  return { adapter, device }
 }
 
 export function createSurfaceDevicePool() {

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { acquireGpuFrameGuard } from '../shader-test/gpuWorkScheduler.ts'
 import { BayerAnnotations } from './BayerAnnotations.tsx'
 import type { LogoLayoutRect, LogoWorkerInMessage, LogoWorkerOutMessage } from './constellationLogo.worker.ts'
 import { getTitleDustAssets, type TitleDustAssets } from './constellationTitle.ts'
@@ -24,6 +25,7 @@ class ConstellationLogoScene {
   private worker: Worker | null = null
   private fallbackFrames: ReturnType<typeof createLogoFrameScheduler> | null = null
   private fallbackRenderer: StandaloneLogoRenderer | null = null
+  private releaseFrameGuard: (() => void) | null = null
   private canvasGeneration = 0
   private canvas: HTMLCanvasElement
   private cachedLayout: LogoLayoutRect
@@ -44,6 +46,7 @@ class ConstellationLogoScene {
   }
 
   start() {
+    this.releaseFrameGuard = acquireGpuFrameGuard()
     this.resizeObserver.observe(this.wrap)
     this.resizeObserver.observe(this.stage)
     this.resizeObserver.observe(this.canvas)
@@ -56,6 +59,8 @@ class ConstellationLogoScene {
 
   destroy() {
     this.disposed = true
+    this.releaseFrameGuard?.()
+    this.releaseFrameGuard = null
     this.fallbackFrames?.destroy()
     this.resizeObserver.disconnect()
     window.removeEventListener('resize', this.pushLayout)
@@ -120,6 +125,8 @@ class ConstellationLogoScene {
 
   private readonly failToFallbackText = () => {
     if (this.disposed) return
+    this.releaseFrameGuard?.()
+    this.releaseFrameGuard = null
     this.retireWorker()
     this.setGpuLive(false)
     this.setGpuFailed(true)

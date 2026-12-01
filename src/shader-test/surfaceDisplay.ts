@@ -135,7 +135,7 @@ export class SurfaceDisplay {
           lowRes: useLowRes,
           tile,
           prepareOrbits: drawSystemOrbits ? this.prepareOrbits : undefined,
-          postMotionAtmospheres: sceneFrame && motion ? this.postMotionAtmospheres : undefined,
+          postMotionAtmospheres: sceneFrame ? this.postMotionAtmospheres : undefined,
           postScene: sceneFrame && hero?.postScene ? this.postScene : undefined,
           directCompose: Boolean(hero && !loupeOverlay && !cursorScreen && !hover),
         },
