@@ -1,6 +1,7 @@
 const versionedKey =
   /^(?:(?:assets\/(?:data|textures)|compute-data\/world)\/[a-zA-Z0-9_-]+-[a-f0-9]{64}\.[a-zA-Z0-9]+|releases\/[a-f0-9]{64}\.json)$/
 const ecv3Key = /^ecv3\/(?:earth|moon|mars)\/[a-z0-9_-]+\.ecv3$/
+const ecp1Key = /^ecp1\/(?:moon|mars)-[a-z0-9_-]+\.ecp1$/
 const validVersionParam = /^[a-zA-Z0-9_-]{1,32}$/
 const maxCacheableChunkBytes = 4 * 1024 * 1024
 const ecv3ChunkBytes = 65536
@@ -263,17 +264,28 @@ async function handleEcv3SlabMiss(request, bucket, key, url, context, { range, v
   return ecv3RangeResponse(slice, headers, viaQuery)
 }
 
-async function handleEcv3Range(request, bucket, key, url, context, { range, viaQuery, cacheControl, cacheKey }) {
-  if (cacheKey) {
-    const cached = await caches.default.match(cacheKey).catch(() => undefined)
-    if (cached) {
-      const headers = new Headers(cached.headers)
-      headers.set('Cache-Control', cacheControl)
-      headers.set('Cache-Status', 'EarthConnect; hit')
-      return ecv3RangeResponse(cached.body, headers, viaQuery)
-    }
-  }
-  const isAlignedChunk = cacheKey !== null && range.length === ecv3ChunkBytes && range.offset % ecv3ChunkBytes === 0
+async function matchCachedRange(cacheKey, cacheControl, viaQuery) {
+  if (!cacheKey) return null
+  const cached = await caches.default.match(cacheKey).catch(() => undefined)
+  if (!cached) return null
+  const headers = new Headers(cached.headers)
+  headers.set('Cache-Control', cacheControl)
+  headers.set('Cache-Status', 'EarthConnect; hit')
+  return ecv3RangeResponse(cached.body, headers, viaQuery)
+}
+
+async function handleEcv3Range(
+  request,
+  bucket,
+  key,
+  url,
+  context,
+  { range, viaQuery, cacheControl, cacheKey, allowSlab },
+) {
+  const hit = await matchCachedRange(cacheKey, cacheControl, viaQuery)
+  if (hit) return hit
+  const isAlignedChunk =
+    allowSlab && cacheKey !== null && range.length === ecv3ChunkBytes && range.offset % ecv3ChunkBytes === 0
   if (isAlignedChunk && range.offset > 0) {
     return handleEcv3SlabMiss(request, bucket, key, url, context, { range, viaQuery, cacheControl })
   }
@@ -303,9 +315,9 @@ async function handleEcv3Full(request, bucket, key, cacheControl) {
   return sendObject(request, ecv3Headers(object, cacheControl), object.body)
 }
 
-function handleEcv3(request, bucket, key, url, context) {
+function handleEcv3(request, bucket, key, url, context, allowSlab) {
   const cacheControl = url.searchParams.has('v') ? 'public, max-age=31536000, immutable' : 'public, max-age=3600'
-  const warmParam = url.searchParams.get('warm')
+  const warmParam = allowSlab ? url.searchParams.get('warm') : null
   if (warmParam !== null) {
     if (request.method !== 'GET') return message(request, 405, 'Method not allowed', { Allow: 'GET, OPTIONS' })
     const chunks = parseWarmChunks(warmParam)
@@ -327,6 +339,7 @@ function handleEcv3(request, bucket, key, url, context) {
     viaQuery,
     cacheControl,
     cacheKey: ecv3RangeCacheKey(url, range),
+    allowSlab,
   })
 }
 
@@ -396,14 +409,15 @@ export default {
     const url = new URL(request.url)
     const key = url.pathname.slice(1)
     const isEcv3 = ecv3Key.test(key)
+    const isEcp1 = ecp1Key.test(key)
     const immutable = versionedKey.test(key)
-    if (key !== 'manifest.json' && !immutable && !isEcv3) {
+    if (key !== 'manifest.json' && !immutable && !isEcv3 && !isEcp1) {
       return message(request, 404, 'Asset not found')
     }
 
     const bucket = env.EARTH_ASSETS
     try {
-      if (isEcv3) return await handleEcv3(request, bucket, key, url, context)
+      if (isEcv3 || isEcp1) return await handleEcv3(request, bucket, key, url, context, isEcv3)
       return await handleAsset(request, bucket, key, url, immutable, context)
     } catch {
       return storageUnavailable(request)
