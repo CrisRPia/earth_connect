@@ -176,6 +176,38 @@ export async function decompressTerrainEct2Wasm(
   }
 }
 
+export async function decompressZstdRawWasm(
+  frame: ArrayBuffer,
+  signal?: AbortSignal,
+): Promise<Uint8Array<ArrayBuffer>> {
+  sharedZstdModule ??= compileZstdModule().catch(error => {
+    sharedZstdModule = undefined
+    throw error
+  })
+  const zstd = await loadDecoder(await sharedZstdModule, signal)
+  signal?.throwIfAborted()
+  const inputPtr = zstd.allocate(frame.byteLength)
+  if (!inputPtr) throw new Error('Unable to allocate Zstd input buffer')
+  let outputPtr = 0
+  let outputBytes = 0
+  try {
+    new Uint8Array(zstd.memory.buffer, inputPtr, frame.byteLength).set(new Uint8Array(frame))
+    outputBytes = zstd.frame_content_size(inputPtr, frame.byteLength)
+    if (!outputBytes) throw new Error('Incorrect Zstd frame content size')
+    outputPtr = zstd.allocate(outputBytes)
+    if (!outputPtr) throw new Error('Unable to allocate Zstd output buffer')
+    const status = zstd.decode(inputPtr, frame.byteLength, outputPtr, outputBytes)
+    if (status === 1) throw new Error('Incorrect Zstd frame content size')
+    if (status !== 0) throw new Error('Zstd decompression or checksum failed')
+    const out = new Uint8Array(outputBytes)
+    out.set(new Uint8Array(zstd.memory.buffer, outputPtr, outputBytes))
+    return out
+  } finally {
+    if (outputPtr) zstd.release(outputPtr, outputBytes)
+    zstd.release(inputPtr, frame.byteLength)
+  }
+}
+
 export function createDecoder(signal?: AbortSignal) {
   let decoder: Promise<Decoder> | undefined
   const scratch: Scratch = { input: { ptr: 0, capacity: 0 }, output: { ptr: 0, capacity: 0 } }

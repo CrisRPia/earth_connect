@@ -1,219 +1,219 @@
 {
   "chunks": [
     {
-      "compressedBytes": 247530,
+      "compressedBytes": 163111,
       "file": "chunk-00.zst",
-      "packedBytes": 4487456,
+      "packedBytes": 3319648,
       "rows": 1004692
     },
     {
-      "compressedBytes": 275627,
+      "compressedBytes": 162917,
       "file": "chunk-01.zst",
-      "packedBytes": 4218896,
+      "packedBytes": 2970128,
       "rows": 1004692
     },
     {
-      "compressedBytes": 253003,
+      "compressedBytes": 137857,
       "file": "chunk-02.zst",
-      "packedBytes": 4008176,
+      "packedBytes": 2844288,
       "rows": 1004692
     },
     {
-      "compressedBytes": 255933,
+      "compressedBytes": 132917,
       "file": "chunk-03.zst",
-      "packedBytes": 3895968,
+      "packedBytes": 2737216,
       "rows": 1004692
     },
     {
-      "compressedBytes": 362852,
+      "compressedBytes": 199958,
       "file": "chunk-04.zst",
-      "packedBytes": 4452912,
+      "packedBytes": 3126880,
       "rows": 1004692
     },
     {
-      "compressedBytes": 2625325,
+      "compressedBytes": 1696549,
       "file": "chunk-05.zst",
-      "packedBytes": 8956080,
+      "packedBytes": 6363888,
       "rows": 1004692
     },
     {
-      "compressedBytes": 3596332,
+      "compressedBytes": 2257503,
       "file": "chunk-06.zst",
-      "packedBytes": 10980592,
+      "packedBytes": 7673712,
       "rows": 1004692
     },
     {
-      "compressedBytes": 6045897,
+      "compressedBytes": 3784906,
       "file": "chunk-07.zst",
-      "packedBytes": 14223744,
+      "packedBytes": 9900048,
       "rows": 1004692
     },
     {
-      "compressedBytes": 4845050,
+      "compressedBytes": 2990897,
       "file": "chunk-08.zst",
-      "packedBytes": 11606688,
+      "packedBytes": 8037840,
       "rows": 1004692
     },
     {
-      "compressedBytes": 7109075,
+      "compressedBytes": 4340463,
       "file": "chunk-09.zst",
-      "packedBytes": 14845632,
+      "packedBytes": 10255840,
       "rows": 1004692
     },
     {
-      "compressedBytes": 4857485,
+      "compressedBytes": 2939872,
       "file": "chunk-10.zst",
-      "packedBytes": 12387664,
+      "packedBytes": 8569760,
       "rows": 1004692
     },
     {
-      "compressedBytes": 6253425,
+      "compressedBytes": 3871654,
       "file": "chunk-11.zst",
-      "packedBytes": 15383536,
+      "packedBytes": 10514448,
       "rows": 1004692
     },
     {
-      "compressedBytes": 3045405,
+      "compressedBytes": 1871950,
       "file": "chunk-12.zst",
-      "packedBytes": 10344752,
+      "packedBytes": 7183328,
       "rows": 1004692
     },
     {
-      "compressedBytes": 2095760,
+      "compressedBytes": 1251413,
       "file": "chunk-13.zst",
-      "packedBytes": 8393136,
+      "packedBytes": 5917904,
       "rows": 1004692
     },
     {
-      "compressedBytes": 1171643,
+      "compressedBytes": 646533,
       "file": "chunk-14.zst",
-      "packedBytes": 6118624,
+      "packedBytes": 4236288,
       "rows": 1004692
     },
     {
-      "compressedBytes": 2757720,
+      "compressedBytes": 1605767,
       "file": "chunk-15.zst",
-      "packedBytes": 10177232,
+      "packedBytes": 7055200,
       "rows": 1004692
     },
     {
-      "compressedBytes": 5719612,
+      "compressedBytes": 3354858,
       "file": "chunk-16.zst",
-      "packedBytes": 15140368,
+      "packedBytes": 10351120,
       "rows": 1004692
     },
     {
-      "compressedBytes": 2871021,
+      "compressedBytes": 1665931,
       "file": "chunk-17.zst",
-      "packedBytes": 9551488,
+      "packedBytes": 6527520,
       "rows": 1004692
     },
     {
-      "compressedBytes": 4753383,
+      "compressedBytes": 2777841,
       "file": "chunk-18.zst",
-      "packedBytes": 11554672,
+      "packedBytes": 7792912,
       "rows": 1004692
     },
     {
-      "compressedBytes": 9080499,
+      "compressedBytes": 5429783,
       "file": "chunk-19.zst",
-      "packedBytes": 19703104,
+      "packedBytes": 13375200,
       "rows": 1004692
     },
     {
-      "compressedBytes": 6363548,
+      "compressedBytes": 3808700,
       "file": "chunk-20.zst",
-      "packedBytes": 14586048,
+      "packedBytes": 9930176,
       "rows": 1004692
     },
     {
-      "compressedBytes": 6244854,
+      "compressedBytes": 3535724,
       "file": "chunk-21.zst",
-      "packedBytes": 13626112,
+      "packedBytes": 9269376,
       "rows": 1004692
     },
     {
-      "compressedBytes": 9387408,
+      "compressedBytes": 5776151,
       "file": "chunk-22.zst",
-      "packedBytes": 19120032,
+      "packedBytes": 13283840,
       "rows": 1004692
     },
     {
-      "compressedBytes": 7975023,
+      "compressedBytes": 4780380,
       "file": "chunk-23.zst",
-      "packedBytes": 17375200,
+      "packedBytes": 11916848,
       "rows": 1004692
     },
     {
-      "compressedBytes": 6843311,
+      "compressedBytes": 4289879,
       "file": "chunk-24.zst",
-      "packedBytes": 15139632,
+      "packedBytes": 10573232,
       "rows": 1004692
     },
     {
-      "compressedBytes": 3913993,
+      "compressedBytes": 2452706,
       "file": "chunk-25.zst",
-      "packedBytes": 9628608,
+      "packedBytes": 6753632,
       "rows": 1004692
     },
     {
-      "compressedBytes": 2807015,
+      "compressedBytes": 1724875,
       "file": "chunk-26.zst",
-      "packedBytes": 8251072,
+      "packedBytes": 5817936,
       "rows": 1004692
     },
     {
-      "compressedBytes": 5618277,
+      "compressedBytes": 3526044,
       "file": "chunk-27.zst",
-      "packedBytes": 12544576,
+      "packedBytes": 8693216,
       "rows": 1004692
     },
     {
-      "compressedBytes": 4626472,
+      "compressedBytes": 2934768,
       "file": "chunk-28.zst",
-      "packedBytes": 11284816,
+      "packedBytes": 7931232,
       "rows": 1004692
     },
     {
-      "compressedBytes": 4411716,
+      "compressedBytes": 2773659,
       "file": "chunk-29.zst",
-      "packedBytes": 12325296,
+      "packedBytes": 8650976,
       "rows": 1004692
     },
     {
-      "compressedBytes": 3295205,
+      "compressedBytes": 2076301,
       "file": "chunk-30.zst",
-      "packedBytes": 12229280,
+      "packedBytes": 8515760,
       "rows": 1004692
     },
     {
-      "compressedBytes": 2788906,
+      "compressedBytes": 1753520,
       "file": "chunk-31.zst",
-      "packedBytes": 11341216,
+      "packedBytes": 7883408,
       "rows": 1004692
     },
     {
-      "compressedBytes": 2365653,
+      "compressedBytes": 1474292,
       "file": "chunk-32.zst",
-      "packedBytes": 9698624,
+      "packedBytes": 6715216,
       "rows": 1004692
     },
     {
-      "compressedBytes": 2539010,
+      "compressedBytes": 1577176,
       "file": "chunk-33.zst",
-      "packedBytes": 9872256,
+      "packedBytes": 6866976,
       "rows": 1004692
     },
     {
-      "compressedBytes": 448191,
+      "compressedBytes": 283909,
       "file": "chunk-34.zst",
-      "packedBytes": 5115200,
+      "packedBytes": 3651904,
       "rows": 1004692
     },
     {
-      "compressedBytes": 127664,
+      "compressedBytes": 89186,
       "file": "chunk-35.zst",
-      "packedBytes": 2220616,
+      "packedBytes": 1668840,
       "rows": 386420
     }
   ],
@@ -246,104 +246,104 @@
   ],
   "encodings": [
     {
-      "denominator": 1,
-      "origin": 1
-    },
-    {
-      "denominator": 1000,
+      "denominator": 0.25,
       "origin": 1
     },
     {
       "denominator": 100,
-      "origin": 10001
+      "origin": 1
+    },
+    {
+      "denominator": 5,
+      "origin": 501
     },
     {
       "denominator": 1,
       "origin": 0
     },
     {
-      "denominator": 1,
-      "origin": 1001
-    },
-    {
-      "denominator": 1000,
-      "origin": 1
-    },
-    {
-      "denominator": 1000,
-      "origin": 1
-    },
-    {
-      "denominator": 1000,
-      "origin": 1
-    },
-    {
-      "denominator": 1000,
-      "origin": 1
-    },
-    {
-      "denominator": 1,
-      "origin": 1
-    },
-    {
-      "denominator": 1,
-      "origin": 1
-    },
-    {
-      "denominator": 10,
-      "origin": 1
-    },
-    {
-      "denominator": 50,
-      "origin": 7501
-    },
-    {
-      "denominator": 1000,
-      "origin": 1
-    },
-    {
-      "denominator": 50,
-      "origin": 7501
-    },
-    {
-      "denominator": 50,
-      "origin": 7501
-    },
-    {
-      "denominator": 50,
-      "origin": 7501
-    },
-    {
-      "denominator": 50,
-      "origin": 7501
-    },
-    {
-      "denominator": 1000,
-      "origin": 1
-    },
-    {
-      "denominator": 1000,
-      "origin": 1
-    },
-    {
-      "denominator": 50,
-      "origin": 1
-    },
-    {
-      "denominator": 1000,
-      "origin": 1
-    },
-    {
-      "denominator": 4,
-      "origin": 20001
-    },
-    {
-      "denominator": 4,
-      "origin": 20001
+      "denominator": 0.25,
+      "origin": 251
     },
     {
       "denominator": 100,
-      "origin": 10001
+      "origin": 1
+    },
+    {
+      "denominator": 100,
+      "origin": 1
+    },
+    {
+      "denominator": 100,
+      "origin": 1
+    },
+    {
+      "denominator": 100,
+      "origin": 1
+    },
+    {
+      "denominator": 0.25,
+      "origin": 1
+    },
+    {
+      "denominator": 0.5,
+      "origin": 1
+    },
+    {
+      "denominator": 2,
+      "origin": 1
+    },
+    {
+      "denominator": 5,
+      "origin": 751
+    },
+    {
+      "denominator": 50,
+      "origin": 1
+    },
+    {
+      "denominator": 5,
+      "origin": 751
+    },
+    {
+      "denominator": 5,
+      "origin": 751
+    },
+    {
+      "denominator": 5,
+      "origin": 751
+    },
+    {
+      "denominator": 5,
+      "origin": 751
+    },
+    {
+      "denominator": 50,
+      "origin": 1
+    },
+    {
+      "denominator": 50,
+      "origin": 1
+    },
+    {
+      "denominator": 5,
+      "origin": 1
+    },
+    {
+      "denominator": 100,
+      "origin": 1
+    },
+    {
+      "denominator": 0.5,
+      "origin": 2501
+    },
+    {
+      "denominator": 1,
+      "origin": 5001
+    },
+    {
+      "denominator": 5,
+      "origin": 501
     }
   ],
   "features": [

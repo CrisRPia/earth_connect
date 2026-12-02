@@ -24,9 +24,13 @@ import {
 import {
   decodeTerrain,
   decodeTerrainEct2Payload,
+  decodeTerrainEct3Payload,
+  ECT3_MAGIC,
   elevationAt,
   elevationPyramid,
+  extractAvifPrimaryObu,
   packRg8Levels,
+  parseEct3Header,
   poleElevations,
 } from '../src/shader-test/terrain.ts'
 import { solarPosition } from '../src/shader-test/sun.ts'
@@ -658,6 +662,83 @@ test('ECT2 delta-shuffled payload with coast channel round-trips elevation and c
     assert.equal(terrain.pixels[i * 4 + 2], coasts[i])
     assert.equal(terrain.pixels[i * 4 + 3], 255)
   }
+})
+
+test('ECT3 header, AVIF mdat OBU extraction, and 10-bit payload + coast round-trip cleanly', () => {
+  const width = 4,
+    height = 2
+  const minElev = -10000,
+    maxElev = 8000
+  const samples = new Uint16Array([0, 256, 512, 1023, 128, 384, 768, 900])
+  const coasts = [10, 120, 130, 240, 12, 126, 134, 250]
+  const coastDelta = new Uint8Array(width * height)
+  for (let y = 0; y < height; y++)
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x
+      const pred =
+        y === 0
+          ? x === 0
+            ? 128
+            : coasts[i - 1]
+          : x === 0
+            ? coasts[i - width]
+            : (coasts[i - 1] + coasts[i - width]) >> 1
+      const delta = (coasts[i] - pred) & 0xff
+      const signed = delta >= 128 ? delta - 256 : delta
+      coastDelta[i] = ((signed << 1) ^ (signed >> 31)) & 0xff
+    }
+
+  const terrain = decodeTerrainEct3Payload({
+    width,
+    height,
+    flags: 6,
+    minElev,
+    maxElev,
+    samples,
+    maxVal: 1023,
+    coastDeltaPayload: coastDelta,
+  })
+  assert.equal(terrain.stride, 4)
+  assert.equal(terrain.polarSmoothed, true)
+  for (let i = 0; i < samples.length; i++) {
+    const expected = Math.round(minElev + (samples[i] * (maxElev - minElev)) / 1023)
+    const decoded = terrain.pixels[i * 4] * 256 + terrain.pixels[i * 4 + 1] - 32768
+    assert.equal(decoded, expected)
+    assert.equal(terrain.pixels[i * 4 + 2], coasts[i])
+    assert.equal(terrain.pixels[i * 4 + 3], 255)
+  }
+
+  // Synthetic AVIF container: ftyp box (12 bytes) + mdat box (8 + 5 bytes)
+  const avif = new Uint8Array(25)
+  const avifView = new DataView(avif.buffer)
+  avifView.setUint32(0, 12, false)
+  avifView.setUint32(4, 0x66747970, false) // ftyp
+  avifView.setUint32(12, 13, false)
+  avifView.setUint32(16, 0x6d646174, false) // mdat
+  avif.set([0x12, 0x00, 0x0a, 0x0b, 0x0c], 20)
+  assert.deepEqual([...(extractAvifPrimaryObu(avif) ?? [])], [0x12, 0x00, 0x0a, 0x0b, 0x0c])
+
+  // ECT3 32-byte header parsing
+  const buf = new ArrayBuffer(32 + avif.byteLength + 10)
+  const view = new DataView(buf)
+  view.setUint32(0, ECT3_MAGIC, false)
+  view.setUint32(4, width, true)
+  view.setUint32(8, height, true)
+  view.setUint32(12, 6, true)
+  view.setFloat32(16, minElev, true)
+  view.setFloat32(20, maxElev, true)
+  view.setUint32(24, avif.byteLength, true)
+  view.setUint32(28, 10, true)
+  const hdr = parseEct3Header(buf)
+  assert.deepEqual(hdr, {
+    width,
+    height,
+    flags: 6,
+    minElev,
+    maxElev,
+    avifBytes: avif.byteLength,
+    coastZstdBytes: 10,
+  })
 })
 
 test('raycasting selects the visible surface, misses the background and follows the morph', () => {
@@ -1427,6 +1508,13 @@ test('CDN worker handles HEAD chunk lengths, R2 InvalidRange 416 with CORS, and 
     )
     assert.equal(outageRes.status, 503)
     assert.equal(outageRes.headers.get('Access-Control-Allow-Origin'), '*')
+    const v2OutageRes = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/manifest-v2.json'),
+      { EARTH_ASSETS: outageBucket },
+      ctx,
+    )
+    assert.equal(v2OutageRes.status, 503)
+    assert.equal(v2OutageRes.headers.get('Access-Control-Allow-Origin'), '*')
   } finally {
     g.caches = origCaches
   }

@@ -160,8 +160,8 @@ export class SolarScene {
   private loadSky() {
     const { signal } = this.controller
     return this.args
-      .assetUrl('textures/nasa-deep-star-map.webp', signal)
-      .then(webpUrl => loadSkyMap(this.args.device, signal, webpUrl))
+      .assetUrl('textures/nasa-deep-star-map.avif', signal)
+      .then(avifUrl => loadSkyMap(this.args.device, signal, avifUrl))
       .then(texture => {
         if (signal.aborted) return
         this.view.setSky(texture)

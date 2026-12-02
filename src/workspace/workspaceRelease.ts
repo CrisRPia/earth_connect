@@ -5,27 +5,31 @@ import { raceAbort } from '../earth-score/abort.ts'
 import { openWorkspaceDatabase } from './openWorkspaceDatabase.ts'
 import { workspaceAssets, type WorkspaceAssets } from './workspaceAssets.ts'
 
-const manifestUrl = 'https://earth-connect-assets.pages.dev/manifest.json'
+const manifestUrl = 'https://earth-connect-assets.pages.dev/manifest-v2.json'
 const scorePath = 'compute-data/world/manifest.json'
 const world = 'compute-data/world/'
 const renderPaths = [
   'textures/earth-terrain.bin',
   'textures/moon-terrain.bin',
   'textures/mars-terrain.bin',
-  'textures/nasa-deep-star-map.webp',
+  'textures/nasa-deep-star-map.avif',
 ]
 const legacyTilePaths = [
   ...Array.from({ length: 8 }, (_, index) => `textures/earth-tiles-${index}.bin`),
   ...Array.from({ length: 4 }, (_, index) => `textures/moon-tiles-${index}.bin`),
   ...Array.from({ length: 4 }, (_, index) => `textures/mars-tiles-${index}.bin`),
 ]
-const optionalRenderPaths = new Set(['textures/moon-albedo.webp', 'textures/mars-albedo.webp'])
+const optionalRenderPaths = new Set(['textures/moon-albedo.avif', 'textures/mars-albedo.avif'])
 // Legacy CDN releases still list removed basins, pre-baked BC7 textures, superseded August Blue
-// Marble (replaced by the unified Sentinel-2 8K orbital texture), and ECVT1 zoom tile packs
-// (replaced by HTTP-streamed ECV3 packs on R2). Ignoring them lets pruneCache() reclaim dead blobs.
+// Marble (replaced by the unified Sentinel-2 8K orbital texture), WebP base maps (replaced by
+// AVIF), and ECVT1 zoom tile packs (replaced by HTTP-streamed ECV3 packs on R2). Ignoring them
+// lets pruneCache() reclaim dead blobs.
 const ignoredPaths = new Set([
   'data/surface-basins.bin',
   'textures/earth-blue-marble.jpg',
+  'textures/nasa-deep-star-map.webp',
+  'textures/moon-albedo.webp',
+  'textures/mars-albedo.webp',
   'textures/nasa-deep-star-map.bc7',
   'textures/mars-albedo-4096.bc7',
   'textures/moon-albedo-512.bc7',
@@ -353,10 +357,10 @@ function orderedPaths(files: Record<string, Asset>) {
   // per octant/quadrant on demand when the user zooms in, saving ~175 MB upfront.
   const priority = [
     scorePath,
-    'textures/nasa-deep-star-map.webp',
+    'textures/nasa-deep-star-map.avif',
     'textures/earth-terrain.bin',
-    'textures/moon-albedo.webp',
-    'textures/mars-albedo.webp',
+    'textures/moon-albedo.avif',
+    'textures/mars-albedo.avif',
     'textures/moon-terrain.bin',
     'textures/mars-terrain.bin',
   ].filter(path => Object.hasOwn(files, path))

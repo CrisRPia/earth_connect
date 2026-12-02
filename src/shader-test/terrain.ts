@@ -1,4 +1,15 @@
 import { BinaryReader } from './binaryReader.ts'
+import {
+  decodeTerrainEct3,
+  decodeTerrainEct3Payload,
+  ECT3_MAGIC,
+  extractAvifPrimaryObu,
+  parseEct3Header,
+  type ZstdRawDecoder,
+} from './terrainEct3.ts'
+
+export { decodeTerrainEct3, decodeTerrainEct3Payload, ECT3_MAGIC, extractAvifPrimaryObu, parseEct3Header }
+export type { ZstdRawDecoder }
 
 export type Terrain = {
   pixels: Uint8ClampedArray
@@ -154,12 +165,17 @@ export async function loadTerrain(
   url: string,
   signal: AbortSignal,
   decodeEct2Wasm?: TerrainEct2WasmDecoder,
+  decodeZstdRaw?: ZstdRawDecoder,
 ): Promise<Terrain> {
   const response = await fetch(url, { signal })
   if (!response.ok || !response.body) throw new Error('Could not load terrain elevation. Reload to retry.')
   const raw = await response.arrayBuffer()
   signal.throwIfAborted()
-  if (raw.byteLength >= 16 && new DataView(raw).getUint32(0) === 0x45435432) {
+  const magic = raw.byteLength >= 4 ? new DataView(raw).getUint32(0) : 0
+  if (raw.byteLength >= 32 && magic === ECT3_MAGIC) {
+    return decodeTerrainEct3(raw, decodeZstdRaw, signal)
+  }
+  if (raw.byteLength >= 16 && magic === 0x45435432) {
     if (!decodeEct2Wasm) throw new Error('WASM decoder is required for ECT2 terrain.')
     return decodeTerrainEct2(raw, decodeEct2Wasm, signal)
   }
@@ -342,13 +358,13 @@ export async function prepareTerrainData<F extends TerrainPackFormat>(
   format: F,
   signal: AbortSignal,
   decodeEct2Wasm: TerrainEct2WasmDecoder,
-  options?: { skipMipmaps?: boolean },
+  options?: { skipMipmaps?: boolean; decodeZstdRaw?: ZstdRawDecoder },
 ): Promise<{
   terrain: Terrain
   poles: [number, number]
   levels: PackedTerrainLevel<F extends 'rg32float' ? Float32Array<ArrayBuffer> : Uint8Array<ArrayBuffer>>[] | null
 }> {
-  const terrain = await loadTerrain(url, signal, decodeEct2Wasm)
+  const terrain = await loadTerrain(url, signal, decodeEct2Wasm, options?.decodeZstdRaw)
   signal.throwIfAborted()
   const poles = poleElevations(terrain)
   const canBuildOnGpu =

@@ -1,4 +1,4 @@
-import { decompressTerrainEct2Wasm } from '../earth-score/decode.ts'
+import { decompressTerrainEct2Wasm, decompressZstdRawWasm } from '../earth-score/decode.ts'
 import { prepareTerrainData, type TerrainWorkerRequest, type TerrainWorkerResponse } from './terrain.ts'
 
 const send = globalThis.postMessage as (message: TerrainWorkerResponse, transfer?: Transferable[]) => void
@@ -10,7 +10,7 @@ globalThis.onmessage = async ({ data }: MessageEvent<TerrainWorkerRequest>) => {
       data.format,
       new AbortController().signal,
       decompressTerrainEct2Wasm,
-      { skipMipmaps: data.skipMipmaps },
+      { skipMipmaps: data.skipMipmaps, decodeZstdRaw: decompressZstdRawWasm },
     )
     const transfer = [
       ...new Set<ArrayBuffer>([

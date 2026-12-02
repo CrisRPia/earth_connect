@@ -411,7 +411,8 @@ export default {
     const isEcv3 = ecv3Key.test(key)
     const isEcp1 = ecp1Key.test(key)
     const immutable = versionedKey.test(key)
-    if (key !== 'manifest.json' && !immutable && !isEcv3 && !isEcp1) {
+    const isManifest = key === 'manifest.json' || key === 'manifest-v2.json'
+    if (!isManifest && !immutable && !isEcv3 && !isEcp1) {
       return message(request, 404, 'Asset not found')
     }
 

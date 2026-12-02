@@ -196,8 +196,8 @@ export async function loadPlanetAssets(body: TerrainBody, source: PlanetAssetSou
     ? loadTerrain(terrainPath, 'rg8unorm', s => assetUrl(terrainPath, s), signal)
     : assetUrl(terrainPath, signal).then(url => loadPreparedTerrain(url, 'rg8unorm', signal))
   const maxWidth = albedoMaxWidths?.[body]
-  const albedoPromise = assetUrl(`textures/${body}-albedo.webp`, signal)
-    .then(webpUrl => loadSharedBodyAlbedo(device, body, webpUrl, signal, maxWidth))
+  const albedoPromise = assetUrl(`textures/${body}-albedo.avif`, signal)
+    .then(avifUrl => loadSharedBodyAlbedo(device, body, avifUrl, signal, maxWidth))
     .catch(() => {
       if (signal.aborted) throw signal.reason
       return getFallbackAlbedo(device)

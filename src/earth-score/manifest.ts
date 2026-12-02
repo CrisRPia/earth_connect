@@ -53,7 +53,7 @@ const fieldsSchema = v.object({
   encodings: v.array(
     v.object({
       origin: boundedInteger(-1_000_000, 1_000_000),
-      denominator: boundedInteger(1, 1_000_000),
+      denominator: v.pipe(v.number(), v.finite(), v.gtValue(0), v.maxValue(1_000_000)),
     }),
   ),
 })

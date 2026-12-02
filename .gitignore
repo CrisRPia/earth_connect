@@ -37,11 +37,14 @@ exports/
 /public/textures/earth-elevation.png
 /public/textures/earth-terrain.bin
 /public/textures/earth-tiles-*.bin
+/public/textures/mars-albedo.avif
 /public/textures/mars-albedo.webp
 /public/textures/mars-terrain.bin
 /public/textures/mars-tiles-*.bin
+/public/textures/moon-albedo.avif
 /public/textures/moon-albedo.webp
 /public/textures/moon-terrain.bin
 /public/textures/moon-tiles-*.bin
+/public/textures/nasa-deep-star-map.avif
 /public/textures/nasa-deep-star-map.webp
 /public/textures/*.bc7

@@ -1,18 +1,20 @@
-"""Build the 4K display DEMs (ECT2) and 8K albedo textures from NASA/USGS sources.
+"""Build the 4K display DEMs (ECT3) and 8K albedo textures (AVIF) from NASA/USGS sources.
 
 See public/textures/CREDITS.txt for dataset citations and source URLs.
 """
 
 import argparse
+import subprocess
+import tempfile
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
 try:
-    from .ect_terrain import encode_ect2 as encode_ect2_codes
+    from .ect_terrain import encode_ect3 as encode_ect3_codes
 except ImportError:
-    from ect_terrain import encode_ect2 as encode_ect2_codes
+    from ect_terrain import encode_ect3 as encode_ect3_codes
 
 Image.MAX_IMAGE_PIXELS = None
 
@@ -85,18 +87,18 @@ def smooth_polar_longitudes(grid: np.ndarray) -> np.ndarray:
     return result
 
 
-def encode_ect2(elevations: np.ndarray, output: Path, zstd_level: int = 19) -> None:
-    """Encode signed metre elevations as ECT2 (2D avg-delta + zigzag + byte-shuffle + Zstd)."""
+def encode_ect3(elevations: np.ndarray, output: Path, quality: int = 84, speed: int = 4) -> None:
+    """Encode signed metre elevations as ECT3 (10-bit monochrome AV1)."""
     h, w = elevations.shape
     rounded = np.rint(elevations).astype(np.int32)
     if rounded.min() < -32768 or rounded.max() > 32767:
         raise ValueError(f"Elevation range {rounded.min()}..{rounded.max()} exceeds int16 metres")
     codes = (rounded + 32768).astype(np.uint16)
 
-    data = encode_ect2_codes(codes, zstd_level, polar_smoothed=True)
+    data = encode_ect3_codes(codes, polar_smoothed=True, quality=quality, speed=speed)
     output.write_bytes(data)
     size_mb = len(data) / (1024 * 1024)
-    print(f"{output}: {w} × {h} ECT2, {rounded.min()}..{rounded.max()} m, {size_mb:.2f} MiB")
+    print(f"{output}: {w} × {h} ECT3, {rounded.min()}..{rounded.max()} m, {size_mb:.2f} MiB")
 
 
 def prepare_albedo(
@@ -137,7 +139,15 @@ def prepare_albedo(
     arr[0, :, :] = np.rint(arr[0].mean(axis=0)).astype(np.uint8)
     arr[-1, :, :] = np.rint(arr[-1].mean(axis=0)).astype(np.uint8)
     out = Image.fromarray(arr, mode="RGB")
-    if fmt == "webp":
+    if fmt == "avif":
+        with tempfile.TemporaryDirectory() as td:
+            tmp_png = Path(td) / "albedo.png"
+            out.save(tmp_png)
+            subprocess.run(
+                ["avifenc", "-c", "aom", "-q", str(quality), "-s", "4", "-j", "all", str(tmp_png), str(output)],
+                check=True,
+            )
+    elif fmt == "webp":
         out.save(output, format="WEBP", quality=quality, method=6)
     else:
         out.save(output, format="JPEG", quality=quality, progressive=True, optimize=True)
@@ -170,27 +180,27 @@ def main() -> None:
 
     if args.moon_dem:
         dem = area_resample_dem(args.moon_dem, 23040, 11520, "<i2", 0.5, args.dem_width, args.dem_height)
-        encode_ect2(smooth_polar_longitudes(dem), args.output / "moon-terrain.bin")
+        encode_ect3(smooth_polar_longitudes(dem), args.output / "moon-terrain.bin")
     if args.mars_dem:
         dem = area_resample_dem(args.mars_dem, 11520, 5760, ">i2", 1.0, args.dem_width, args.dem_height)
-        encode_ect2(smooth_polar_longitudes(dem), args.output / "mars-terrain.bin")
+        encode_ect3(smooth_polar_longitudes(dem), args.output / "mars-terrain.bin")
     if args.moon_albedo:
         prepare_albedo(
             args.moon_albedo,
-            args.output / "moon-albedo.webp",
+            args.output / "moon-albedo.avif",
             args.albedo_width,
             args.albedo_height,
-            "webp",
-            86,
+            "avif",
+            65,
         )
     if args.mars_albedo:
         prepare_albedo(
             args.mars_albedo,
-            args.output / "mars-albedo.webp",
+            args.output / "mars-albedo.avif",
             args.albedo_width,
             args.albedo_height,
-            "webp",
-            86,
+            "avif",
+            65,
             neutralize_viking_blue=True,
         )
     if args.earth_albedo:

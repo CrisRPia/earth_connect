@@ -7,7 +7,7 @@ from PIL import Image
 import rasterio
 from scipy import ndimage
 
-from ect_terrain import encode_ect2_with_coast, load_earth_coast
+from ect_terrain import encode_ect3_with_coast, load_earth_coast
 
 SOURCE = "https://data.source.coop/ausantarctic/gebco/GEBCO_2026.tif"
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,7 +75,7 @@ decoded = np.asarray(Image.open(destination)).astype(np.int32)
 assert np.array_equal(decoded[:, :, 0] * 256 + decoded[:, :, 1] - 32768, elevation)
 # The runtime consumes bytes, never image/canvas readback: privacy browsers may
 # deliberately perturb getImageData(), which corrupts the high elevation byte.
-binary.write_bytes(encode_ect2_with_coast(code, rgb[:, :, 2]))
+binary.write_bytes(encode_ect3_with_coast(code, rgb[:, :, 2]))
 roundtrip_coast = load_earth_coast(binary)
 assert np.array_equal(roundtrip_coast, (rgb[:, :, 2].astype(np.float32) - 128.0) / 4.0)
 # Regression landmarks: lowlands, deep ocean and an enclosed negative basin.
@@ -90,4 +90,4 @@ for longitude, latitude, is_land in [
     y = int((90 - latitude) / 180 * elevation.shape[0])
     assert bool(decoded[y, x, 2] > 128) == is_land, (longitude, latitude)
 print(f"{destination}: {destination.stat().st_size:,} bytes; {elevation.min()}..{elevation.max()} metres")
-print(f"{binary}: {binary.stat().st_size:,} bytes; lossless numeric payload")
+print(f"{binary}: {binary.stat().st_size:,} bytes; ECT3 10-bit AV1 elevation + lossless coast")

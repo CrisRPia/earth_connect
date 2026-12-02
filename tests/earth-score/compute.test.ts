@@ -93,11 +93,11 @@ test('exact float lookup preserves valid physical zero and encodes missing separ
   const slope = manifest.columns.indexOf('slope_mean_deg') * 65536
   assert.equal(lookup[slope], 0x7fc00000)
   assert.equal(floats[slope + 1], 0)
-  assert.equal(floats[slope + 2], Math.fround(0.1))
+  assert.equal(floats[slope + 2], Math.fround(0.5))
   const temperature = manifest.columns.indexOf('surface_low_c') * 65536
   assert.equal(floats[temperature + 1], -150)
-  assert.equal(floats[temperature + 7501], 0)
-  assert.equal(floats[temperature + 65535], Math.fround((65535 - 7501) / 50))
+  assert.equal(floats[temperature + 751], 0)
+  assert.equal(floats[temperature + 65535], Math.fround((65535 - 751) / 5))
 })
 
 function criterion(
@@ -176,14 +176,14 @@ test('criteria query hard bounds distinguish a stored decimal from its neighbors
   const inclusive = resolveEarthQuery(manifest, inclusiveQuery, Infinity)
   const above = resolveEarthQuery(manifest, makeQuery(0.9000000000000001, 1), Infinity)
   const below = resolveEarthQuery(manifest, makeQuery(0, 0.8999999999999999), Infinity)
-  assert.equal(inclusive.coverage[0].minCode, 901) // minimum coverage
-  assert.equal(inclusive.terms[0].minCode, 901)
-  assert.equal(inclusive.terms[0].maxCode, 901)
-  assert.equal(above.terms[0].minCode, 902)
-  assert.equal(below.terms[0].maxCode, 900)
+  assert.equal(inclusive.coverage[0].minCode, 91) // minimum coverage
+  assert.equal(inclusive.terms[0].minCode, 91)
+  assert.equal(inclusive.terms[0].maxCode, 91)
+  assert.equal(above.terms[0].minCode, 92)
+  assert.equal(below.terms[0].maxCode, 90)
   const wgsl = createQueryShaderSource(manifest, inclusiveQuery, Infinity)
-  assert.match(wgsl, /landcover_valid_fraction.*< 901u/)
-  assert.match(wgsl, /code_1 < 901u \|\| code_1 > 901u/)
+  assert.match(wgsl, /landcover_valid_fraction.*< 91u/)
+  assert.match(wgsl, /code_1 < 91u \|\| code_1 > 91u/)
 })
 
 test('the packaged world matches all 36 frozen Zstd frames and packed hashes', async () => {
@@ -208,8 +208,8 @@ test('the packaged world matches all 36 frozen Zstd frames and packed hashes', a
     assert.equal(hash(decoded), reference.chunks[i].packedSha256, shard.file)
     packedBytes += shard.packedBytes
   }
-  assert.equal(compressedBytes, 137978823)
-  assert.equal(packedBytes, 384789304)
+  assert.equal(compressedBytes, 84139950)
+  assert.equal(packedBytes, 266875736)
 })
 
 test('editable WGSL retains code and supplies all physical fields independently of access syntax', () => {
