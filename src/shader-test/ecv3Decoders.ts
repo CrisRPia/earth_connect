@@ -28,11 +28,10 @@ function height10Plane(
   return { yPlane: owned, bytesPerRow: alignedStride, maxVal }
 }
 
-const MAX_AV1_BATCH = 6
+const MAX_AV1_BATCH = 4
 
 function defaultHeight10PoolSize() {
-  const cores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4
-  return Math.min(6, Math.max(3, Math.floor(cores / 2)))
+  return 2
 }
 
 type Height10QueueJob = {

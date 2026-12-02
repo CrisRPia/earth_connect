@@ -63,9 +63,9 @@ type SchedulerOptions = {
 
 type DrainMode = 'post-frame' | 'guarded' | 'idle'
 
-const DEFAULT_INITIAL_UNITS = 2
+const DEFAULT_INITIAL_UNITS = 1
 const DEFAULT_MAX_ACTIVE_UNITS = 3
-const DEFAULT_MAX_IDLE_UNITS = 6
+const DEFAULT_MAX_IDLE_UNITS = 4
 const DEFAULT_INITIAL_GUARDED_UNITS = 2
 const DEFAULT_MAX_GUARDED_UNITS = 4
 const DEFAULT_IDLE_WINDOW_MS = 250
