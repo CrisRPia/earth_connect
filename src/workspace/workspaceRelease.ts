@@ -14,28 +14,8 @@ const renderPaths = [
   'textures/mars-terrain.bin',
   'textures/nasa-deep-star-map.avif',
 ]
-const legacyTilePaths = [
-  ...Array.from({ length: 8 }, (_, index) => `textures/earth-tiles-${index}.bin`),
-  ...Array.from({ length: 4 }, (_, index) => `textures/moon-tiles-${index}.bin`),
-  ...Array.from({ length: 4 }, (_, index) => `textures/mars-tiles-${index}.bin`),
-]
 const optionalRenderPaths = new Set(['textures/moon-albedo.avif', 'textures/mars-albedo.avif'])
 const planetaryPackPaths = new Set(['compute-data/planetary/moon-1km.ecp1', 'compute-data/planetary/mars-1km.ecp1'])
-// Legacy CDN releases still list removed basins, pre-baked BC7 textures, superseded August Blue
-// Marble (replaced by the unified Sentinel-2 8K orbital texture), WebP base maps (replaced by
-// AVIF), and ECVT1 zoom tile packs (replaced by HTTP-streamed ECV3 packs on R2). Ignoring them
-// lets pruneCache() reclaim dead blobs.
-const ignoredPaths = new Set([
-  'data/surface-basins.bin',
-  'textures/earth-blue-marble.jpg',
-  'textures/nasa-deep-star-map.webp',
-  'textures/moon-albedo.webp',
-  'textures/mars-albedo.webp',
-  'textures/nasa-deep-star-map.bc7',
-  'textures/mars-albedo-4096.bc7',
-  'textures/moon-albedo-512.bc7',
-  ...legacyTilePaths,
-])
 const hashPattern = /^[a-f0-9]{64}$/
 type Asset = { key: string; bytes: number; sha256: string; contentType: string }
 type Release = { etag: string | null; files: Record<string, Asset>; bytes: number }
@@ -59,19 +39,23 @@ const assetMetadataSchema = v.object({
   contentType: v.string(),
 })
 
-function parseReleaseAsset(path: string, value: unknown, ignored: boolean): Asset {
-  if (
-    !ignored &&
-    !renderPaths.includes(path) &&
-    !optionalRenderPaths.has(path) &&
-    !planetaryPackPaths.has(path) &&
-    path !== scorePath &&
-    !/^compute-data\/world\/chunk-\d+\.zst$/.test(path)
-  ) {
-    throw new Error(`Unexpected Earth data file ${path}.`)
-  }
+function isSupportedAssetPath(path: string): boolean {
+  return (
+    renderPaths.includes(path) ||
+    optionalRenderPaths.has(path) ||
+    planetaryPackPaths.has(path) ||
+    path === scorePath ||
+    /^compute-data\/world\/chunk-\d+\.zst$/.test(path)
+  )
+}
+
+function parseReleaseAsset(path: string, value: unknown, supported: boolean): Asset {
   if (!v.is(assetMetadataSchema, value)) throw new Error(`Invalid Earth data metadata for ${path}.`)
   const { sha256, bytes, contentType } = value
+  if (!supported) {
+    if (typeof value.key !== 'string' || !value.key) throw new Error(`Invalid Earth data URL for ${path}.`)
+    return { key: value.key, bytes, sha256, contentType }
+  }
   const dot = path.lastIndexOf('.')
   const prefix = path.startsWith(world) ? '' : 'assets/'
   const key = `${prefix}${path.slice(0, dot)}-${sha256}${path.slice(dot)}`
@@ -79,7 +63,7 @@ function parseReleaseAsset(path: string, value: unknown, ignored: boolean): Asse
   return { key, bytes, sha256, contentType }
 }
 
-function parseRelease(value: unknown, etag: string | null): Release {
+export function parseRelease(value: unknown, etag: string | null): Release {
   if (!v.is(objectSchema, value)) throw new Error('Invalid Earth data release.')
   if (
     !v.is(releaseSchema, value) ||
@@ -93,13 +77,18 @@ function parseRelease(value: unknown, etag: string | null): Release {
   const entries = Object.entries(assets)
   let bytes = 0
   let manifestBytes = 0
+  let skipped = false
   for (const [path, item] of entries) {
-    const ignored = ignoredPaths.has(path)
-    const asset = parseReleaseAsset(path, item, ignored)
+    // Skip unrecognized or retired manifest entries instead of failing startup so older
+    // builds stay forward-compatible with newer CDN manifests and pruneCache() reclaims dead blobs.
+    const supported = isSupportedAssetPath(path)
+    const asset = parseReleaseAsset(path, item, supported)
     manifestBytes += asset.bytes
-    if (!ignored) {
+    if (supported) {
       files[path] = asset
       bytes += asset.bytes
+    } else {
+      skipped = true
     }
   }
   const score = files[scorePath]
@@ -114,7 +103,9 @@ function parseRelease(value: unknown, etag: string | null): Release {
   if (entries.length !== runtimeFileCount || manifestBytes !== runtimeBytes || !Number.isSafeInteger(manifestBytes)) {
     throw new Error('The Earth data release has inconsistent file totals.')
   }
-  return { etag, files, bytes }
+  // Omit the ETag when unsupported entries were skipped so upgrading to a build that
+  // supports them won't get stuck on a 304 Not Modified during background revalidation.
+  return { etag: skipped ? null : etag, files, bytes }
 }
 
 interface ReleaseDatabase extends DBSchema {
@@ -249,7 +240,7 @@ function releaseSource(release: Release, lifetime: AbortSignal) {
   const slots = new Map<string, { blob?: Blob; pending?: Promise<Blob>; resolve?: (blob: Blob) => void }>()
   const worldFiles = worldChunkIndex(release)
   for (const [path, asset] of Object.entries(release.files)) {
-    if (ignoredPaths.has(path)) continue
+    if (!isSupportedAssetPath(path)) continue
     let resolve!: (blob: Blob) => void
     const pending = new Promise<Blob>(ready => {
       resolve = ready
@@ -367,7 +358,7 @@ function orderedPaths(files: Record<string, Asset>) {
     'textures/mars-terrain.bin',
   ].filter(path => Object.hasOwn(files, path))
   const chunks = Object.keys(files).filter(
-    path => !priority.includes(path) && !ignoredPaths.has(path) && !planetaryPackPaths.has(path),
+    path => isSupportedAssetPath(path) && !priority.includes(path) && !planetaryPackPaths.has(path),
   )
   const planetary = Object.keys(files).filter(path => planetaryPackPaths.has(path))
   return [...priority, ...chunks, ...planetary]
@@ -378,7 +369,7 @@ function stripIgnoredFiles(release: Release): { release: Release; changed: boole
   const files: Record<string, Asset> = Object.create(null)
   let bytes = 0
   for (const [path, asset] of Object.entries(release.files)) {
-    if (ignoredPaths.has(path)) {
+    if (!isSupportedAssetPath(path)) {
       changed = true
       continue
     }
