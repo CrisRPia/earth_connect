@@ -7,7 +7,6 @@ import type { SurfaceState } from './surfaceState.ts'
 export class SurfacePicking {
   private picker: SurfacePicker | null = null
   private warmupPending = false
-  private reliefTimer: ReturnType<typeof setTimeout> | null = null
 
   private readonly state: SurfaceState
 
@@ -35,37 +34,21 @@ export class SurfacePicking {
 
   private surfaceRevision() {
     const { terrain, options, displayedMeshRelief } = this.state
-    const exaggeration = Math.round(displayedMeshRelief * 2) / 2
-    const surface = terrain ? { heightAt: this.terrainHeight, exaggeration, revision: terrain } : undefined
+    const surface = terrain
+      ? { heightAt: this.terrainHeight, exaggeration: displayedMeshRelief, revision: terrain }
+      : undefined
     return [ease(options.morph), surface] as const
   }
 
-  private getPicker(allowStaleRelief = false) {
+  private getPicker() {
     const [morph, surface] = this.surfaceRevision()
-    if (!this.picker) {
-      this.picker = new SurfacePicker(createMesh(), morph, surface)
-    } else if (allowStaleRelief && this.picker.matchesBase(morph, surface)) {
-      // Avoid 30ms synchronous CPU pick-mesh rebuilds mid-zoom on hover; idle warmup catches up once motion settles.
-      if (!this.picker.isSurfaceCurrent(morph, surface)) this.scheduleWarmup()
-    } else {
-      this.picker.setSurface(morph, surface)
-    }
+    if (!this.picker) this.picker = new SurfacePicker(createMesh(), morph, surface)
+    else this.picker.setSurface(morph, surface)
     return this.picker
   }
 
   scheduleWarmup() {
-    if (!this.canWarmPicker()) return
-    // When only exaggeration changed (smooth close-up zoom taper), debounce until motion settles
-    // instead of firing inside short gaps between wheel frames.
-    if (this.picker?.matchesBase(...this.surfaceRevision())) {
-      if (this.reliefTimer !== null) clearTimeout(this.reliefTimer)
-      this.reliefTimer = setTimeout(() => {
-        this.reliefTimer = null
-        if (this.canWarmPicker()) this.getPicker()
-      }, 350)
-      return
-    }
-    if (this.warmupPending) return
+    if (this.warmupPending || !this.canWarmPicker()) return
     this.warmupPending = true
     const warm = () => {
       this.warmupPending = false
@@ -90,10 +73,10 @@ export class SurfacePicking {
     return idleEarth && !this.picker?.isSurfaceCurrent(...this.surfaceRevision())
   }
 
-  pickAt(x: number, y: number, allowStaleRelief = false) {
+  pickAt(x: number, y: number) {
     const { solar } = this.state
     if (solar?.camera.flying || this.state.solarFocus !== 'earth') return null
-    const picker = this.getPicker(allowStaleRelief)
+    const picker = this.getPicker()
     const [nx, ny] = this.pointerCoordinates(x, y)
     const camera = this.state.view.camera()
     const result = picker.pick(nx, ny, camera)

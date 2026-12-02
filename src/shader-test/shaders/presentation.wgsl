@@ -25,7 +25,7 @@ fn localLuma(screenUv: vec2f) -> f32 {
   return sum / 9.;
 }
 
-fn sampleNearReticle(geo: DecodedGeo, hasSel: bool, hasHover: bool, hoverBody: i32) -> bool {
+fn sampleNearReticle(geo: DecodedGeo, hasSel: bool, hasHover: bool, hoverBody: i32, hoverUv: vec2f) -> bool {
   if (!geo.valid) { return false; }
   let bodyMorph = select(1., p.earthMorph, geo.bodyId == 0);
   if (hasSel) {
@@ -33,13 +33,13 @@ fn sampleNearReticle(geo: DecodedGeo, hasSel: bool, hasHover: bool, hoverBody: i
     if (sel.opacity > .005 && length(worldTangent(geo.uv, sel.uv, bodyMorph, sel.unitsPerPixel)) <= 16.) { return true; }
   }
   if (hasHover && geo.bodyId == hoverBody) {
-    if (length(worldTangent(geo.uv, p.hover.uv, bodyMorph, p.hover.unitsPerPixel)) <= 16.) { return true; }
+    if (length(worldTangent(geo.uv, hoverUv, bodyMorph, p.hover.unitsPerPixel)) <= 16.) { return true; }
   }
   return false;
 }
 
 fn evalSampleReticle(
-  s: vec4f, bg: f32, geo: DecodedGeo, hasSel: bool, hasHover: bool, hoverBody: i32, aa: f32, hdr: bool,
+  s: vec4f, bg: f32, geo: DecodedGeo, hasSel: bool, hasHover: bool, hoverBody: i32, hoverUv: vec2f, aa: f32, hdr: bool,
 ) -> vec4f {
   if (!geo.valid || s.a <= .0001) { return s; }
   let bodyMorph = select(1., p.earthMorph, geo.bodyId == 0);
@@ -53,7 +53,7 @@ fn evalSampleReticle(
     c = applyPrecisionReticle(c, bg, tSel, length(tSel), aa, sel.opacity, hdr);
   }
   if (useHover) {
-    let tHov = worldTangent(geo.uv, p.hover.uv, bodyMorph, p.hover.unitsPerPixel);
+    let tHov = worldTangent(geo.uv, hoverUv, bodyMorph, p.hover.unitsPerPixel);
     c = applyPrecisionReticle(c, bg, tHov, length(tHov), aa, 1., hdr);
   }
   return vec4f(c * s.a, s.a);
@@ -97,14 +97,26 @@ fn finishLinear(s: vec4f, uv: vec2f) -> vec3f {
   let geo = decodeGeo(textureLoad(geography, samplePx, 0));
   if (!geo.valid) { return scene; }
   let hoverBody = i32(round(p.hoverBody));
-  if (!sampleNearReticle(geo, hasSel, hasHover, hoverBody)) { return scene; }
+  var hoverUv = p.hover.uv;
+  if (hasHover && p.hasHoverScreen > .5) {
+    let cursorPx = select(
+      clamp(vec2i(floor((p.hoverScreenPx / max(p.outSizePx, vec2f(1.))) * vec2f(geoSize))), vec2i(0), geoSize - vec2i(1)),
+      clamp(vec2i(p.hoverScreenPx), vec2i(0), geoSize - vec2i(1)),
+      sameRes,
+    );
+    let cursorGeo = decodeGeo(textureLoad(geography, cursorPx, 0));
+    if (cursorGeo.valid && cursorGeo.bodyId == hoverBody) {
+      hoverUv = cursorGeo.uv;
+    }
+  }
+  if (!sampleNearReticle(geo, hasSel, hasHover, hoverBody, hoverUv)) { return scene; }
   let aa = clamp(.65 / max(p.pixelRatio, 1.), .15, .75);
   let displayOnlyHover = p.displayOnlyHover > .5;
   if (displayOnlyHover) {
     let base = scene.rgb / max(scene.a, .0001);
     let bg = localLuma(input.uv);
     let sBase = vec4f(base, 1.);
-    let h = evalSampleReticle(sBase, bg, geo, hasSel, hasHover, hoverBody, aa, false);
+    let h = evalSampleReticle(sBase, bg, geo, hasSel, hasHover, hoverBody, hoverUv, aa, false);
     if (all(h == sBase)) { return scene; }
     return vec4f(h.rgb * scene.a, scene.a);
   }
@@ -112,7 +124,7 @@ fn finishLinear(s: vec4f, uv: vec2f) -> vec3f {
   let plain = loadLinearSample(samplePx, geo, bakedSel, hdr);
   if (plain.a <= .0001) { return scene; }
   let bg = localLuma(input.uv);
-  let hovered = evalSampleReticle(plain, bg, geo, hasSel, hasHover, hoverBody, aa, hdr);
+  let hovered = evalSampleReticle(plain, bg, geo, hasSel, hasHover, hoverBody, hoverUv, aa, hdr);
   if (all(hovered == plain)) { return scene; }
   let hoverCol = finishLinear(hovered, input.uv);
   let direct = !isMotion && p.hasOrbits < .5 && sameRes;

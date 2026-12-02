@@ -15,30 +15,57 @@ type PickingGrid = {
   columns: number
   indices: ArrayLike<number>
   positions: Positions
+  unitDisp?: Positions
+  exaggeration?: number
   blocks: PickBlock[]
 }
 type GridHit = { triangle: number; u: number; v: number }
 
-export function buildPickingBlocks(positions: Positions, columns: number, rows: number) {
+function includePoint(min: MutableVec3, max: MutableVec3, x: number, y: number, z: number) {
+  if (x < min[0]) min[0] = x
+  if (y < min[1]) min[1] = y
+  if (z < min[2]) min[2] = z
+  if (x > max[0]) max[0] = x
+  if (y > max[1]) max[1] = y
+  if (z > max[2]) max[2] = z
+}
+
+export function buildPickingBlocks(
+  positions: Positions,
+  columns: number,
+  rows: number,
+  unitDisp?: Positions,
+  maxExaggeration = 0,
+) {
+  const hasDisp = Boolean(unitDisp && maxExaggeration > 0)
+  const buildBlock = (x: number, y: number, endX: number, endY: number): PickBlock => {
+    const min: MutableVec3 = [Infinity, Infinity, Infinity]
+    const max: MutableVec3 = [-Infinity, -Infinity, -Infinity]
+    for (let row = y; row <= endY; row++) {
+      for (let col = x; col <= endX; col++) {
+        const offset = (row * (columns + 1) + col) * 3
+        const px = positions[offset]
+        const py = positions[offset + 1]
+        const pz = positions[offset + 2]
+        includePoint(min, max, px, py, pz)
+        if (hasDisp && unitDisp) {
+          includePoint(
+            min,
+            max,
+            px + unitDisp[offset] * maxExaggeration,
+            py + unitDisp[offset + 1] * maxExaggeration,
+            pz + unitDisp[offset + 2] * maxExaggeration,
+          )
+        }
+      }
+    }
+    return { x, y, endX, endY, min, max }
+  }
   const blocks: PickBlock[] = []
   for (let y = 0; y < rows; y += 8) {
     const endY = Math.min(y + 8, rows)
     for (let x = 0; x < columns; x += 8) {
-      const endX = Math.min(x + 8, columns)
-      const min: MutableVec3 = [Infinity, Infinity, Infinity]
-      const max: MutableVec3 = [-Infinity, -Infinity, -Infinity]
-      for (let row = y; row <= endY; row++) {
-        for (let col = x; col <= endX; col++) {
-          const offset = (row * (columns + 1) + col) * 3
-          min[0] = Math.min(min[0], positions[offset])
-          min[1] = Math.min(min[1], positions[offset + 1])
-          min[2] = Math.min(min[2], positions[offset + 2])
-          max[0] = Math.max(max[0], positions[offset])
-          max[1] = Math.max(max[1], positions[offset + 1])
-          max[2] = Math.max(max[2], positions[offset + 2])
-        }
-      }
-      blocks.push({ x, y, endX, endY, min, max })
+      blocks.push(buildBlock(x, y, Math.min(x + 8, columns), endY))
     }
   }
   return blocks
@@ -67,7 +94,7 @@ function intersectsAabb(bounds: PickBlock, ray: PickRay, nearest: number, { pad,
 
 // Scalar Möller–Trumbore. Only Earth needs the hit triangle and barycentric weights.
 export function intersectPickingGrid(
-  { columns, indices, positions, blocks }: PickingGrid,
+  { columns, indices, positions, unitDisp, exaggeration, blocks }: PickingGrid,
   ray: PickRay,
   tolerances: PickTolerances,
   radius = 0,
@@ -78,6 +105,7 @@ export function intersectPickingGrid(
   const [ox, oy, oz] = ray.eye
   const [dx, dy, dz] = ray.direction
   const reliefTaper = (1 - reliefFade) * radius
+  const exag = exaggeration ?? 1
   let nearest = Infinity
   for (const block of blocks) {
     if (!intersectsAabb(block, ray, nearest, tolerances)) continue
@@ -97,6 +125,17 @@ export function intersectPickingGrid(
         let cx = positions[c],
           cy = positions[c + 1],
           cz = positions[c + 2]
+        if (unitDisp) {
+          ax += unitDisp[a] * exag
+          ay += unitDisp[a + 1] * exag
+          az += unitDisp[a + 2] * exag
+          bx += unitDisp[b] * exag
+          by += unitDisp[b + 1] * exag
+          bz += unitDisp[b + 2] * exag
+          cx += unitDisp[c] * exag
+          cy += unitDisp[c + 1] * exag
+          cz += unitDisp[c + 2] * exag
+        }
         if (reliefTaper > 0) {
           const sa = reliefFade + reliefTaper / Math.hypot(ax, ay, az)
           const sb = reliefFade + reliefTaper / Math.hypot(bx, by, bz)

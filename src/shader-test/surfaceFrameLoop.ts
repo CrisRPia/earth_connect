@@ -443,7 +443,7 @@ export class SurfaceFrameLoop {
   private pickFrameHover(cursor: SurfaceCursor, dragging: boolean, flying: boolean) {
     if (!cursor || dragging || flying) return null
     return this.state.solarFocus === 'earth'
-      ? this.state.picking.pickAt(cursor.x, cursor.y, true)
+      ? this.state.picking.pickAt(cursor.x, cursor.y)
       : (this.state.picking.pickSourceAt(cursor.x, cursor.y) ?? null)
   }
 

@@ -261,17 +261,18 @@ type PickGeometry = {
   columns: number
   indices: ArrayLike<number>
   positions: Float64Array
-  basePositions: Float64Array
   unitDisp: Float64Array
+  exaggeration: number
+  maxExaggeration: number
   blocks: ReturnType<typeof buildPickingBlocks>
 }
 
 function preparePickGeometry(mesh: Mesh, morph: number, terrain?: TerrainSurface): PickGeometry {
   const vertexCount = mesh.uv.length / 2
   const positions = new Float64Array(vertexCount * 3)
-  const basePositions = new Float64Array(vertexCount * 3)
   const unitDisp = new Float64Array(vertexCount * 3)
   const exaggeration = terrain?.exaggeration ?? 1
+  const maxExaggeration = Math.max(30, exaggeration)
   const im = 1 - morph
   const oneMinusE2 = 1 - EARTH_E2
   for (let i = 0, o = 0; i < mesh.uv.length; i += 2, o += 3) {
@@ -283,64 +284,38 @@ function preparePickGeometry(mesh: Mesh, morph: number, terrain?: TerrainSurface
     const ny = sinLat
     const nz = cosLat * Math.cos(longitude)
     const n = 1 / Math.sqrt(1 - EARTH_E2 * sinLat * sinLat)
-    let bx: number
-    let by: number
-    let bz: number
     if (morph >= 1) {
-      bx = n * nx
-      by = n * oneMinusE2 * ny
-      bz = n * nz
+      positions[o] = n * nx
+      positions[o + 1] = n * oneMinusE2 * ny
+      positions[o + 2] = n * nz
     } else {
       const [px, py] = equalEarthProject(longitude, latitude)
-      bx = px * im + n * nx * morph
-      by = py * im + n * oneMinusE2 * ny * morph
-      bz = n * nz * morph
+      positions[o] = px * im + n * nx * morph
+      positions[o + 1] = py * im + n * oneMinusE2 * ny * morph
+      positions[o + 2] = n * nz * morph
     }
     const elev = terrain ? terrain.heightAt(longitude, latitude) : 0
     const unitH = elev > 0 ? elev / EARTH_AXIS : 0
-    const dx = nx * morph * unitH
-    const dy = ny * morph * unitH
-    const dz = (im + nz * morph) * unitH
-    basePositions[o] = bx
-    basePositions[o + 1] = by
-    basePositions[o + 2] = bz
-    unitDisp[o] = dx
-    unitDisp[o + 1] = dy
-    unitDisp[o + 2] = dz
-    positions[o] = bx + dx * exaggeration
-    positions[o + 1] = by + dy * exaggeration
-    positions[o + 2] = bz + dz * exaggeration
+    unitDisp[o] = nx * morph * unitH
+    unitDisp[o + 1] = ny * morph * unitH
+    unitDisp[o + 2] = (im + nz * morph) * unitH
   }
   return {
     columns: mesh.columns,
     indices: mesh.indices,
     positions,
-    basePositions,
     unitDisp,
-    blocks: buildPickingBlocks(positions, mesh.columns, mesh.rows),
-  }
-}
-
-function rescalePickGeometry(mesh: Mesh, prev: PickGeometry, exaggeration: number): PickGeometry {
-  const { positions, basePositions, unitDisp } = prev
-  for (let i = 0; i < positions.length; i++) {
-    positions[i] = basePositions[i] + unitDisp[i] * exaggeration
-  }
-  return {
-    columns: prev.columns,
-    indices: prev.indices,
-    positions,
-    basePositions,
-    unitDisp,
-    blocks: buildPickingBlocks(positions, mesh.columns, mesh.rows),
+    exaggeration,
+    maxExaggeration,
+    blocks: buildPickingBlocks(positions, mesh.columns, mesh.rows, unitDisp, maxExaggeration),
   }
 }
 
 // Include shared edges despite roundoff, especially the longitude seam.
 const pickTolerances = { pad: 1e-9, dirEps: 1e-15, detEps: 1e-10, edgeEps: 1e-9 }
 
-// Geometry is invariant during camera motion. Rebuild only when the surface
-// changes; reject whole 8x8-cell blocks before testing their exact triangles.
+// Geometry is invariant during camera motion. Rebuild only when the base terrain or morph
+// changes; exaggeration updates are O(1) against pre-expanded block AABBs.
 export class SurfacePicker {
   private readonly mesh: Mesh
   private morph: number
@@ -368,8 +343,13 @@ export class SurfacePicker {
 
   setSurface(morph: number, terrain?: TerrainSurface) {
     if (this.isSurfaceCurrent(morph, terrain)) return
-    if (terrain && this.matchesBase(morph, terrain)) {
-      this.surface.prepared = rescalePickGeometry(this.mesh, this.surface.prepared, terrain.exaggeration)
+    if (
+      terrain &&
+      this.matchesBase(morph, terrain) &&
+      terrain.exaggeration >= 0 &&
+      terrain.exaggeration <= this.surface.prepared.maxExaggeration
+    ) {
+      this.surface.prepared.exaggeration = terrain.exaggeration
       this.terrain = terrain
       return
     }
