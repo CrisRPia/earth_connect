@@ -22,7 +22,7 @@ export type EarthPatchSelectArgs = {
 const EARTH_PYRAMID_LEVELS = 5 // level 0: 4×2 ... level 4: 64×32
 const EARTH_ROOT_COLS = 4
 const EARTH_ROOT_ROWS = 2
-const EARTH_MAX_DEPTH = 6 // up to 256×128 patches × 16 = 4096×2048 effective vertices
+const EARTH_MAX_DEPTH = 9 // up to 2048×1024 patches × 16 = 32768×16384 effective vertices (~1.2 km at equator)
 
 type EarthRoughnessLevel = {
   cols: number

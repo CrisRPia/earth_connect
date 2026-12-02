@@ -402,8 +402,20 @@ export class SurfaceFrameLoop {
     // Smoothly taper 3D mesh relief to zero before the small-planet analytical switch so
     // neither the rendered silhouette nor annotations pop when crossing the size threshold.
     const earthRadiusCss = sceneFrame && solar ? solar.bodyRadiusCss(sceneFrame, 'earth', clientHeight) : 1000
-    const reliefT = Math.max(0, Math.min(1, (earthRadiusCss - 38) / 27))
-    const activeMeshRelief = this.state.view.meshRelief * (reliefT * reliefT * (3 - 2 * reliefT))
+    const farT = Math.max(0, Math.min(1, (earthRadiusCss - 38) / 27))
+    const farEase = farT * farT * (3 - 2 * farT)
+    // Taper vertical exaggeration smoothly down toward near-physical scale (~1.5x) at close zoom
+    // so steep mountain fronts don't stretch coarse DEM vertices into tall polygonal walls while
+    // the 60 m ECV3 tangent-space normals preserve crisp close-up relief shading.
+    const eyeAlt =
+      earthMorph > 0.5
+        ? Math.max(0, Math.hypot(earthEye[0], earthEye[1], earthEye[2]) - 1)
+        : Math.max(0, Math.abs(earthEye[2]))
+    const closeT = Math.max(0, Math.min(1, (eyeAlt - 0.04) / 0.28))
+    const closeEase = closeT * closeT * (3 - 2 * closeT)
+    const baseRelief = this.state.view.meshRelief
+    const closeFloor = Math.min(baseRelief, 1.5)
+    const activeMeshRelief = (closeFloor + (baseRelief - closeFloor) * closeEase) * farEase
     this.state.displayedMeshRelief = activeMeshRelief
     // Single CPU decision for small-planet mode shared by draw order and pipeline selection.
     const earthSmall = Boolean(

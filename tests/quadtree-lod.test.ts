@@ -132,3 +132,26 @@ test('Earth quadtree covers 100% of UV area even when hitting MAX_PATCH_INSTANCE
   }
   assert.ok(Math.abs(uvArea - 1.0) < 1e-6, `expected full UV coverage (1.0), got ${uvArea}`)
 })
+
+test('Earth quadtree refines past depth 6 at close zoom while culling keeps patch count small', () => {
+  const terrain = makeSyntheticTerrain(256, 128, (lon, lat) =>
+    Math.abs(lon) < 0.3 && Math.abs(lat) < 0.3 ? 4500 * Math.abs(Math.sin(lon * 40) * Math.cos(lat * 40)) : 0,
+  )
+  const tree = EarthQuadtree.fromTerrain(terrain)
+  const out = new Float32Array(MAX_PATCH_INSTANCES * EARTH_INSTANCE_FLOATS)
+  const cam = { yaw: 0, pitch: 0, distance: 1.03, aspect: 1.6 }
+  const count = tree.selectPatches(out, {
+    matrix: cameraMatrix(cam),
+    eye: cameraBasis(cam).eye,
+    width: 1920,
+    height: 1080,
+    morph: 1,
+    activeRelief: 1.5,
+  })
+  assert.ok(count > 0 && count < 256, `expected tightly culled close-up patch count, got ${count}`)
+  let minDu = 1
+  for (let i = 0; i < count; i++) {
+    minDu = Math.min(minDu, out[i * EARTH_INSTANCE_FLOATS + 2])
+  }
+  assert.ok(minDu < 1 / 256, `expected subdivision deeper than depth 6 (du < 1/256), got minDu=${minDu}`)
+})

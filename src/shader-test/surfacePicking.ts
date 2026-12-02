@@ -34,9 +34,8 @@ export class SurfacePicking {
 
   private surfaceRevision() {
     const { terrain, options, displayedMeshRelief } = this.state
-    const surface = terrain
-      ? { heightAt: this.terrainHeight, exaggeration: displayedMeshRelief, revision: terrain }
-      : undefined
+    const exaggeration = Math.round(displayedMeshRelief * 2) / 2
+    const surface = terrain ? { heightAt: this.terrainHeight, exaggeration, revision: terrain } : undefined
     return [ease(options.morph), surface] as const
   }
 

@@ -1,5 +1,13 @@
 import { LOUPE_TEXTURE_SIZE, type LoupeOverlay } from './postprocess.ts'
-import { cameraBasis, cameraMatrix, EARTH_AXIS, ease, equalEarthProject, type Camera } from './geometry.ts'
+import {
+  cameraBasis,
+  cameraMatrix,
+  EARTH_AXIS,
+  ease,
+  equalEarthProject,
+  surfacePoint,
+  type Camera,
+} from './geometry.ts'
 import { contourDetail } from './contours.ts'
 import type { SolarFrame } from '../workspace/solarCamera.ts'
 import type { SolarLoupeArgs, SolarScene } from '../workspace/solarScene.ts'
@@ -56,7 +64,7 @@ export class SurfaceLoupe {
     const lonRad = (best.longitude * Math.PI) / 180
     const latRad = (best.latitude * Math.PI) / 180
     const elevation = this.state.terrain ? this.state.picking.terrainHeight(lonRad, latRad) : 0
-    const targetZ = (Math.max(0, elevation) / EARTH_AXIS) * this.state.view.meshRelief
+    const targetZ = (Math.max(0, elevation) / EARTH_AXIS) * this.state.displayedMeshRelief
     const now = performance.now()
     const safeWest = (80 * Math.PI) / 180
     const safeEast = (55 * Math.PI) / 180
@@ -318,9 +326,17 @@ export class SurfaceLoupe {
   private selectedLoupeOffset(view: FrameView, matrix: Float32Array | null, radius: number): [number, number] | null {
     if (!matrix) return null
     if (this.state.solarFocus === 'earth') {
-      if (!this.state.selected) return null
+      const sel = this.state.selected
+      if (!sel) return null
       const eye = cameraBasis(view.camera).eye
-      return this.projectLoupeSelection(this.state.selected.position, eye, matrix, radius, this.state.options.morph < 1)
+      const pos = surfacePoint(
+        (sel.longitude * Math.PI) / 180,
+        (sel.latitude * Math.PI) / 180,
+        ease(this.state.options.morph),
+        sel.elevation ?? 0,
+        this.state.displayedMeshRelief,
+      )
+      return this.projectLoupeSelection(pos, eye, matrix, radius, this.state.options.morph < 1)
     }
     if (this.state.solarFocus !== 'moon' && this.state.solarFocus !== 'mars') return null
     const selected = this.state.sourcePoints[this.state.solarFocus]
