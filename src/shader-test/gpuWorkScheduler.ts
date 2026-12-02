@@ -119,6 +119,7 @@ export class GpuWorkScheduler {
 
   private activeBatchUnits: number
   private guardedBatchUnits: number
+  private frameMoving = false
   private lastFrameSubmitAt = -Infinity
   private backgroundInFlight = false
   private overrunDuringBatch = false
@@ -281,9 +282,10 @@ export class GpuWorkScheduler {
    * Drains background work strictly after the render frame, using GPU queue-fence
    * completion to adapt batch size without being distorted by vsync/IPC latency.
    */
-  notifyFrameSubmitted(submittedAt = this.now()) {
+  notifyFrameSubmitted(submittedAt = this.now(), moving = false) {
     if (this.disposed) return
     this.lastFrameSubmitAt = submittedAt
+    this.frameMoving = moving
     this.clearIdleTimer()
     if (this.backgroundInFlight) {
       // Previous upload batch is still on the GPU when the next critical frame arrived:
@@ -360,7 +362,8 @@ export class GpuWorkScheduler {
   private budgetForMode(mode: DrainMode): number {
     if (mode === 'idle') return this.maxIdleUnits
     if (mode === 'guarded') return this.guardedBatchUnits
-    return isGpuFrameGuarded() ? Math.min(this.activeBatchUnits, this.guardedBatchUnits) : this.activeBatchUnits
+    const base = isGpuFrameGuarded() ? Math.min(this.activeBatchUnits, this.guardedBatchUnits) : this.activeBatchUnits
+    return this.frameMoving ? 1 : base
   }
 
   private drain(mode: DrainMode) {

@@ -485,6 +485,10 @@ class DeviceGpuPassProfiler {
     this.passes.clear()
   }
 
+  noteIdle() {
+    this.lastFrameAtMs = 0
+  }
+
   dispose() {
     if (this.disposed) return
     this.disposed = true
@@ -504,4 +508,9 @@ const getDeviceProfiler = createDeviceCache(device => new DeviceGpuPassProfiler(
 
 export function installGpuPassProfiler(device: GPUDevice) {
   getDeviceProfiler(device)
+}
+
+export function notifyGpuProfilerIdle(device: GPUDevice) {
+  if (!profilerEnabled) return
+  getDeviceProfiler(device).noteIdle()
 }

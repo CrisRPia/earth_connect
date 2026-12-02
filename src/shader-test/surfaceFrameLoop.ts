@@ -1,6 +1,7 @@
 import { type TileRect } from './postprocess.ts'
 import { cameraChanged, motionBlurUniforms } from './motion-blur.ts'
 import { raceAbort } from './gpu.ts'
+import { notifyGpuProfilerIdle } from './gpuPassProfiler.ts'
 import { getGpuWorkScheduler } from './gpuWorkScheduler.ts'
 import { cameraBasis, EARTH_AXIS, ease, FOV, type Camera, type Rotation } from './geometry.ts'
 import { contourDetail } from './contours.ts'
@@ -170,6 +171,8 @@ export class SurfaceFrameLoop {
     if (this.hasPendingDraw() || flying || keepFading) {
       if (flying || keepFading) this.dirty = true
       this.schedule()
+    } else if (!this.animationFrame && !this.state.destroyed && !this.state.lost) {
+      notifyGpuProfilerIdle(this.state.device)
     }
   }
 
@@ -188,7 +191,7 @@ export class SurfaceFrameLoop {
     const built = this.state.display.finishFrame(encoder, frame, rect, loupeOverlay, markers)
     const submittedAt = performance.now()
     device.queue.submit([encoder.finish()])
-    getGpuWorkScheduler(device).notifyFrameSubmitted(submittedAt)
+    getGpuWorkScheduler(device).notifyFrameSubmitted(submittedAt, built.motion || frame.resolution.dragging)
     this.state.display.updateFrameTiles(frame, rect, locked, loupeOverlay)
     this.recordFrameCamera(frame)
     this.scheduleRefinement(frame, built.motion)
