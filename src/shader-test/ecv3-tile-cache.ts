@@ -332,15 +332,20 @@ export abstract class Ecv3TileCacheBase<B extends string> {
     }
   }
 
+  releaseView(viewId: unknown) {
+    this.scheduler.releaseView(viewId)
+  }
+
   protected updateTileView(
     body: B,
     camera: Ecv3ViewCamera,
     radiusMetres: number,
     mpp: number,
     loupe?: Ecv3TileLoupe | null,
+    viewId?: unknown,
   ) {
     this.pausedForFlight = false
-    this.scheduler.updateView(body, camera, radiusMetres, mpp, loupe)
+    this.scheduler.updateView(body, camera, radiusMetres, mpp, loupe, viewId)
   }
 
   private replaceViewQueue(demand: Set<string>, queue: Ecv3TileJob<B>[]) {

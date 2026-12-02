@@ -250,6 +250,10 @@ export class SolarScene {
     this.terrain?.pauseTilesForFlight()
   }
 
+  releasePlanetTileView(viewId: unknown) {
+    this.terrain?.releaseTileView(viewId)
+  }
+
   updatePlanetTileFades(now: number): boolean {
     return this.terrain?.updateTileFades(now) ?? false
   }
@@ -260,6 +264,7 @@ export class SolarScene {
     clientHeight: number,
     pixelRatio: number,
     loupe?: { lon: number; lat: number; zoom: number } | null,
+    viewId?: unknown,
   ) {
     if (!this.terrain) return
     const state = this.bodies[body]
@@ -272,7 +277,7 @@ export class SolarScene {
     const metrics = this.bodyMarkerMetrics(frame, body, clientHeight)
     view.physicalMetresPerPixel = (metrics.scale * state.radius * 1000) / Math.max(1, pixelRatio)
     view.loupe = loupe
-    this.terrain.updateTiles(body, view)
+    this.terrain.updateTiles(body, view, viewId)
   }
 
   planetTileStatus() {

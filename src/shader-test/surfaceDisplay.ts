@@ -194,23 +194,45 @@ export class SurfaceDisplay {
   }
 
   updateFrameTiles(frame: RenderFrame, rect: DOMRect, locked: LockedLoupe, loupeOverlay: LoupeOverlay | null) {
-    const { hero, redraw, renderEarth, clientHeight, metresPerPixel } = frame
-    const { camera, solar, sceneFrame, flying } = frame.view
+    const { hero, redraw, clientHeight } = frame
+    const { solar, sceneFrame, flying } = frame.view
     const { ratio } = frame.size
-    const { hover } = frame.interaction
-    const o = this.state.options
-    if (hero && sceneFrame && solar?.terrainReady && redraw) {
-      solar.updatePlanetTiles(sceneFrame, 'mars', clientHeight, ratio, null)
+    if (hero) {
+      if (sceneFrame && solar?.terrainReady && redraw) {
+        solar.updatePlanetTiles(sceneFrame, 'mars', clientHeight, ratio, null, this.state)
+      }
       return
     }
     if (flying || (!redraw && !loupeOverlay)) return
-    if (renderEarth && this.state.solarFocus === 'earth' && this.state.earthTiles?.attached) {
+    this.syncBodyTiles(frame, rect, locked, loupeOverlay)
+  }
+
+  private syncBodyTiles(frame: RenderFrame, rect: DOMRect, locked: LockedLoupe, loupeOverlay: LoupeOverlay | null) {
+    const { renderEarth, clientHeight, metresPerPixel } = frame
+    const { camera, solar, sceneFrame } = frame.view
+    const { ratio } = frame.size
+    const { hover } = frame.interaction
+    const focus = this.state.solarFocus
+    const viewId = this.state
+    if (renderEarth && focus === 'earth' && this.state.earthTiles?.attached) {
       const loupePoint = this.loupeTilePoint(loupeOverlay, rect, locked, hover, true)
-      this.state.earthTiles.updateView(camera, ease(o.morph), metresPerPixel / ratio, loupePoint)
-    } else if (sceneFrame && solar && (this.state.solarFocus === 'moon' || this.state.solarFocus === 'mars')) {
-      const loupePoint = this.loupeTilePoint(loupeOverlay, rect, locked, hover, false)
-      solar.updatePlanetTiles(sceneFrame, this.state.solarFocus, clientHeight, ratio, loupePoint)
+      this.state.earthTiles.updateView(
+        camera,
+        ease(this.state.options.morph),
+        metresPerPixel / ratio,
+        loupePoint,
+        viewId,
+      )
+      solar?.releasePlanetTileView(viewId)
+      return
     }
+    this.state.earthTiles?.releaseView(viewId)
+    if (sceneFrame && solar && (focus === 'moon' || focus === 'mars')) {
+      const loupePoint = this.loupeTilePoint(loupeOverlay, rect, locked, hover, false)
+      solar.updatePlanetTiles(sceneFrame, focus, clientHeight, ratio, loupePoint, viewId)
+      return
+    }
+    solar?.releasePlanetTileView(viewId)
   }
 
   private loupeTilePoint(

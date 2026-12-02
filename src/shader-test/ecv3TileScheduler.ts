@@ -1,5 +1,6 @@
 import { ECV3_PREFETCH_PRIORITY, ecv3TileKey, type Ecv3ChunkCache, type Ecv3Pack } from './ecv3.ts'
 import { prefetchMotionCorridor } from './ecv3MotionPrefetch.ts'
+import { DEFAULT_ECV3_VIEW_ID, Ecv3ViewRegistry, trackEcv3ViewMotion, type Ecv3ViewState } from './ecv3ViewRegistry.ts'
 import {
   sameEcv3View,
   writeEcv3ViewSnapshot,
@@ -15,7 +16,6 @@ import {
   type Ecv3ViewMotion,
   type Ecv3ViewRay,
   type Ecv3ViewSampling,
-  type Ecv3ViewSnapshot,
   type Ecv3ZoomCone,
 } from './ecv3TileTypes.ts'
 import { FOV } from './geometry.ts'
@@ -96,8 +96,7 @@ export class Ecv3TileScheduler<B extends string> {
   private conePrefetchTimer: ReturnType<typeof setTimeout> | null = null
   private coneSettled = false
   private lastConeCenterKey = ''
-  private lastScheduledView: Ecv3ViewSnapshot<B> | null = null
-  private viewDirty = true
+  private readonly views = new Ecv3ViewRegistry<B>()
   // Reuse selection inputs across rays and tile levels.
   private readonly point = { u: 0, v: 0, distSq: 0, priorityBias: 0 }
   private readonly tileTarget: Ecv3TileTarget = { level: 0, tx: 0, ty: 0, primary: false }
@@ -118,7 +117,11 @@ export class Ecv3TileScheduler<B extends string> {
   }
 
   invalidateView() {
-    this.viewDirty = true
+    this.views.invalidateAll()
+  }
+
+  releaseView(viewId: unknown) {
+    if (this.views.remove(viewId)) this.flushMergedViews()
   }
 
   resetView() {
@@ -126,8 +129,7 @@ export class Ecv3TileScheduler<B extends string> {
     this.zoomSettleUntil = 0
     this.coneSettled = false
     this.lastConeCenterKey = ''
-    this.lastScheduledView = null
-    this.viewDirty = true
+    this.views.clearAll()
     for (const body of this.config.bodies) this.bodies[body].lastEye = null
   }
 
@@ -142,26 +144,37 @@ export class Ecv3TileScheduler<B extends string> {
     }
   }
 
-  updateView(body: B, camera: Ecv3ViewCamera, radiusMetres: number, mpp: number, loupe?: Ecv3TileLoupe | null) {
+  updateView(
+    body: B,
+    camera: Ecv3ViewCamera,
+    radiusMetres: number,
+    mpp: number,
+    loupe?: Ecv3TileLoupe | null,
+    viewId: unknown = DEFAULT_ECV3_VIEW_ID,
+  ) {
     const state = this.bodies[body]
+    const now = performance.now()
+    this.views.pruneStale(now, viewId)
+    const view = this.views.get(viewId, now)
     const viewFlags = { indexRevision: state.indexRevision, coneSettled: this.coneSettled }
-    if (!this.viewDirty && sameEcv3View(this.lastScheduledView, body, camera, mpp, loupe, viewFlags)) return
-    this.viewDirty = false
-    this.lastScheduledView = writeEcv3ViewSnapshot(this.lastScheduledView, body, camera, mpp, loupe, viewFlags)
+    if (!view.dirty && sameEcv3View(view.lastView, body, camera, mpp, loupe, viewFlags)) return
+    view.dirty = false
+    view.lastView = writeEcv3ViewSnapshot(view.lastView, body, camera, mpp, loupe, viewFlags)
 
-    const motion = this.trackViewMotion(state, camera.eye, mpp)
+    const motion = trackEcv3ViewMotion(view, state, camera.eye, mpp)
+    this.scheduleConePrefetch(motion.moved)
     const l0TexelM = (2 * Math.PI * radiusMetres) / (this.config.baseCols * VIRTUAL_TILE_INNER)
     const entryThreshold = l0TexelM * (camera.planetary ? 2.4 : 2.75)
     const selectionThreshold = camera.planetary ? entryThreshold : l0TexelM * 3.8
     const loupeMpp = loupe ? mpp / Math.max(1, loupe.zoom) : Infinity
     if (Math.min(mpp, loupeMpp) > selectionThreshold) {
-      this.prewarmOrbitalView(body, camera, mpp, entryThreshold)
+      this.prewarmOrbitalView(view, body, camera, mpp, entryThreshold)
       return
     }
 
     if (camera.planetary && state.indexed) this.hooks.ensureGpuPool()
     const frame = ++this.frameCounter
-    const zoomSuppressing = this.updateZoomSettle(performance.now(), motion.zoomRatio > 1.08 || motion.zoomRatio < 0.92)
+    const zoomSuppressing = this.updateZoomSettle(now, motion.zoomRatio > 1.08 || motion.zoomRatio < 0.92)
     const demand: Ecv3ViewDemand<B> = {
       body,
       camera,
@@ -177,7 +190,7 @@ export class Ecv3TileScheduler<B extends string> {
       maxLevel: 0,
     }
     this.selectViewDemand(demand, motion, zoomSuppressing, loupe, loupeMpp)
-    this.commitViewDemand(demand, zoomSuppressing, frame)
+    this.commitViewDemand(view, demand, zoomSuppressing, frame)
   }
 
   private selectViewDemand(
@@ -205,35 +218,26 @@ export class Ecv3TileScheduler<B extends string> {
     if (!camera.planetary && activeLoupe) this.requestViewPoint(demand, activeLoupe, loupeMpp, -2, VIEW_SAMPLES.loupe)
   }
 
-  private trackViewMotion(state: Ecv3BodyState, eye: TileVec3, mpp: number): Ecv3ViewMotion {
-    const prevEye = state.lastEye
-    const prevMpp = state.lastMpp
-    const dx = prevEye ? eye[0] - prevEye[0] : 0
-    const dy = prevEye ? eye[1] - prevEye[1] : 0
-    const dz = prevEye ? eye[2] - prevEye[2] : 0
-    const panSpeed = Math.hypot(dx, dy, dz)
-    const zoomRatio = Number.isFinite(prevMpp) && mpp > 0 ? prevMpp / mpp : 1
-    const moved = prevEye === null || panSpeed > 1e-4 || Math.abs(zoomRatio - 1) > 0.015
-    this.scheduleConePrefetch(moved)
-    state.lastEye = [eye[0], eye[1], eye[2]]
-    state.lastMpp = mpp
-    return { dx, dy, dz, panSpeed, zoomRatio, moved, prevMpp }
-  }
-
   private prefetchSettledCenter(body: B, camera: Ecv3ViewCamera, level: number) {
     if (!this.coneSettled) return
     const center = intersectView(camera, 0, 0)
     if (center) this.prefetchZoomCone(body, center.lon, center.lat, level)
   }
 
-  private prewarmOrbitalView(body: B, camera: Ecv3ViewCamera, mpp: number, entryThreshold: number) {
+  private prewarmOrbitalView(
+    view: Ecv3ViewState<B>,
+    body: B,
+    camera: Ecv3ViewCamera,
+    mpp: number,
+    entryThreshold: number,
+  ) {
     // Moon and Mars can warm the visible L0 packs and tiles from farther out than Earth.
     const orbital = camera.planetary && mpp <= entryThreshold * 5 ? this.collectOrbitalTiles(body, camera) : null
-    if (orbital && orbital.demand.size > 0) {
-      this.hooks.replaceViewQueue(orbital.demand, orbital.jobs)
-    } else {
-      this.hooks.clearViewQueue()
-    }
+    view.body = body
+    view.maxLevel = 0
+    view.demand = orbital && orbital.demand.size > 0 ? orbital.demand : new Set()
+    view.jobs = orbital && orbital.demand.size > 0 ? orbital.jobs : []
+    this.flushMergedViews()
     this.prefetchSettledCenter(body, camera, 0)
   }
 
@@ -544,7 +548,7 @@ export class Ecv3TileScheduler<B extends string> {
       this.conePrefetchTimer = null
       if (this.hooks.isInactive()) return
       this.coneSettled = true
-      this.viewDirty = true
+      this.views.invalidateAll()
       this.hooks.notifyTileReady()
     }, CONE_PREFETCH_IDLE_MS)
   }
@@ -556,7 +560,7 @@ export class Ecv3TileScheduler<B extends string> {
       this.zoomSettleTimer = setTimeout(() => {
         this.zoomSettleTimer = null
         this.zoomSettleUntil = 0
-        this.viewDirty = true
+        this.views.invalidateAll()
         if (!this.hooks.isInactive()) this.hooks.notifyTileReady()
       }, ZOOM_SETTLE_DELAY_MS)
     }
@@ -600,14 +604,7 @@ export class Ecv3TileScheduler<B extends string> {
     return missing
   }
 
-  private commitViewDemand(demand: Ecv3ViewDemand<B>, zoomSuppressing: boolean, frame: number) {
-    const { state, maxLevel: maxSeenLevel } = demand
-    if (state.viewMaxLevel !== maxSeenLevel) {
-      if (maxSeenLevel > state.viewMaxLevel) this.chunkCache.cancelQueued()
-      state.viewMaxLevel = maxSeenLevel
-      this.hooks.flushPageTables()
-    }
-
+  private commitViewDemand(view: Ecv3ViewState<B>, demand: Ecv3ViewDemand<B>, zoomSuppressing: boolean, frame: number) {
     // Admit a stable, pool-capacity-bounded set per kind by screen priority so wide/4K
     // viewports never evict and reload visible tiles in an endless stationary loop.
     const nextDemand = new Set<string>()
@@ -616,7 +613,29 @@ export class Ecv3TileScheduler<B extends string> {
     this.admitViewTiles(demand, 0, admission)
     this.admitViewTiles(demand, 1, admission)
     if (nextQueue.length > 0) nextQueue.sort((a, b) => a.priority - b.priority)
-    this.hooks.replaceViewQueue(nextDemand, nextQueue)
+    view.body = demand.body
+    view.maxLevel = demand.maxLevel
+    view.demand = nextDemand
+    view.jobs = nextQueue
+    this.flushMergedViews()
+  }
+
+  private flushMergedViews() {
+    const { maxLevels, demand, jobs } = this.views.merge(this.config.bodies)
+    for (const body of this.config.bodies) {
+      const state = this.bodies[body]
+      const nextMax = maxLevels[body]
+      if (state.viewMaxLevel !== nextMax) {
+        if (nextMax > state.viewMaxLevel) this.chunkCache.cancelQueued()
+        state.viewMaxLevel = nextMax
+        this.hooks.flushPageTables()
+      }
+    }
+    if (demand.size === 0 && jobs.length === 0) {
+      this.hooks.clearViewQueue()
+    } else {
+      this.hooks.replaceViewQueue(demand, jobs)
+    }
   }
 
   private admitViewTiles(

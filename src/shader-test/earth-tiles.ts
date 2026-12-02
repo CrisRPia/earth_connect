@@ -88,7 +88,7 @@ export class EarthTileCache extends Ecv3TileCacheBase<'earth'> {
    * intersect the current camera (and optional loupe), lazily load visible 11.25°×11.25° packs,
    * and stream tiles with orbital prewarming + settled full-depth zoom-cone prefetching.
    */
-  updateView(camera: Camera, morph: number, metresPerPixel: number, loupe?: Ecv3TileLoupe | null) {
+  updateView(camera: Camera, morph: number, metresPerPixel: number, loupe?: Ecv3TileLoupe | null, viewId?: unknown) {
     if (!this.packsAttached || this.destroyed) return
     const { right, up, back, eye } = cameraBasis(camera)
     this.updateTileView(
@@ -106,6 +106,7 @@ export class EarthTileCache extends Ecv3TileCacheBase<'earth'> {
       EARTH_RADIUS_M,
       metresPerPixel,
       loupe,
+      viewId,
     )
   }
 }

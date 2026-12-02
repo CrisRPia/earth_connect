@@ -281,14 +281,18 @@ export class PlanetTerrainRenderer {
     this.tiles.pauseForFlight()
   }
 
+  releaseTileView(viewId: unknown) {
+    this.tiles.releaseView(viewId)
+  }
+
   updateTileFades(now: number): boolean {
     return this.tiles.updateFades(now)
   }
 
-  updateTiles(body: TerrainBody, view: PlanetTileView) {
+  updateTiles(body: TerrainBody, view: PlanetTileView, viewId?: unknown) {
     const data = this.bodies.get(body)
     if (!data) return
-    this.tiles.updateView(body, view, data.shared.radius * 1000)
+    this.tiles.updateView(body, view, data.shared.radius * 1000, viewId)
   }
 
   tileStatus() {

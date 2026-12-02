@@ -463,6 +463,7 @@ export class SurfaceResources {
     this.state.peakLoupeState = null
     if (this.state.hasSolarLabels) this.state.canvas.dispatchEvent(new CustomEvent('solarlabels', { detail: [] }))
     this.state.hasSolarLabels = false
+    this.state.solar?.releasePlanetTileView(this.state)
     this.state.solar?.destroy()
     this.state.solar = undefined
     if (this.earthOwned) this.earthTexture?.destroy()
@@ -470,6 +471,7 @@ export class SurfaceResources {
     if (this.terrainNormalsOwned) this.terrainNormalsTexture?.destroy()
     this.unsubscribeEarthTiles?.()
     this.unsubscribeEarthTiles = undefined
+    this.state.earthTiles?.releaseView(this.state)
     this.state.earthTiles = undefined
     this.earthOwned = this.terrainOwned = this.terrainNormalsOwned = false
     this.earthImageSettled = false

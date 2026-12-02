@@ -74,8 +74,8 @@ export class SurfaceView {
     this.state.rotation = previous?.rotation ?? initial
     this.state.zoom = previous?.zoom ?? 1
     this.state.center = previous?.center ?? [0, 0, 0]
-    this.state.earthTiles?.pauseForFlight()
-    this.state.solar?.pauseTilesForFlight()
+    this.state.earthTiles?.releaseView(this.state)
+    this.state.solar?.releasePlanetTileView(this.state)
     this.promoteSmallPipelines()
     this.state.solarCamera?.startFlight(this.state.reducedMotion.matches)
     if (focus === 'moon' || focus === 'mars') this.state.solar?.loadTerrain(focus)

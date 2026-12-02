@@ -113,7 +113,7 @@ export class PlanetTileCache extends Ecv3TileCacheBase<PlanetTileBody> {
    * AVIF albedo + 10-bit height-derived normal tiles across L0..L4 with full-depth
    * settled zoom-cone prefetching.
    */
-  updateView(body: PlanetTileBody, view: PlanetTileView, radiusMetres: number) {
+  updateView(body: PlanetTileBody, view: PlanetTileView, radiusMetres: number, viewId?: unknown) {
     if (!this.packsAttached || this.destroyed) return
     const camera = this.viewCamera
     camera.eye = view.eye
@@ -121,6 +121,6 @@ export class PlanetTileCache extends Ecv3TileCacheBase<PlanetTileBody> {
     camera.up = view.up
     camera.back = view.back
     camera.aspect = view.aspect
-    this.updateTileView(body, camera, radiusMetres, view.physicalMetresPerPixel, view.loupe)
+    this.updateTileView(body, camera, radiusMetres, view.physicalMetresPerPixel, view.loupe, viewId)
   }
 }

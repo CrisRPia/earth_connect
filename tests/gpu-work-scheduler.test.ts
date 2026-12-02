@@ -301,6 +301,115 @@ test('orbital prewarm keeps inFlight tiles in activeDemand when indexRevision ad
   scheduler.cancelTimers()
 })
 
+test('Ecv3TileScheduler preserves close-up demand when a second orbital preview shares the cache', () => {
+  const empty = new Uint8Array(4)
+  const state: Ecv3BodyState = {
+    packs: [
+      {
+        handle: { url: 'http://test.invalid/earth.ecv3', key: 'earth:0' },
+        packId: 0,
+        templates: new Map(),
+      },
+    ],
+    loadingPacks: new Set(),
+    failedPacks: new Set(),
+    index: new Map(),
+    residentAlbedo: new Map(),
+    residentNormal: new Map(),
+    inFlight: new Set(),
+    pageData: empty,
+    pageAlbedoView: empty,
+    pageNormalView: empty,
+    pageTexture: {} as GPUTexture,
+    albedoPageDirty: false,
+    normalPageDirty: false,
+    viewMaxLevel: 0,
+    indexed: true,
+    indexRevision: 0,
+    lastEye: null,
+    lastMpp: Infinity,
+  }
+  for (let lv = 0; lv < 2; lv++) {
+    const cols = 4 << lv
+    const rows = 2 << lv
+    for (let ty = 0; ty < rows; ty++) {
+      for (let tx = 0; tx < cols; tx++) {
+        state.index.set(ecv3TileKey(0, lv, tx, ty), { packId: 0, tplId: 0, offset: 0, length: 16, aux: 0 })
+      }
+    }
+  }
+
+  let lastDemand = new Set<string>()
+  let lastQueue: Ecv3TileJob<'earth'>[] = []
+  let cleared = 0
+  const scheduler = new Ecv3TileScheduler<'earth'>(
+    {
+      bodies: ['earth'],
+      baseCols: 4,
+      baseRows: 2,
+      levelCount: 2,
+      packCount: 1,
+      slotCapacity: 32,
+      fadeStride: 64,
+      labelPrefix: 'Earth',
+      storage: 'split',
+    },
+    { earth: state },
+    [new Array(32).fill(null), new Array(32).fill(null)],
+    new Ecv3ChunkCache(),
+    {
+      hasPack: () => true,
+      packIdForTile: () => 0,
+      ensurePackLoaded: () => undefined,
+      ensureGpuPool: () => undefined,
+      flushPageTables: () => false,
+      replaceViewQueue: (demand, queue) => {
+        lastDemand = demand
+        lastQueue = queue
+      },
+      clearViewQueue: () => {
+        cleared++
+        lastDemand = new Set()
+        lastQueue = []
+      },
+      notifyTileReady: () => undefined,
+      isInactive: () => false,
+    },
+  )
+
+  const closeCamera = {
+    eye: [0, 0, 1.05] as [number, number, number],
+    right: [1, 0, 0] as [number, number, number],
+    up: [0, 1, 0] as [number, number, number],
+    back: [0, 0, 1] as [number, number, number],
+    aspect: 1.6,
+    intersect: intersectUnitSphere,
+    morph: 1,
+    planetary: false,
+  }
+  const orbitalCamera = { ...closeCamera, eye: [0, 0, 4.0] as [number, number, number] }
+  const viewA = { id: 'closeup-pane' }
+  const viewB = { id: 'orbital-pane' }
+
+  scheduler.updateView('earth', closeCamera, 6_378_137, 2500, null, viewA)
+  assert.ok(lastDemand.size > 0, 'close-up pane should demand tiles')
+  const closeDemand = new Set(lastDemand)
+  const closeMaxLevel = state.viewMaxLevel
+
+  // Second pane at full-globe orbital zoom renders next and must NOT clear or clobber viewA.
+  scheduler.updateView('earth', orbitalCamera, 6_378_137, 150_000, null, viewB)
+  assert.equal(cleared, 0, 'orbital second pane must not clear close-up pane queue')
+  assert.deepEqual(lastDemand, closeDemand)
+  assert.equal(state.viewMaxLevel, closeMaxLevel)
+  assert.ok(lastQueue.length > 0)
+
+  // Releasing viewA leaves only orbital viewB -> queue clears cleanly.
+  scheduler.releaseView(viewA)
+  assert.equal(cleared, 1)
+  assert.equal(lastDemand.size, 0)
+  scheduler.cancelTimers()
+})
+
 test('Av1Height10Decoder batches bursts in priority order, skips stale tiles, and uses one flush per batch', async () => {
   const g = globalThis as unknown as { VideoDecoder?: unknown; EncodedVideoChunk?: unknown }
   const origVD = g.VideoDecoder
