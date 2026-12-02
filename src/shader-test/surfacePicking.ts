@@ -7,6 +7,7 @@ import type { SurfaceState } from './surfaceState.ts'
 export class SurfacePicking {
   private picker: SurfacePicker | null = null
   private warmupPending = false
+  private reliefTimer: ReturnType<typeof setTimeout> | null = null
 
   private readonly state: SurfaceState
 
@@ -53,7 +54,18 @@ export class SurfacePicking {
   }
 
   scheduleWarmup() {
-    if (this.warmupPending || !this.canWarmPicker()) return
+    if (!this.canWarmPicker()) return
+    // When only exaggeration changed (smooth close-up zoom taper), debounce until motion settles
+    // instead of firing inside short gaps between wheel frames.
+    if (this.picker?.matchesBase(...this.surfaceRevision())) {
+      if (this.reliefTimer !== null) clearTimeout(this.reliefTimer)
+      this.reliefTimer = setTimeout(() => {
+        this.reliefTimer = null
+        if (this.canWarmPicker()) this.getPicker()
+      }, 350)
+      return
+    }
+    if (this.warmupPending) return
     this.warmupPending = true
     const warm = () => {
       this.warmupPending = false

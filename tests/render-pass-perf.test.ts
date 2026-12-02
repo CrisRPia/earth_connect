@@ -53,9 +53,12 @@ test('the picker builds the requested surface once and invalidates only on a sur
   assert.equal(samples, 2 * vertices)
   assert.ok((picker.pick(0, 0, camera)?.position[2] ?? Infinity) < before.position[2])
   picker.setSurface(morph, { ...nextSurface, exaggeration: 20 })
-  assert.equal(samples, 3 * vertices)
+  assert.equal(samples, 2 * vertices)
+  assert.ok(
+    Math.abs((picker.pick(0, 0, camera)?.position[2] ?? 0) - surfacePoint(0, 0, morph, elevation, 20)[2]) < 1e-10,
+  )
   picker.setSurface(1, { ...nextSurface, exaggeration: 20 })
-  assert.equal(samples, 4 * vertices)
+  assert.equal(samples, 3 * vertices)
 })
 
 test('the first hover builds current geometry synchronously and pending idle warmup reuses it', async t => {

@@ -257,26 +257,81 @@ type TerrainSurface = {
   exaggeration: number
   revision?: object
 }
-type PickGeometry = ReturnType<typeof preparePickGeometry>
+type PickGeometry = {
+  columns: number
+  indices: ArrayLike<number>
+  positions: Float64Array
+  basePositions: Float64Array
+  unitDisp: Float64Array
+  blocks: ReturnType<typeof buildPickingBlocks>
+}
 
-function preparePickGeometry(mesh: Mesh, morph: number, terrain?: TerrainSurface) {
-  const positions = new Float64Array((mesh.uv.length / 2) * 3)
-  for (let i = 0; i < mesh.uv.length; i += 2) {
+function preparePickGeometry(mesh: Mesh, morph: number, terrain?: TerrainSurface): PickGeometry {
+  const vertexCount = mesh.uv.length / 2
+  const positions = new Float64Array(vertexCount * 3)
+  const basePositions = new Float64Array(vertexCount * 3)
+  const unitDisp = new Float64Array(vertexCount * 3)
+  const exaggeration = terrain?.exaggeration ?? 1
+  const im = 1 - morph
+  const oneMinusE2 = 1 - EARTH_E2
+  for (let i = 0, o = 0; i < mesh.uv.length; i += 2, o += 3) {
     const longitude = (mesh.uv[i] - 0.5) * Math.PI * 2
     const latitude = (mesh.uv[i + 1] - 0.5) * Math.PI
-    const point = surfacePoint(
-      longitude,
-      latitude,
-      morph,
-      terrain?.heightAt(longitude, latitude),
-      terrain?.exaggeration,
-    )
-    positions.set(point, (i / 2) * 3)
+    const sinLat = Math.sin(latitude)
+    const cosLat = Math.abs(latitude) >= Math.PI / 2 - 1e-7 ? 0 : Math.cos(latitude)
+    const nx = cosLat * Math.sin(longitude)
+    const ny = sinLat
+    const nz = cosLat * Math.cos(longitude)
+    const n = 1 / Math.sqrt(1 - EARTH_E2 * sinLat * sinLat)
+    let bx: number
+    let by: number
+    let bz: number
+    if (morph >= 1) {
+      bx = n * nx
+      by = n * oneMinusE2 * ny
+      bz = n * nz
+    } else {
+      const [px, py] = equalEarthProject(longitude, latitude)
+      bx = px * im + n * nx * morph
+      by = py * im + n * oneMinusE2 * ny * morph
+      bz = n * nz * morph
+    }
+    const elev = terrain ? terrain.heightAt(longitude, latitude) : 0
+    const unitH = elev > 0 ? elev / EARTH_AXIS : 0
+    const dx = nx * morph * unitH
+    const dy = ny * morph * unitH
+    const dz = (im + nz * morph) * unitH
+    basePositions[o] = bx
+    basePositions[o + 1] = by
+    basePositions[o + 2] = bz
+    unitDisp[o] = dx
+    unitDisp[o + 1] = dy
+    unitDisp[o + 2] = dz
+    positions[o] = bx + dx * exaggeration
+    positions[o + 1] = by + dy * exaggeration
+    positions[o + 2] = bz + dz * exaggeration
   }
   return {
     columns: mesh.columns,
     indices: mesh.indices,
     positions,
+    basePositions,
+    unitDisp,
+    blocks: buildPickingBlocks(positions, mesh.columns, mesh.rows),
+  }
+}
+
+function rescalePickGeometry(mesh: Mesh, prev: PickGeometry, exaggeration: number): PickGeometry {
+  const { positions, basePositions, unitDisp } = prev
+  for (let i = 0; i < positions.length; i++) {
+    positions[i] = basePositions[i] + unitDisp[i] * exaggeration
+  }
+  return {
+    columns: prev.columns,
+    indices: prev.indices,
+    positions,
+    basePositions,
+    unitDisp,
     blocks: buildPickingBlocks(positions, mesh.columns, mesh.rows),
   }
 }
@@ -313,6 +368,11 @@ export class SurfacePicker {
 
   setSurface(morph: number, terrain?: TerrainSurface) {
     if (this.isSurfaceCurrent(morph, terrain)) return
+    if (terrain && this.matchesBase(morph, terrain)) {
+      this.surface.prepared = rescalePickGeometry(this.mesh, this.surface.prepared, terrain.exaggeration)
+      this.terrain = terrain
+      return
+    }
     this.surface.prepared = preparePickGeometry(this.mesh, morph, terrain)
     this.morph = morph
     this.terrain = terrain
