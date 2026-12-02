@@ -294,7 +294,9 @@ export function prepareScoreShader(
     if (column < 0 || !identifiers.has(name)) return 'NO_DATA'
     readsColumns = true
     const { origin, denominator } = manifest.encodings[column]
-    return `${internal}value(rows, ${column}u, row, ${origin}i, ${denominator}.0)`
+    const denomText = denominator.toString()
+    const denomLiteral = /[.e]/.test(denomText) ? denomText : `${denomText}.0`
+    return `${internal}value(rows, ${column}u, row, ${origin}i, ${denomLiteral})`
   })
   const needsGeo = identifiers.has('latitude_deg') || identifiers.has('longitude_deg')
   const needsGrid = needsGeo || identifiers.has('grid_x') || identifiers.has('grid_y')

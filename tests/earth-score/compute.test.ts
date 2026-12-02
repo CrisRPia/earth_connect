@@ -241,6 +241,7 @@ fn score(pixel: EarthCell) -> f32 {
   assert.doesNotMatch(compiled.code, new RegExp(`_value\\(rows, ${slopeIndex}u, row,`))
   const allFieldsProgram = `fn score(pixel: EarthCell) -> f32 {\n  return ${SCORE_SHADER_FIELDS.map(f => `pixel.${f.name}`).join(' + ')};\n}`
   const compiledAll = prepareScoreShader(allFieldsProgram, manifest)
+  assert.doesNotMatch(compiledAll.code, /\d+\.\d+\.0/)
   for (const field of SCORE_SHADER_FIELDS) {
     assert.match(compiledAll.code, new RegExp(`_value\\(rows, ${manifest.columns.indexOf(field.name)}u, row,`))
   }
