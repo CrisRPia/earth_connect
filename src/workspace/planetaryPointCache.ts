@@ -1,10 +1,7 @@
-import type { DBSchema } from 'idb'
-import { ignoreRejection, settleBestEffort } from '../bestEffort.ts'
 import { raceAbort } from '../earth-score/abort.ts'
 import { canonicalPoint } from '../earth-score/planetaryCoordinates.ts'
 import type { PlanetaryShaderMeasurement } from '../earth-score/planetShaderSchema.ts'
 import type { BodyId } from '../explorerData.ts'
-import { createCachedWorkspaceDatabase } from './openWorkspaceDatabase.ts'
 
 export type CachedPlanetarySample = Readonly<{
   measurements: readonly PlanetaryShaderMeasurement[]
@@ -20,33 +17,28 @@ type LoadPoint = (
   signal: AbortSignal,
 ) => Promise<CachedPlanetarySample>
 
-export type PersistedPointRecord = {
-  key: string
-  sample: CachedPlanetarySample
-  bytes: number
-  score: number
-  lastUsed: number
-}
-
-export type PlanetaryPointStorage = {
-  loadAll(): Promise<PersistedPointRecord[]>
-  put(record: PersistedPointRecord): Promise<void>
-  delete(key: string): Promise<void>
-}
-
 export type PlanetaryPointCacheOptions = {
-  maxBytes?: number
-  storage?: PlanetaryPointStorage | null
+  maxEntries?: number
 }
 
-const DEFAULT_MAX_BYTES = 1_048_576 // 1 MiB
-const HALF_LIFE_MS = 7 * 24 * 60 * 60 * 1000 // 7 days
-const DB_NAME = 'earth-connect-planetary-points'
-const STORE_NAME = 'points'
+const DEFAULT_MAX_ENTRIES = 256
+const LEGACY_DB_NAME = 'earth-connect-planetary-points'
 const partialLifetime = 8000
 // Retain a pending point briefly across the editor's debounce. Cancel its
 // consumer immediately and cancel the request itself if no new run needs it.
 const reuseWindow = 800
+
+let legacyDbCleaned = false
+
+function cleanupLegacyPointDb() {
+  if (legacyDbCleaned || typeof indexedDB === 'undefined') return
+  legacyDbCleaned = true
+  try {
+    indexedDB.deleteDatabase(LEGACY_DB_NAME)
+  } catch {
+    // Best-effort cleanup of superseded point cache DB.
+  }
+}
 
 export function coordinatesValid(latitude: number, longitude: number) {
   return (
@@ -66,66 +58,6 @@ export function formatPointCall({ body, latitude, longitude }: PlanetaryCoordina
   return `${body}_point(${literal(latitude)}, ${literal(longitude)})`
 }
 
-function compactSample(sample: CachedPlanetarySample): CachedPlanetarySample {
-  return {
-    partial: sample.partial,
-    cached: true,
-    measurements: sample.measurements.map(
-      (item): PlanetaryShaderMeasurement => ({
-        variableId: item.variableId,
-        unit: item.unit,
-        status: item.status,
-        qualityFlags: [...item.qualityFlags],
-        decoded: item.decoded,
-      }),
-    ),
-  }
-}
-
-function estimateBytes(key: string, sample: CachedPlanetarySample): number {
-  try {
-    return new TextEncoder().encode(JSON.stringify({ key, sample })).byteLength
-  } catch {
-    return key.length * 2 + sample.measurements.length * 160
-  }
-}
-
-function decayedScore(score: number, lastUsed: number, now: number) {
-  const age = Math.max(0, now - lastUsed)
-  return age === 0 ? score : score * Math.pow(0.5, age / HALF_LIFE_MS)
-}
-
-interface PointDatabase extends DBSchema {
-  points: { key: string; value: PersistedPointRecord }
-}
-
-function createIndexedDbStorage(): PlanetaryPointStorage {
-  const openDb = createCachedWorkspaceDatabase<PointDatabase>(DB_NAME, db => {
-    if (!db.objectStoreNames.contains(STORE_NAME)) db.createObjectStore(STORE_NAME, { keyPath: 'key' })
-  })
-  return {
-    async loadAll() {
-      try {
-        const db = await openDb()
-        if (!db) return []
-        const tx = db.transaction(STORE_NAME)
-        const [records] = await Promise.all([tx.store.getAll(), tx.done])
-        return Array.isArray(records) ? records : []
-      } catch {
-        return []
-      }
-    },
-    async put(record) {
-      const db = await openDb()
-      if (db) await settleBestEffort(db.put(STORE_NAME, record))
-    },
-    async delete(key) {
-      const db = await openDb()
-      if (db) await settleBestEffort(db.delete(STORE_NAME, key))
-    },
-  }
-}
-
 type Pending = {
   request: Promise<CachedPlanetarySample>
   controller: AbortController
@@ -134,101 +66,8 @@ type Pending = {
 }
 
 type CacheEntry = {
-  key: string
   sample: CachedPlanetarySample
   expires: number
-  bytes: number
-  score: number
-  lastUsed: number
-  persistent: boolean
-}
-
-function restoreEntry(record: PersistedPointRecord, now: number): CacheEntry | undefined {
-  if (!record || typeof record.key !== 'string' || !record.sample || !Array.isArray(record.sample.measurements)) {
-    return undefined
-  }
-  const { key, sample } = record
-  const bytes = typeof record.bytes === 'number' && record.bytes > 0 ? record.bytes : estimateBytes(key, sample)
-  const score = typeof record.score === 'number' && Number.isFinite(record.score) && record.score > 0 ? record.score : 1
-  const lastUsed = typeof record.lastUsed === 'number' && Number.isFinite(record.lastUsed) ? record.lastUsed : now
-  return { key, sample, expires: Infinity, bytes, score, lastUsed, persistent: true }
-}
-
-function createCompletedCache(maxBytes: number, storage: PlanetaryPointStorage | null) {
-  const completed = new Map<string, CacheEntry>()
-  let totalBytes = 0
-
-  function remove(entry: CacheEntry) {
-    completed.delete(entry.key)
-    totalBytes -= entry.bytes
-  }
-
-  function evictIfNeeded(now: number, keepKey?: string) {
-    while (totalBytes > maxBytes && completed.size > 1) {
-      let victim: CacheEntry | undefined
-      let lowest = Infinity
-      for (const entry of completed.values()) {
-        if (entry.key === keepKey) continue
-        const value = decayedScore(entry.score, entry.lastUsed, now)
-        if (value < lowest || (value === lowest && victim && entry.lastUsed < victim.lastUsed)) {
-          lowest = value
-          victim = entry
-        }
-      }
-      if (!victim) break
-      remove(victim)
-      if (victim.persistent) ignoreRejection(storage?.delete(victim.key))
-    }
-  }
-
-  function persist({ key, sample, bytes, score, lastUsed, persistent }: CacheEntry) {
-    if (persistent) ignoreRejection(storage?.put({ key, sample, bytes, score, lastUsed }))
-  }
-
-  return {
-    hydrate(records: PersistedPointRecord[]) {
-      const now = Date.now()
-      for (const record of records) {
-        const entry = restoreEntry(record, now)
-        if (!entry || completed.has(entry.key)) continue
-        completed.set(entry.key, entry)
-        totalBytes += entry.bytes
-      }
-      // Evict across all hydrated records without protecting the last enumerated key.
-      evictIfNeeded(now)
-    },
-    get(key: string, now: number) {
-      const entry = completed.get(key)
-      if (!entry) return undefined
-      if (entry.expires <= now) {
-        remove(entry)
-        return undefined
-      }
-      entry.score = decayedScore(entry.score, entry.lastUsed, now) + 1
-      entry.lastUsed = now
-      persist(entry)
-      return entry.sample
-    },
-    insert(key: string, sample: CachedPlanetarySample, now: number) {
-      const refresh = sample.partial || !sample.measurements.some(item => typeof item.decoded === 'number')
-      const storedSample = refresh ? sample : compactSample(sample)
-      const entry: CacheEntry = {
-        key,
-        sample: storedSample,
-        expires: refresh ? now + partialLifetime : Infinity,
-        bytes: estimateBytes(key, storedSample),
-        score: 1,
-        lastUsed: now,
-        persistent: !refresh,
-      }
-      const existing = completed.get(key)
-      if (existing) totalBytes -= existing.bytes
-      completed.set(key, entry)
-      totalBytes += entry.bytes
-      evictIfNeeded(now, key)
-      persist(entry)
-    },
-  }
 }
 
 async function consumePoint(active: Pending, signal: AbortSignal, onUnused: () => void) {
@@ -246,15 +85,34 @@ export function createPlanetaryPointCache(
   lifetime: AbortSignal,
   options: PlanetaryPointCacheOptions = {},
 ) {
-  const storage = options.storage === undefined ? createIndexedDbStorage() : options.storage
-  const completed = createCompletedCache(options.maxBytes ?? DEFAULT_MAX_BYTES, storage)
+  cleanupLegacyPointDb()
+  const maxEntries = Math.max(1, options.maxEntries ?? DEFAULT_MAX_ENTRIES)
+  const completed = new Map<string, CacheEntry>()
   const pending = new Map<string, Pending>()
 
-  let hydration = storage
-    ? settleBestEffort(storage.loadAll().then(completed.hydrate)).finally(() => {
-        hydration = undefined
-      })
-    : undefined
+  function getCached(key: string, now: number) {
+    const entry = completed.get(key)
+    if (!entry) return undefined
+    if (entry.expires <= now) {
+      completed.delete(key)
+      return undefined
+    }
+    // Refresh insertion order for LRU eviction.
+    completed.delete(key)
+    completed.set(key, entry)
+    return entry.sample
+  }
+
+  function insertCached(key: string, sample: CachedPlanetarySample, now: number) {
+    const refresh = sample.partial || !sample.measurements.some(item => typeof item.decoded === 'number')
+    completed.delete(key)
+    completed.set(key, { sample, expires: refresh ? now + partialLifetime : Infinity })
+    while (completed.size > maxEntries) {
+      const oldest = completed.keys().next().value
+      if (oldest === undefined) break
+      completed.delete(oldest)
+    }
+  }
 
   function startPoint(key: string, point: PlanetaryCoordinates): Pending {
     const controller = new AbortController()
@@ -262,7 +120,7 @@ export function createPlanetaryPointCache(
     const request = load(point.body, point.latitude, point.longitude, requestSignal)
       .then(sample => {
         requestSignal.throwIfAborted()
-        completed.insert(key, sample, Date.now())
+        insertCached(key, sample, Date.now())
         return sample
       })
       .finally(() => {
@@ -283,14 +141,9 @@ export function createPlanetaryPointCache(
     if (!coordinatesValid(reference.latitude, reference.longitude)) {
       throw new Error('Enter latitude from −90° to 90° and longitude from −180° to 180°.')
     }
-    if (hydration) {
-      await raceAbort(hydration, signal)
-      signal.throwIfAborted()
-      lifetime.throwIfAborted()
-    }
     const point = canonicalPoint(reference)
     const key = pointKey(point)
-    const cached = completed.get(key, Date.now())
+    const cached = getCached(key, Date.now())
     if (cached) return cached
 
     const active = pending.get(key) ?? startPoint(key, point)

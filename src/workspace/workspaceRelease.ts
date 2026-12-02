@@ -20,6 +20,7 @@ const legacyTilePaths = [
   ...Array.from({ length: 4 }, (_, index) => `textures/mars-tiles-${index}.bin`),
 ]
 const optionalRenderPaths = new Set(['textures/moon-albedo.avif', 'textures/mars-albedo.avif'])
+const planetaryPackPaths = new Set(['compute-data/planetary/moon-1km.ecp1', 'compute-data/planetary/mars-1km.ecp1'])
 // Legacy CDN releases still list removed basins, pre-baked BC7 textures, superseded August Blue
 // Marble (replaced by the unified Sentinel-2 8K orbital texture), WebP base maps (replaced by
 // AVIF), and ECVT1 zoom tile packs (replaced by HTTP-streamed ECV3 packs on R2). Ignoring them
@@ -63,6 +64,7 @@ function parseReleaseAsset(path: string, value: unknown, ignored: boolean): Asse
     !ignored &&
     !renderPaths.includes(path) &&
     !optionalRenderPaths.has(path) &&
+    !planetaryPackPaths.has(path) &&
     path !== scorePath &&
     !/^compute-data\/world\/chunk-\d+\.zst$/.test(path)
   ) {
@@ -364,8 +366,11 @@ function orderedPaths(files: Record<string, Asset>) {
     'textures/moon-terrain.bin',
     'textures/mars-terrain.bin',
   ].filter(path => Object.hasOwn(files, path))
-  const chunks = Object.keys(files).filter(path => !priority.includes(path) && !ignoredPaths.has(path))
-  return [...priority, ...chunks]
+  const chunks = Object.keys(files).filter(
+    path => !priority.includes(path) && !ignoredPaths.has(path) && !planetaryPackPaths.has(path),
+  )
+  const planetary = Object.keys(files).filter(path => planetaryPackPaths.has(path))
+  return [...priority, ...chunks, ...planetary]
 }
 
 function stripIgnoredFiles(release: Release): { release: Release; changed: boolean } {

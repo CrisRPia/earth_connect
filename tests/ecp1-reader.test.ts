@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { deflateRawSync } from 'node:zlib'
 import { freezePlanetaryShaderPoint } from '../src/earth-score/planetShaderSchema.ts'
 import {
+  blobByteSource,
   bufferByteSource,
   ECP1_MAGIC,
   ECP1_VERSION,
@@ -228,6 +229,11 @@ test('Ecp1PackReader decodes constant, valid-scalar, mask-ref, AV1, and derived 
   assert.match(frozen, /250\.0, \/\/ range_k/)
   assert.match(frozen, /10\.0, \/\/ feo_wt_percent/)
   assert.match(frozen, /4\.5, \/\/ titanium_wt_percent/)
+
+  // Verify Blob-backed local reader matches ArrayBuffer reader bit-for-bit.
+  const blobReader = await Ecp1PackReader.open(blobByteSource(new Blob([buf])), { av1Decoder: mockAv1 })
+  const blobSample = await blobReader.samplePoint(0, 0)
+  assert.deepEqual(blobSample.measurements, sample.measurements)
 
   // Verify query-range URL helper preserves existing query params.
   assert.equal(

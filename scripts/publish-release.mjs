@@ -21,6 +21,11 @@ const renderAssets = [
   { path: 'textures/mars-albedo.avif', contentType: 'image/avif' },
 ]
 
+const planetaryAssets = [
+  { path: 'compute-data/planetary/moon-1km.ecp1', contentType: 'application/octet-stream' },
+  { path: 'compute-data/planetary/mars-1km.ecp1', contentType: 'application/octet-stream' },
+]
+
 const metadataAssets = [
   { path: 'compute-data/world/CREDITS.md', contentType: 'text/markdown; charset=utf-8' },
   { path: 'textures/CREDITS.txt', contentType: 'text/plain; charset=utf-8' },
@@ -90,8 +95,8 @@ async function buildRelease() {
     cacheControl: immutableCacheControl,
   })
 
-  for (const spec of renderAssets) {
-    const localPath = join(root, 'public', spec.path)
+  for (const spec of [...renderAssets, ...planetaryAssets]) {
+    const localPath = spec.path.startsWith('compute-data/') ? join(root, spec.path) : join(root, 'public', spec.path)
     const bytes = await readFile(localPath)
     const sha256 = sha256Hex(bytes)
     const key = versionedKey(spec.path, sha256)

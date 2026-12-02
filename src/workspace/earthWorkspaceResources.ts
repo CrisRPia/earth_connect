@@ -7,7 +7,7 @@ import {
   type PlanetaryShaderData,
 } from '../earth-score/index.ts'
 import { canonicalPoint } from '../earth-score/planetaryCoordinates.ts'
-import { samplePoint } from '../earthIndexApi.ts'
+import { createSamplePoint } from '../earthIndexApi.ts'
 import { prepareFusedComputedScores } from '../shader-test/computed-scores.ts'
 import { ScoreDistribution } from '../shader-test/score-style.ts'
 import { acquireSharedComputedScore, ownComputedScore, type SharedScoreLease } from '../shader-test/sharedScores.ts'
@@ -20,6 +20,7 @@ import {
   pointKey,
   type PlanetaryCoordinates,
 } from './planetaryPointCache.ts'
+import type { WorkspaceAssets } from './workspaceAssets.ts'
 
 type World = {
   loading: Promise<PackedEarthScore>
@@ -73,11 +74,15 @@ export type TerrainLoader = <F extends TerrainPackFormat>(
   signal: AbortSignal,
 ) => Promise<PreparedTerrain<F>>
 
-export function createEarthWorkspaceResources(acquireDevice = createSurfaceDevicePool(), lifetime?: AbortSignal) {
+export function createEarthWorkspaceResources(
+  acquireDevice = createSurfaceDevicePool(),
+  lifetime?: AbortSignal,
+  assets?: WorkspaceAssets,
+) {
   const worlds = new WeakMap<GPUDevice, { world: World; users: number; release: () => void }>()
   const terrains = new Map<string, Promise<PreparedTerrain<TerrainPackFormat>>>()
   const pointLifetime = lifetime ?? new AbortController().signal
-  const readPoint = createPlanetaryPointCache(samplePoint, pointLifetime)
+  const readPoint = createPlanetaryPointCache(createSamplePoint(assets), pointLifetime)
 
   function prefetchPoints(points: readonly PlanetaryCoordinates[]) {
     const unique = new Map<string, PlanetaryCoordinates>()

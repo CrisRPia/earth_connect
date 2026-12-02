@@ -1,7 +1,7 @@
 {
   "format": "earth-connect-assets-v1",
-  "runtimeFileCount": 43,
-  "runtimeBytes": 93476687,
+  "runtimeFileCount": 45,
+  "runtimeBytes": 127995063,
   "scoreManifest": {
     "key": "compute-data/world/manifest-3e4e6014af8cc4a1d70db6a283df7d319262ac47f5ebac0ddeae1ec2dcaa1d05.json",
     "bytes": 16872,
@@ -12,6 +12,24 @@
     "role": "score-manifest"
   },
   "assets": {
+    "compute-data/planetary/mars-1km.ecp1": {
+      "key": "assets/compute-data/planetary/mars-1km-7516c66e9d5c369ddafac83bb050d6a69a4be03024cf08bcb9808d063f392c9d.ecp1",
+      "bytes": 21907532,
+      "sha256": "7516c66e9d5c369ddafac83bb050d6a69a4be03024cf08bcb9808d063f392c9d",
+      "etag": "7686e42522b799002e29c4a3c846bb7f",
+      "contentType": "application/octet-stream",
+      "cacheControl": "public, max-age=31536000, immutable",
+      "role": "runtime"
+    },
+    "compute-data/planetary/moon-1km.ecp1": {
+      "key": "assets/compute-data/planetary/moon-1km-415f01f1dd4279ad9e2d3fb79c9167aabc5eeeed619a8637a338e1a27862a3ef.ecp1",
+      "bytes": 12610844,
+      "sha256": "415f01f1dd4279ad9e2d3fb79c9167aabc5eeeed619a8637a338e1a27862a3ef",
+      "etag": "0d315427adcaa6a6a3f062255ae1320d",
+      "contentType": "application/octet-stream",
+      "cacheControl": "public, max-age=31536000, immutable",
+      "role": "runtime"
+    },
     "compute-data/world/chunk-00.zst": {
       "key": "compute-data/world/chunk-00-cec774501fcd91bb0cf549ae7f0a9b76f8b95514203f8ce513c6445ba170504f.zst",
       "bytes": 163111,
@@ -420,6 +438,6 @@
       "role": "metadata"
     }
   },
-  "release": "5a71e0b8fad4105136483ac46fa08e138c4ca67e4587e0218fc8b06db6126c15",
-  "immutableManifestKey": "releases/5a71e0b8fad4105136483ac46fa08e138c4ca67e4587e0218fc8b06db6126c15.json"
+  "release": "d6eafbcb9f9d24e8cc515e6128c18aef7c8cfd4b6e77c1872d1a022aefe6c573",
+  "immutableManifestKey": "releases/d6eafbcb9f9d24e8cc515e6128c18aef7c8cfd4b6e77c1872d1a022aefe6c573.json"
 }

@@ -101,7 +101,7 @@ export class EarthWorkspaceSession implements Commands {
     private readonly onUpdate: (changes: Partial<WorkspaceState>) => void,
     private readonly reportSourcePick: (body: BodyId, point: Pick<Reference, 'latitude' | 'longitude'>) => void,
   ) {
-    this.shared = resources ?? createEarthWorkspaceResources(undefined, this.lifecycle.signal)
+    this.shared = resources ?? createEarthWorkspaceResources(undefined, this.lifecycle.signal, assets)
   }
 
   start() {

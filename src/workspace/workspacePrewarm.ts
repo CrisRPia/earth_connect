@@ -21,7 +21,7 @@ export function startWorkspacePrewarm(
   const ownerController = new AbortController()
   const prewarmController = new AbortController()
   const { signal } = prewarmController
-  const resources = createEarthWorkspaceResources(devicePool, ownerController.signal)
+  const resources = createEarthWorkspaceResources(devicePool, ownerController.signal, assets)
   const deviceLease = existingDeviceLease ?? resources.acquireDevice()
 
   let worldLease: ReturnType<typeof resources.acquireWorld> | undefined

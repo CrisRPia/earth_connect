@@ -112,6 +112,18 @@ export function bufferByteSource(buffer: ArrayBuffer): Ecp1ByteSource {
   }
 }
 
+export function blobByteSource(blob: Blob): Ecp1ByteSource {
+  return {
+    async readRange(offset, length, signal) {
+      signal?.throwIfAborted()
+      const end = Math.min(blob.size, offset + length)
+      const slice = await blob.slice(offset, end).arrayBuffer()
+      signal?.throwIfAborted()
+      return new Uint8Array(slice)
+    },
+  }
+}
+
 export function ecp1QueryRangeUrl(url: string, offset: number, length: number): string {
   const sep = url.includes('?') ? '&' : '?'
   return `${url}${sep}r=${offset}-${length}`

@@ -17,20 +17,27 @@ const worldPaths = world.chunks.map(chunk => {
 })
 const ignoredPaths = new Set(['data/surface-basins.bin'])
 const tilePathPattern = /^textures\/(?:earth|moon|mars)-tiles-\d+\.bin$/
+const planetaryPathPattern = /^compute-data\/planetary\/.+\.ecp1$/
 const tilePaths = Object.keys(release.assets).filter(path => tilePathPattern.test(path))
+const planetaryPaths = Object.keys(release.assets).filter(path => planetaryPathPattern.test(path))
 const renderPaths = Object.keys(release.assets).filter(
-  path => !path.startsWith(worldDirectory) && !ignoredPaths.has(path) && !tilePathPattern.test(path),
+  path =>
+    !path.startsWith(worldDirectory) &&
+    !ignoredPaths.has(path) &&
+    !tilePathPattern.test(path) &&
+    !planetaryPathPattern.test(path),
 )
 const groups = {
-  all: [...renderPaths, ...worldPaths, ...tilePaths],
+  all: [...renderPaths, ...worldPaths, ...planetaryPaths, ...tilePaths],
   render: renderPaths,
   world: worldPaths,
+  planetary: planetaryPaths,
   tiles: tilePaths,
 }
 
 async function hydrate(path) {
   const asset = release.assets[path]
-  const local = new URL(path.startsWith(worldDirectory) ? path : 'public/' + path, root)
+  const local = new URL(path.startsWith('compute-data/') ? path : 'public/' + path, root)
   const verify = bytes =>
     bytes.length === asset.bytes && createHash('sha256').update(bytes).digest('hex') === asset.sha256
   function verifyLocal(bytes) {
