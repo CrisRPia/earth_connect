@@ -300,11 +300,14 @@ export class SurfacePicker {
   }
 
   isSurfaceCurrent(morph: number, terrain?: TerrainSurface) {
+    return this.matchesBase(morph, terrain) && this.terrain?.exaggeration === terrain?.exaggeration
+  }
+
+  matchesBase(morph: number, terrain?: TerrainSurface) {
     return (
       this.morph === morph &&
       this.terrain?.revision === terrain?.revision &&
-      this.terrain?.heightAt === terrain?.heightAt &&
-      this.terrain?.exaggeration === terrain?.exaggeration
+      this.terrain?.heightAt === terrain?.heightAt
     )
   }
 

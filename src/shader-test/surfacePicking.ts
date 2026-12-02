@@ -39,10 +39,16 @@ export class SurfacePicking {
     return [ease(options.morph), surface] as const
   }
 
-  private getPicker() {
+  private getPicker(allowStaleRelief = false) {
     const [morph, surface] = this.surfaceRevision()
-    if (!this.picker) this.picker = new SurfacePicker(createMesh(), morph, surface)
-    else this.picker.setSurface(morph, surface)
+    if (!this.picker) {
+      this.picker = new SurfacePicker(createMesh(), morph, surface)
+    } else if (allowStaleRelief && this.picker.matchesBase(morph, surface)) {
+      // Avoid 30ms synchronous CPU pick-mesh rebuilds mid-zoom on hover; idle warmup catches up once motion settles.
+      if (!this.picker.isSurfaceCurrent(morph, surface)) this.scheduleWarmup()
+    } else {
+      this.picker.setSurface(morph, surface)
+    }
     return this.picker
   }
 
@@ -72,10 +78,10 @@ export class SurfacePicking {
     return idleEarth && !this.picker?.isSurfaceCurrent(...this.surfaceRevision())
   }
 
-  pickAt(x: number, y: number) {
+  pickAt(x: number, y: number, allowStaleRelief = false) {
     const { solar } = this.state
     if (solar?.camera.flying || this.state.solarFocus !== 'earth') return null
-    const picker = this.getPicker()
+    const picker = this.getPicker(allowStaleRelief)
     const [nx, ny] = this.pointerCoordinates(x, y)
     const camera = this.state.view.camera()
     const result = picker.pick(nx, ny, camera)

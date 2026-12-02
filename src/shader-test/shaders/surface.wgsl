@@ -67,45 +67,12 @@ struct SurfaceUniforms {
 
 const PI: f32 = 3.141592653589793;
 
-// 5-tap Catmull-Rom land height filter for vertex displacement on subdivided close-up patches.
-// Clamping each tap to >= 0 prevents deep ocean trenches from ringing upward along flat coasts.
-fn sampleLandHeightBicubic(sampleUv: vec2f) -> f32 {
-  let size = vec2f(textureDimensions(terrain));
-  let invSize = 1. / size;
-  let pos = sampleUv * size - .5;
-  let f = fract(pos);
-  let tc1 = floor(pos) + .5;
-  let f2 = f * f;
-  let f3 = f2 * f;
-  let w0 = f2 - .5 * (f3 + f);
-  let w1 = 1.5 * f3 - 2.5 * f2 + 1.;
-  let w3 = .5 * (f3 - f2);
-  let w2 = 1. - w0 - w1 - w3;
-  let w12 = w1 + w2;
-  let tc0 = (tc1 - 1.) * invSize;
-  let tc3 = (tc1 + 2.) * invSize;
-  let tc12 = (tc1 + w2 / w12) * invSize;
-  let s0 = max(0., terrainLevel(vec2f(tc12.x, tc0.y), 0.).r);
-  let s1 = max(0., terrainLevel(vec2f(tc0.x, tc12.y), 0.).r);
-  let s2 = max(0., terrainLevel(vec2f(tc12.x, tc12.y), 0.).r);
-  let s3 = max(0., terrainLevel(vec2f(tc3.x, tc12.y), 0.).r);
-  let s4 = max(0., terrainLevel(vec2f(tc12.x, tc3.y), 0.).r);
-  let sum = s0 * (w12.x * w0.y) + s1 * (w0.x * w12.y) + s2 * (w12.x * w12.y)
-    + s3 * (w3.x * w12.y) + s4 * (w12.x * w3.y);
-  let total = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
-  return max(0., sum / total);
-}
-
 fn elevation(uv: vec2f, demMip: f32) -> f32 {
   if (uv.y <= 0.) { return u.southPoleHeight; }
   if (uv.y >= 1.) { return u.northPoleHeight; }
   if (u.terrainReady < .5) { return 0.; }
-  let sampleUv = vec2f(uv.x, 1. - clamp(uv.y, 0., 1.));
-  if (demMip <= 0.) {
-    return sampleLandHeightBicubic(sampleUv);
-  }
   let maxLod = max(0., f32(textureNumLevels(terrain)) - 1.);
-  return terrainLevel(sampleUv, clamp(demMip, 0., maxLod)).r;
+  return terrainLevel(vec2f(uv.x, 1. - clamp(uv.y, 0., 1.)), clamp(demMip, 0., maxLod)).r;
 }
 
 struct EarthPatchIn {

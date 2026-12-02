@@ -22,7 +22,7 @@ export type EarthPatchSelectArgs = {
 const EARTH_PYRAMID_LEVELS = 5 // level 0: 4×2 ... level 4: 64×32
 const EARTH_ROOT_COLS = 4
 const EARTH_ROOT_ROWS = 2
-const EARTH_MAX_DEPTH = 9 // up to 2048×1024 patches × 16 = 32768×16384 effective vertices (~1.2 km at equator)
+const EARTH_MAX_DEPTH = 7 // up to 512×256 patches × 16 = 8192×4096 effective vertices (depth 7 only at extreme close-up)
 
 type EarthRoughnessLevel = {
   cols: number
@@ -356,10 +356,8 @@ export class EarthQuadtree {
       // so triangles stay near-isotropic instead of bunching 512 columns into polar slivers.
       const splitU = !isGlobe || arcU >= arcV * 0.55
       const extraSlots = splitU ? 3 : 1
-      const shouldSplit =
-        depth < EARTH_MAX_DEPTH &&
-        reserved + extraSlots <= MAX_PATCH_INSTANCES &&
-        exceedsPatchError(cellPx, screenErrorPx, targetErrorPx)
+      const wantsSplit = depth >= 6 ? cellPx > 80 : exceedsPatchError(cellPx, screenErrorPx, targetErrorPx)
+      const shouldSplit = depth < EARTH_MAX_DEPTH && reserved + extraSlots <= MAX_PATCH_INSTANCES && wantsSplit
 
       if (!shouldSplit) {
         emit(u0, v0, du, dv, rough, curvatureErr)
