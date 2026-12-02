@@ -1,11 +1,17 @@
 import { BinaryReader } from './binaryReader.ts'
 import type { Av1OpaqueAlbedoDecoder, Ecv3DecodeRequest } from './ecv3Decoders.ts'
 import { recordEcv3ChunkWait } from './ecv3NetProfiler.ts'
-import { ecv3ChunkRangeUrl, readEcv3PackRange, type Ecv3RangeFetchOptions } from './ecv3RangeFetch.ts'
+import {
+  Ecv3EdgeWarmer,
+  ecv3ChunkRangeUrl,
+  ecv3WarmChunksUrl,
+  readEcv3PackRange,
+  type Ecv3RangeFetchOptions,
+} from './ecv3RangeFetch.ts'
 import type { PackHandle } from './virtual-tiles.ts'
 
 export { Av1Height10Decoder, HeightToNormalEncoder, warmHeightPipelines, type DecodedHeight10 } from './ecv3Decoders.ts'
-export { ecv3ChunkRangeUrl, readEcv3PackRange, type Ecv3RangeFetchOptions }
+export { Ecv3EdgeWarmer, ecv3ChunkRangeUrl, ecv3WarmChunksUrl, readEcv3PackRange, type Ecv3RangeFetchOptions }
 
 export const ECV3_MAGIC = 0x33564345 // 'ECV3' little-endian
 export const ECV3_VERSION = 3
@@ -305,6 +311,7 @@ export class Ecv3ChunkCache {
   private readonly cache = new Map<string, Uint8Array<ArrayBuffer>>()
   private readonly inflight = new Map<string, Promise<Uint8Array<ArrayBuffer>>>()
   private readonly queued = new Map<string, QueuedChunk>()
+  private readonly edgeWarmer = new Ecv3EdgeWarmer()
   private controller = new AbortController()
   private generation = 0
   private activeFetches = 0
@@ -543,6 +550,20 @@ export class Ecv3ChunkCache {
     if (added) this.pumpFetches()
   }
 
+  /** Ask the CDN worker to warm `[offset, offset + length)` into the local PoP cache without downloading bytes. */
+  warmEdgeSlice(handle: PackHandle, packKey: string, offset: number, length: number) {
+    if (length <= 0) return
+    const firstChunk = Math.floor(offset / ECV3_CHUNK_BYTES)
+    const lastChunk = Math.floor((offset + length - 1) / ECV3_CHUNK_BYTES)
+    this.edgeWarmer.enqueue(
+      handle,
+      packKey,
+      firstChunk,
+      lastChunk,
+      key => this.cache.has(key) || this.inflight.has(key),
+    )
+  }
+
   /** Drop queued low-priority background prefetch chunks (e.g. when the user starts panning/rotating). */
   cancelLowPriority(minPriority = ECV3_PREFETCH_PRIORITY) {
     if (this.queued.size === 0) return
@@ -617,6 +638,7 @@ export class Ecv3ChunkCache {
 
   clear() {
     this.generation++
+    this.edgeWarmer.destroy()
     this.cancelQueued()
     this.controller.abort()
     this.controller = new AbortController()

@@ -3,6 +3,13 @@ const versionedKey =
 const ecv3Key = /^ecv3\/(?:earth|moon|mars)\/[a-z0-9_-]+\.ecv3$/
 const validVersionParam = /^[a-zA-Z0-9_-]{1,32}$/
 const maxCacheableChunkBytes = 4 * 1024 * 1024
+const ecv3ChunkBytes = 65536
+const ecv3SlabChunks = 4
+const ecv3Chunk0WarmChunks = 16
+const ecv3MaxWarmChunks = 16
+const ecv3MaxWarmSpanChunks = 32
+const ecv3WarmGapChunks = 2
+const ecv3MaxWarmReads = 4
 const readMethods = 'GET, HEAD, OPTIONS'
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -29,6 +36,20 @@ function parseQueryRange(param) {
   const length = Number(match[2])
   if (!Number.isSafeInteger(offset) || !(length > 0 && length <= maxCacheableChunkBytes)) return 'invalid'
   return { offset, length }
+}
+
+function parseWarmChunks(param) {
+  if (param === null) return null
+  const trimmed = param.trim()
+  if (!/^\d+(?:,\d+){0,15}$/.test(trimmed)) return 'invalid'
+  const unique = new Set()
+  for (const part of trimmed.split(',')) {
+    const idx = Number(part)
+    if (!Number.isSafeInteger(idx) || idx < 0 || idx > 65535) return 'invalid'
+    unique.add(idx)
+    if (unique.size > ecv3MaxWarmChunks) break
+  }
+  return Array.from(unique).sort((a, b) => a - b)
 }
 
 function message(request, status, text, headers = {}) {
@@ -116,7 +137,133 @@ function ecv3RangeCacheKey(url, { offset, length }) {
   return new Request(cacheUrl)
 }
 
-async function handleEcv3Range(request, bucket, key, context, { range, viaQuery, cacheControl, cacheKey }) {
+async function readObjectBytes(object) {
+  return new Uint8Array(await new Response(object.body).arrayBuffer())
+}
+
+async function putAlignedSlabIntoCache(url, object, cacheControl, slabOffset, slabBytes) {
+  const writes = []
+  for (let rel = 0; rel < slabBytes.byteLength; rel += ecv3ChunkBytes) {
+    const chunkOffset = slabOffset + rel
+    const slice = slabBytes.subarray(rel, Math.min(rel + ecv3ChunkBytes, slabBytes.byteLength))
+    const ck = ecv3RangeCacheKey(url, { offset: chunkOffset, length: ecv3ChunkBytes })
+    if (!ck) continue
+    const headers = ecv3Headers(object, cacheControl, slice.byteLength, chunkOffset)
+    writes.push(caches.default.put(ck, new Response(slice, { status: 200, headers })).catch(() => {}))
+  }
+  await Promise.all(writes)
+}
+
+async function warmChunksFromOffset(url, bucket, key, cacheControl, startOffset, chunkCount) {
+  const length = chunkCount * ecv3ChunkBytes
+  const object = await readR2WithRetry(() => bucket.get(key, { range: { offset: startOffset, length } }))
+  if (!object || !object.body) return
+  if (startOffset >= object.size) {
+    await object.body.cancel().catch(() => {})
+    return
+  }
+  const bytes = await readObjectBytes(object)
+  await putAlignedSlabIntoCache(url, object, cacheControl, startOffset, bytes)
+}
+
+async function warmChunk0Followup(url, bucket, key, cacheControl, objectSize) {
+  if (objectSize <= ecv3ChunkBytes) return
+  const key1 = ecv3RangeCacheKey(url, { offset: ecv3ChunkBytes, length: ecv3ChunkBytes })
+  if (key1) {
+    const hit1 = await caches.default.match(key1).catch(() => undefined)
+    if (hit1) {
+      if (hit1.body) await hit1.body.cancel().catch(() => {})
+      return
+    }
+  }
+  const remainingChunks = Math.ceil((objectSize - ecv3ChunkBytes) / ecv3ChunkBytes)
+  const count = Math.min(ecv3Chunk0WarmChunks, remainingChunks)
+  if (count > 0) await warmChunksFromOffset(url, bucket, key, cacheControl, ecv3ChunkBytes, count)
+}
+
+function coalesceWarmSpans(indices) {
+  const spans = []
+  let totalChunks = 0
+  for (const idx of indices) {
+    const prev = spans[spans.length - 1]
+    if (prev && idx <= prev.start + prev.count + ecv3WarmGapChunks) {
+      const nextCount = idx - prev.start + 1
+      const delta = nextCount - prev.count
+      if (totalChunks + delta <= ecv3MaxWarmSpanChunks) {
+        prev.count = nextCount
+        totalChunks += delta
+        continue
+      }
+    }
+    if (spans.length >= ecv3MaxWarmReads || totalChunks + 1 > ecv3MaxWarmSpanChunks) break
+    spans.push({ start: idx, count: 1 })
+    totalChunks += 1
+  }
+  return spans
+}
+
+async function warmChunkIndices(url, bucket, key, cacheControl, chunks) {
+  const checks = await Promise.all(
+    chunks.map(async idx => {
+      const ck = ecv3RangeCacheKey(url, { offset: idx * ecv3ChunkBytes, length: ecv3ChunkBytes })
+      if (!ck) return null
+      const hit = await caches.default.match(ck).catch(() => undefined)
+      if (hit) {
+        if (hit.body) await hit.body.cancel().catch(() => {})
+        return null
+      }
+      return idx
+    }),
+  )
+  const missing = checks.filter(idx => idx !== null)
+  if (missing.length === 0) return
+  const spans = coalesceWarmSpans(missing)
+  await Promise.all(
+    spans.map(span =>
+      warmChunksFromOffset(url, bucket, key, cacheControl, span.start * ecv3ChunkBytes, span.count).catch(() => {}),
+    ),
+  )
+}
+
+async function fetchEcv3RangeObject(request, bucket, key, range, requestedOffset) {
+  try {
+    const object = await readR2WithRetry(() => bucket.get(key, { range }))
+    if (!object) return { error: message(request, 404, 'Asset not found') }
+    return { object }
+  } catch {
+    const head = await readR2WithRetry(() => bucket.head(key))
+    if (!head) return { error: message(request, 404, 'Asset not found') }
+    if (requestedOffset >= head.size) return { error: unsatisfiableRange(request, head.size) }
+    return { error: storageUnavailable(request) }
+  }
+}
+
+async function handleEcv3SlabMiss(request, bucket, key, url, context, { range, viaQuery, cacheControl }) {
+  const slabBytes = ecv3SlabChunks * ecv3ChunkBytes
+  const slabOffset = Math.floor(range.offset / slabBytes) * slabBytes
+  const { object, error } = await fetchEcv3RangeObject(
+    request,
+    bucket,
+    key,
+    { offset: slabOffset, length: slabBytes },
+    range.offset,
+  )
+  if (error) return error
+  if (range.offset >= object.size) {
+    if (object.body) context.waitUntil(object.body.cancel().catch(() => {}))
+    return unsatisfiableRange(request, object.size)
+  }
+  const bytes = await readObjectBytes(object)
+  const rel = range.offset - slabOffset
+  if (rel < 0 || rel >= bytes.byteLength) return unsatisfiableRange(request, object.size)
+  const slice = bytes.subarray(rel, Math.min(rel + ecv3ChunkBytes, bytes.byteLength))
+  const headers = ecv3Headers(object, cacheControl, slice.byteLength, range.offset)
+  headers.set('Cache-Status', 'EarthConnect; fwd=miss')
+  context.waitUntil(putAlignedSlabIntoCache(url, object, cacheControl, slabOffset, bytes).catch(() => {}))
+  return ecv3RangeResponse(slice, headers, viaQuery)
+}
+
+async function handleEcv3Range(request, bucket, key, url, context, { range, viaQuery, cacheControl, cacheKey }) {
   if (cacheKey) {
     const cached = await caches.default.match(cacheKey).catch(() => undefined)
     if (cached) {
@@ -126,16 +273,12 @@ async function handleEcv3Range(request, bucket, key, context, { range, viaQuery,
       return ecv3RangeResponse(cached.body, headers, viaQuery)
     }
   }
-  let object
-  try {
-    object = await readR2WithRetry(() => bucket.get(key, { range }))
-  } catch {
-    const head = await readR2WithRetry(() => bucket.head(key))
-    if (!head) return message(request, 404, 'Asset not found')
-    if (range.offset >= head.size) return unsatisfiableRange(request, head.size)
-    return storageUnavailable(request)
+  const isAlignedChunk = cacheKey !== null && range.length === ecv3ChunkBytes && range.offset % ecv3ChunkBytes === 0
+  if (isAlignedChunk && range.offset > 0) {
+    return handleEcv3SlabMiss(request, bucket, key, url, context, { range, viaQuery, cacheControl })
   }
-  if (!object) return message(request, 404, 'Asset not found')
+  const { object, error } = await fetchEcv3RangeObject(request, bucket, key, range, range.offset)
+  if (error) return error
   const offset = object.range?.offset ?? 0
   const length = object.range?.length ?? Math.max(0, object.size - offset)
   if (offset >= object.size || length <= 0) {
@@ -147,6 +290,9 @@ async function handleEcv3Range(request, bucket, key, context, { range, viaQuery,
 
   const [clientStream, cacheStream] = object.body.tee()
   context.waitUntil(caches.default.put(cacheKey, new Response(cacheStream, { status: 200, headers })).catch(() => {}))
+  if (isAlignedChunk && offset === 0) {
+    context.waitUntil(warmChunk0Followup(url, bucket, key, cacheControl, object.size).catch(() => {}))
+  }
   headers.set('Cache-Status', 'EarthConnect; fwd=miss')
   return ecv3RangeResponse(clientStream, headers, viaQuery)
 }
@@ -158,6 +304,15 @@ async function handleEcv3Full(request, bucket, key, cacheControl) {
 }
 
 function handleEcv3(request, bucket, key, url, context) {
+  const cacheControl = url.searchParams.has('v') ? 'public, max-age=31536000, immutable' : 'public, max-age=3600'
+  const warmParam = url.searchParams.get('warm')
+  if (warmParam !== null) {
+    if (request.method !== 'GET') return message(request, 405, 'Method not allowed', { Allow: 'GET, OPTIONS' })
+    const chunks = parseWarmChunks(warmParam)
+    if (chunks === 'invalid') return message(request, 400, 'Invalid warm chunks')
+    context.waitUntil(warmChunkIndices(url, bucket, key, cacheControl, chunks).catch(() => {}))
+    return new Response(null, { status: 204, headers: { ...cors, 'Cache-Control': 'no-store' } })
+  }
   const rangeHeader = request.headers.get('Range')
   const queryRange = url.searchParams.get('r')
   // A distinct URL and 200 response avoid Chromium's per-URL cache writer lock
@@ -165,10 +320,9 @@ function handleEcv3(request, bucket, key, url, context) {
   const viaQuery = !rangeHeader && queryRange !== null
   const range = viaQuery ? parseQueryRange(queryRange) : parseByteRange(rangeHeader)
   if (range === 'invalid') return message(request, 416, 'Invalid range')
-  const cacheControl = url.searchParams.has('v') ? 'public, max-age=31536000, immutable' : 'public, max-age=3600'
   if (request.method === 'HEAD') return handleEcv3Head(request, bucket, key, cacheControl, range, viaQuery)
   if (!range) return handleEcv3Full(request, bucket, key, cacheControl)
-  return handleEcv3Range(request, bucket, key, context, {
+  return handleEcv3Range(request, bucket, key, url, context, {
     range,
     viaQuery,
     cacheControl,

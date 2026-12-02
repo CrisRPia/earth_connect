@@ -1233,13 +1233,15 @@ test('CDN worker handles HEAD chunk lengths, R2 InvalidRange 416 with CORS, and 
     },
   }
 
-  const fileBytes = new Uint8Array(200_000)
+  const fileBytes = new Uint8Array(600_000)
   for (let i = 0; i < fileBytes.length; i++) fileBytes[i] = i & 255
+  let r2GetCalls = 0
   const bucket = {
     head: async (key: string) =>
       key === 'ecv3/moon/moon-ecv3-p00.ecv3' ? { size: fileBytes.length, httpEtag: '"etag-1"' } : null,
     get: async (key: string, opts?: { range?: { offset: number; length?: number } }) => {
       if (key !== 'ecv3/moon/moon-ecv3-p00.ecv3') return null
+      r2GetCalls++
       const off = opts?.range?.offset ?? 0
       if (off >= fileBytes.length) throw new Error('The requested range is not satisfiable (InvalidRange)')
       const len =
@@ -1260,6 +1262,12 @@ test('CDN worker handles HEAD chunk lengths, R2 InvalidRange 416 with CORS, and 
   }
   const pending: Promise<unknown>[] = []
   const ctx = { waitUntil: (p: Promise<unknown>) => pending.push(p) }
+  const drainPending = async () => {
+    while (pending.length > 0) {
+      const batch = pending.splice(0, pending.length)
+      await Promise.all(batch)
+    }
+  }
 
   try {
     // HEAD on ?r= returns chunk length, not full pack size.
@@ -1293,21 +1301,82 @@ test('CDN worker handles HEAD chunk lengths, R2 InvalidRange 416 with CORS, and 
     )
     assert.equal(openRange.status, 206)
     await openRange.arrayBuffer()
-    await Promise.all(pending)
+    await drainPending()
     assert.equal(cacheStore.size, 0)
 
-    // Bounded canonical chunk caches cleanly and returns 200 immutable.
+    // Cold aligned 64 KiB miss reads a 256 KiB aligned slab in 1 R2 read and warms sibling chunks.
+    r2GetCalls = 0
     const goodChunk = await worker.fetch(
       new Request('https://earth-connect-assets.pages.dev/ecv3/moon/moon-ecv3-p00.ecv3?v=q92h&r=65536-65536'),
       { EARTH_ASSETS: bucket },
       ctx,
     )
     assert.equal(goodChunk.status, 200)
-    assert.equal((await goodChunk.arrayBuffer()).byteLength, 65536)
-    await Promise.all(pending)
-    assert.equal(cacheStore.size, 1)
+    assert.equal(goodChunk.headers.get('Cache-Status'), 'EarthConnect; fwd=miss')
+    const chunk1Bytes = new Uint8Array(await goodChunk.arrayBuffer())
+    assert.equal(chunk1Bytes.byteLength, 65536)
+    assert.deepEqual(chunk1Bytes.subarray(0, 16), fileBytes.subarray(65536, 65552))
+    await drainPending()
+    assert.equal(r2GetCalls, 1)
+    assert.equal(cacheStore.size, 4)
+
+    // Adjacent chunk in the same 256 KiB slab is now a warm edge hit (0 R2 reads).
+    const siblingHit = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/ecv3/moon/moon-ecv3-p00.ecv3?v=q92h&r=131072-65536'),
+      { EARTH_ASSETS: bucket },
+      ctx,
+    )
+    assert.equal(siblingHit.status, 200)
+    assert.equal(siblingHit.headers.get('Cache-Status'), 'EarthConnect; hit')
+    assert.equal((await siblingHit.arrayBuffer()).byteLength, 65536)
+    assert.equal(r2GetCalls, 1)
+
+    // Chunk 0 miss streams chunk 0 immediately and warms follow-up chunks in waitUntil.
+    cacheStore.clear()
+    r2GetCalls = 0
+    const chunk0Res = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/ecv3/moon/moon-ecv3-p00.ecv3?v=q92h&r=0-65536'),
+      { EARTH_ASSETS: bucket },
+      ctx,
+    )
+    assert.equal(chunk0Res.status, 200)
+    assert.equal((await chunk0Res.arrayBuffer()).byteLength, 65536)
+    await drainPending()
+    assert.equal(r2GetCalls, 2) // 1 for chunk 0 + 1 coalesced follow-up read for chunks 1..9
+    assert.equal(cacheStore.size, Math.ceil(fileBytes.length / 65536))
+
+    // ?warm= returns 204 immediately, skips cached chunks, and coalesces missing spans.
+    cacheStore.clear()
+    r2GetCalls = 0
+    const warmRes = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/ecv3/moon/moon-ecv3-p00.ecv3?v=q92h&warm=1,2,4,8'),
+      { EARTH_ASSETS: bucket },
+      ctx,
+    )
+    assert.equal(warmRes.status, 204)
+    assert.equal(warmRes.headers.get('Access-Control-Allow-Origin'), '*')
+    await drainPending()
+    assert.equal(r2GetCalls, 2) // [1..4] coalesced + [8]
+    const warmed4 = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/ecv3/moon/moon-ecv3-p00.ecv3?v=q92h&r=262144-65536'),
+      { EARTH_ASSETS: bucket },
+      ctx,
+    )
+    assert.equal(warmed4.status, 200)
+    assert.equal(warmed4.headers.get('Cache-Status'), 'EarthConnect; hit')
+    assert.equal(r2GetCalls, 2)
+
+    // Invalid ?warm= returns 400 with CORS.
+    const badWarm = await worker.fetch(
+      new Request('https://earth-connect-assets.pages.dev/ecv3/moon/moon-ecv3-p00.ecv3?v=q92h&warm=abc'),
+      { EARTH_ASSETS: bucket },
+      ctx,
+    )
+    assert.equal(badWarm.status, 400)
+    assert.equal(badWarm.headers.get('Access-Control-Allow-Origin'), '*')
 
     // Transient R2 read failure retries once and succeeds transparently.
+    cacheStore.clear()
     let transientCalls = 0
     const flakyBucket = {
       head: bucket.head,
@@ -1324,6 +1393,7 @@ test('CDN worker handles HEAD chunk lengths, R2 InvalidRange 416 with CORS, and 
     assert.equal(recovered.status, 200)
     assert.equal(transientCalls, 2)
     assert.equal((await recovered.arrayBuffer()).byteLength, 65536)
+    await drainPending()
 
     // Persistent R2 failure on an in-bounds range returns 503 with CORS, never a bogus 416.
     const brokenGetBucket = {
@@ -1535,15 +1605,48 @@ test('formatEcv3ProfileReport summarizes TTFB percentiles, retries, hedges, queu
     packErrors: 0,
     packMs: [340],
     backoffCount: 1,
+    edgeWarmBeacons: 2,
+    edgeWarmChunks: 14,
   })
   assert.match(
     report,
     /\[Earth Connect ECV3\] 2\.0s \| 12 chunk attempts \(10 ok, 3 hedge \(2 won\), 2 retry \(1 ok\), 1 ttfb-timeout, 1 err\)/,
   )
+  assert.match(report, /edge-warm 14ch \(2 req\)/)
   assert.match(report, /TTFB \(all ok\)/)
   assert.match(report, /TTFB \(cdn hit\)/)
   assert.match(report, /TTFB \(cdn miss\)/)
   assert.match(report, /Chunk queue wait/)
   assert.match(report, /Tile end-to-end/)
   assert.match(report, /Failures: 1 ttfb-timeout\(2500ms\), 1 http-503/)
+})
+
+test('Ecv3EdgeWarmer batches, sorts, deduplicates, and skips resident chunks', async () => {
+  const { Ecv3EdgeWarmer, ecv3WarmChunksUrl } = await import('../src/shader-test/ecv3RangeFetch.ts')
+  const sent: { url: string; chunks: readonly number[] }[] = []
+  const warmer = new Ecv3EdgeWarmer((url, chunks) => sent.push({ url, chunks }), 10)
+  const handle = toPackHandle('https://earth-connect-assets.pages.dev/ecv3/earth/earth-ecv3-p233.ecv3?v=e1h')
+  const resident = new Set(['earth:233:3'])
+
+  warmer.enqueue(handle, 'earth:233', 5, 6, key => resident.has(key))
+  warmer.enqueue(handle, 'earth:233', 2, 5, key => resident.has(key))
+  warmer.flush()
+  assert.equal(sent.length, 1)
+  assert.deepEqual(sent[0].chunks, [2, 4, 5, 6])
+  assert.equal(
+    ecv3WarmChunksUrl(sent[0].url, sent[0].chunks),
+    'https://earth-connect-assets.pages.dev/ecv3/earth/earth-ecv3-p233.ecv3?v=e1h&warm=2,4,5,6',
+  )
+
+  // Re-enqueuing the same non-resident chunks within TTL sends nothing.
+  warmer.enqueue(handle, 'earth:233', 2, 6, key => resident.has(key))
+  warmer.flush()
+  assert.equal(sent.length, 1)
+
+  // If chunk 3 leaves RAM later, only chunk 3 is sent.
+  warmer.enqueue(handle, 'earth:233', 2, 6, () => false)
+  warmer.flush()
+  assert.equal(sent.length, 2)
+  assert.deepEqual(sent[1].chunks, [3])
+  warmer.destroy()
 })

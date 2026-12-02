@@ -97,6 +97,8 @@ export type Ecv3ProfileSnapshot = {
   packErrors: number
   packMs: readonly number[]
   backoffCount: number
+  edgeWarmBeacons?: number
+  edgeWarmChunks?: number
 }
 
 function percentile(sorted: readonly number[], p: number): number {
@@ -148,6 +150,9 @@ export function formatEcv3ProfileReport(snap: Ecv3ProfileSnapshot): string {
   }
   if (snap.packOk + snap.packErrors > 0) {
     headerParts.push(`${snap.packOk}/${snap.packOk + snap.packErrors} pack-idx`)
+  }
+  if ((snap.edgeWarmBeacons ?? 0) > 0) {
+    headerParts.push(`edge-warm ${snap.edgeWarmChunks ?? 0}ch (${snap.edgeWarmBeacons} req)`)
   }
   if (snap.backoffCount > 0) headerParts.push(`${snap.backoffCount} backoff`)
 
@@ -204,6 +209,8 @@ type MutableWindow = {
   packErrors: number
   packMs: number[]
   backoffCount: number
+  edgeWarmBeacons: number
+  edgeWarmChunks: number
 }
 
 function createWindow(): MutableWindow {
@@ -235,6 +242,8 @@ function createWindow(): MutableWindow {
     packErrors: 0,
     packMs: [],
     backoffCount: 0,
+    edgeWarmBeacons: 0,
+    edgeWarmChunks: 0,
   }
 }
 
@@ -336,4 +345,11 @@ export function recordEcv3BackoffRetry() {
   const win = touchWindow()
   if (!win) return
   win.backoffCount++
+}
+
+export function recordEcv3EdgeWarm(chunkCount: number) {
+  const win = touchWindow()
+  if (!win || chunkCount <= 0) return
+  win.edgeWarmBeacons++
+  win.edgeWarmChunks += chunkCount
 }

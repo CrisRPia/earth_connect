@@ -1,4 +1,4 @@
-import { type Ecv3CacheHit, recordEcv3ChunkAttempt } from './ecv3NetProfiler.ts'
+import { type Ecv3CacheHit, recordEcv3ChunkAttempt, recordEcv3EdgeWarm } from './ecv3NetProfiler.ts'
 import { type PackHandle, readPackRange } from './virtual-tiles.ts'
 
 const ECV3_HEDGE_DELAY_MS = 1400
@@ -284,4 +284,121 @@ export async function readEcv3PackRange(
     return fetchEcv3RangeWithHedgeAndRetry(ecv3ChunkRangeUrl(handle.url, start, length), signal, opts)
   }
   return readPackRange(handle, start, length, signal)
+}
+
+const EDGE_WARM_FLUSH_MS = 90
+const EDGE_WARM_TTL_MS = 120_000
+const EDGE_WARM_MAX_TRACKED = 2048
+const EDGE_WARM_MAX_CHUNKS_PER_REQ = 16
+const EDGE_WARM_MAX_PACKS_PER_FLUSH = 3
+
+export function ecv3WarmChunksUrl(url: string, chunkIndices: readonly number[]): string {
+  const sep = url.includes('?') ? '&' : '?'
+  return `${url}${sep}warm=${chunkIndices.join(',')}`
+}
+
+export type EdgeWarmSender = (url: string, chunkIndices: readonly number[]) => void
+
+function defaultSendEdgeWarm(url: string, chunkIndices: readonly number[]) {
+  if (chunkIndices.length === 0) return
+  recordEcv3EdgeWarm(chunkIndices.length)
+  void fetch(ecv3WarmChunksUrl(url, chunkIndices), { cache: 'no-store' }).catch(() => {})
+}
+
+/**
+ * Batches and deduplicates zero-downlink `?warm=` beacons so the CDN worker warms predicted
+ * motion-vector chunks from R2 into the user's local PoP over Cloudflare's internal backbone.
+ */
+export class Ecv3EdgeWarmer {
+  private readonly warmedAt = new Map<string, number>()
+  private readonly pending = new Map<string, { url: string; chunks: Set<number> }>()
+  private readonly sendWarm: EdgeWarmSender
+  private readonly flushMs: number
+  private flushTimer: ReturnType<typeof setTimeout> | null = null
+
+  constructor(sendWarm: EdgeWarmSender = defaultSendEdgeWarm, flushMs = EDGE_WARM_FLUSH_MS) {
+    this.sendWarm = sendWarm
+    this.flushMs = flushMs
+  }
+
+  enqueue(
+    handle: PackHandle,
+    packKey: string,
+    firstChunk: number,
+    lastChunk: number,
+    skipChunk: (chunkKey: string) => boolean,
+  ) {
+    if (handle.kind !== 'url' || handle.fullBlob || handle.fullBlobPending || !handle.url.includes('/ecv3/')) return
+    const now = performance.now()
+    let entry = this.pending.get(packKey)
+    let added = false
+    for (let c = firstChunk; c <= lastChunk; c++) {
+      if (c < 0 || c > 65535) continue
+      const ck = `${packKey}:${c}`
+      if (skipChunk(ck)) continue
+      const prev = this.warmedAt.get(ck)
+      if (prev !== undefined && now - prev < EDGE_WARM_TTL_MS) continue
+      if (!entry) {
+        entry = { url: handle.url, chunks: new Set() }
+        this.pending.set(packKey, entry)
+      }
+      entry.chunks.add(c)
+      added = true
+    }
+    if (added && this.flushTimer === null) {
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = null
+        this.flush()
+      }, this.flushMs)
+    }
+  }
+
+  flush() {
+    if (this.pending.size === 0) return
+    const now = performance.now()
+    let sentPacks = 0
+    for (const [packKey, entry] of this.pending) {
+      if (sentPacks >= EDGE_WARM_MAX_PACKS_PER_FLUSH) break
+      const sorted = Array.from(entry.chunks).sort((a, b) => a - b)
+      const batch = sorted.slice(0, EDGE_WARM_MAX_CHUNKS_PER_REQ)
+      for (const c of batch) {
+        entry.chunks.delete(c)
+        this.markWarmed(`${packKey}:${c}`, now)
+      }
+      if (entry.chunks.size === 0) this.pending.delete(packKey)
+      if (batch.length > 0) {
+        this.sendWarm(entry.url, batch)
+        sentPacks++
+      }
+    }
+    if (this.pending.size > 0 && this.flushTimer === null) {
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = null
+        this.flush()
+      }, this.flushMs)
+    }
+  }
+
+  private markWarmed(key: string, now: number) {
+    this.warmedAt.delete(key)
+    this.warmedAt.set(key, now)
+    while (this.warmedAt.size > EDGE_WARM_MAX_TRACKED) {
+      const oldest = this.warmedAt.keys().next().value
+      if (oldest === undefined) break
+      this.warmedAt.delete(oldest)
+    }
+  }
+
+  clearPending() {
+    this.pending.clear()
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer)
+      this.flushTimer = null
+    }
+  }
+
+  destroy() {
+    this.clearPending()
+    this.warmedAt.clear()
+  }
 }

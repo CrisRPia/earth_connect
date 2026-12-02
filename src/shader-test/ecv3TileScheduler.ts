@@ -1,4 +1,5 @@
 import { ECV3_PREFETCH_PRIORITY, ecv3TileKey, type Ecv3ChunkCache, type Ecv3Pack } from './ecv3.ts'
+import { prefetchMotionCorridor } from './ecv3MotionPrefetch.ts'
 import {
   sameEcv3View,
   writeEcv3ViewSnapshot,
@@ -197,6 +198,9 @@ export class Ecv3TileScheduler<B extends string> {
     if (samplesView && demand.onscreenMissing === 0) {
       if (mpp > entryThreshold) this.prefetchSettledCenter(body, camera, 1)
       else if (!zoomSuppressing) this.warmSecondaryView(demand, motion, onscreen, offscreen)
+    }
+    if (samplesView && mpp <= entryThreshold) {
+      prefetchMotionCorridor(this.config, demand, motion, this.chunkCache, this.hooks)
     }
     if (!camera.planetary && activeLoupe) this.requestViewPoint(demand, activeLoupe, loupeMpp, -2, VIEW_SAMPLES.loupe)
   }
