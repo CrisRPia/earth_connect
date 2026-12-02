@@ -170,10 +170,10 @@ struct TileSelection {
   usedFallback: bool,
 }
 
-fn samplePlanetAlbedo(sel: TileSelection) -> vec3f {
-  let base = textureSampleGrad(tilePool, tileSampler, sel.tileUv, i32(sel.slot), sel.dx, sel.dy).rgb;
-  if (sel.mag <= .001) {
-    return base;
+fn samplePlanetAlbedo(sel: TileSelection, allowSharpen: bool) -> vec3f {
+  let mag = select(0., sel.mag, allowSharpen);
+  if (mag <= .001) {
+    return textureSampleGrad(tilePool, tileSampler, sel.tileUv, i32(sel.slot), sel.dx, sel.dy).rgb;
   }
   let texSize = VIRTUAL_TILE_SIZE;
   let samplePos = sel.tileUv * texSize;
@@ -208,7 +208,11 @@ fn samplePlanetAlbedo(sel: TileSelection) -> vec3f {
   let cw3 = w3.x * w12.y;
   let cw4 = w12.x * w3.y;
   let sharp = clamp((s0 * cw0 + s1 * cw1 + s2 * cw2 + s3 * cw3 + s4 * cw4) / (cw0 + cw1 + cw2 + cw3 + cw4), vec3f(0.), vec3f(1.));
-  return mix(base, sharp, sel.mag);
+  if (mag >= .99) {
+    return sharp;
+  }
+  let base = textureSampleGrad(tilePool, tileSampler, sel.tileUv, layer, sel.dx, sel.dy).rgb;
+  return mix(base, sharp, mag);
 }
 
 fn evalPlanetTileSlot(
@@ -241,7 +245,7 @@ fn evalPlanetTileSlot(
   let localUv = clamp(tileCoord * grid - tileOrigin, vec2f(0.), vec2f(1.));
   let tileUv = localUv * innerScale + (VIRTUAL_TILE_GUTTER / VIRTUAL_TILE_SIZE);
   let weight = 1. - smoothstep(fadeStart, fadeEnd, tileMip);
-  let mag = 1. - smoothstep(.35, .72, rawTexelStep);
+  let mag = 1. - smoothstep(.18, .35, rawTexelStep);
   return TileSelection(true, slot, tileUv, dx, dy, weight, mag, usedFallback);
 }
 
@@ -287,7 +291,7 @@ fn shadePlanet(s: PlanetShadeInput) -> vec3f {
     let albSel = selectPlanetTile(albEntry, albCell, tileCoord, s.uvDx, s.uvDy, cosLat);
     if (albSel.valid) {
       let fade = planetSlotFade(albSel.slot);
-      let childAlb = samplePlanetAlbedo(albSel);
+      let childAlb = samplePlanetAlbedo(albSel, true);
       let childCoarse = textureSampleLevel(tilePool, tileSampler, albSel.tileUv, i32(albSel.slot), 2.).r;
       if (fade >= .999) {
         tileWeight = albSel.weight * u.tilesReady;
@@ -297,7 +301,7 @@ fn shadePlanet(s: PlanetShadeInput) -> vec3f {
         let pSel = evalPlanetTileSlot(albEntry.b, albEntry.a, albCell, tileCoord, s.uvDx, s.uvDy, cosLat, true);
         if (pSel.valid) {
           let pFade = planetSlotFade(albEntry.b);
-          let parentAlb = samplePlanetAlbedo(pSel);
+          let parentAlb = samplePlanetAlbedo(pSel, false);
           let parentCoarse = textureSampleLevel(tilePool, tileSampler, pSel.tileUv, i32(pSel.slot), 2.).r;
           let pw = pSel.weight * pFade;
           let cw = albSel.weight;

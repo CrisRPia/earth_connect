@@ -406,7 +406,6 @@ struct EarthImagery {
   landMask: f32,
   normalLocal: vec3f,
   normalWeight: f32,
-  mag: f32,
 }
 
 fn calibrateS2(rawRgb: vec3f) -> vec3f {
@@ -430,11 +429,10 @@ struct EarthAlbedoSample {
   rgb: vec3f,
   land: f32,
   w: f32,
-  mag: f32,
 }
 
 // Fast 5-tap GPU Catmull-Rom using hardware bilinear taps (drops the 4 tiny outer corners).
-// Eliminates bilinear pillowing when magnifying coarse fallback tiles while staying zero-cost at native res.
+// Only invoked on strongly magnified coarse fallbacks (>3x) while finer tiles stream in.
 fn sampleCatmullRomLayer(
   tex: texture_2d_array<f32>,
   samp: sampler,
@@ -476,44 +474,6 @@ fn sampleCatmullRomLayer(
   return clamp((s0 * cw0 + s1 * cw1 + s2 * cw2 + s3 * cw3 + s4 * cw4) / wSum, vec4f(0.), vec4f(1.));
 }
 
-fn sampleCatmullRom2d(tex: texture_2d<f32>, samp: sampler, uv: vec2f, dims: vec2f) -> vec3f {
-  let samplePos = uv * dims;
-  let tc1 = floor(samplePos - .5) + .5;
-  let f = samplePos - tc1;
-  let f2 = f * f;
-  let f3 = f2 * f;
-
-  let w0 = f2 - .5 * (f3 + f);
-  let w1 = 1.5 * f3 - 2.5 * f2 + 1.;
-  let w3 = .5 * (f3 - f2);
-  let w2 = 1. - w0 - w1 - w3;
-
-  let w12 = w1 + w2;
-  let inv = 1. / dims;
-  let minV = .5 * inv.y;
-  let maxV = 1. - minV;
-  let tc0 = vec2f(fract((tc1.x - 1.) * inv.x), clamp((tc1.y - 1.) * inv.y, minV, maxV));
-  let tc3 = vec2f(fract((tc1.x + 2.) * inv.x), clamp((tc1.y + 2.) * inv.y, minV, maxV));
-  let tc12 = vec2f(
-    fract((tc1.x + w2.x / max(w12.x, 1e-5)) * inv.x),
-    clamp((tc1.y + w2.y / max(w12.y, 1e-5)) * inv.y, minV, maxV),
-  );
-
-  let s0 = textureSampleLevel(tex, samp, vec2f(tc12.x, tc0.y), 0.).rgb;
-  let s1 = textureSampleLevel(tex, samp, vec2f(tc0.x, tc12.y), 0.).rgb;
-  let s2 = textureSampleLevel(tex, samp, vec2f(tc12.x, tc12.y), 0.).rgb;
-  let s3 = textureSampleLevel(tex, samp, vec2f(tc3.x, tc12.y), 0.).rgb;
-  let s4 = textureSampleLevel(tex, samp, vec2f(tc12.x, tc3.y), 0.).rgb;
-
-  let cw0 = w12.x * w0.y;
-  let cw1 = w0.x * w12.y;
-  let cw2 = w12.x * w12.y;
-  let cw3 = w3.x * w12.y;
-  let cw4 = w12.x * w3.y;
-  let wSum = cw0 + cw1 + cw2 + cw3 + cw4;
-  return clamp((s0 * cw0 + s1 * cw1 + s2 * cw2 + s3 * cw3 + s4 * cw4) / wSum, vec3f(0.), vec3f(1.));
-}
-
 fn sampleEarthAlbedoSlot(
   slot: u32,
   level: u32,
@@ -522,6 +482,7 @@ fn sampleEarthAlbedoSlot(
   imgDx: vec2f,
   imgDy: vec2f,
   cosLat: f32,
+  allowSharpen: bool,
 ) -> EarthAlbedoSample {
   let innerScale = VIRTUAL_TILE_INNER / VIRTUAL_TILE_SIZE;
   let baseGrid = vec2f(EARTH_TILE_BASE_COLS, EARTH_TILE_BASE_ROWS);
@@ -535,17 +496,22 @@ fn sampleEarthAlbedoSlot(
   let rawTexelStep = max(length(isoDx), length(isoDy)) * VIRTUAL_TILE_SIZE;
   let tileMip = log2(max(1., rawTexelStep));
   if (level == 0u && tileMip >= 1.5) {
-    return EarthAlbedoSample(vec3f(0.), 0., 0., 0.);
+    return EarthAlbedoSample(vec3f(0.), 0., 0.);
   }
   // Integer-cell tile origin eliminates 1 px wrap hairlines at tile edges.
   let tileOrigin = vec2f(vec2u(cell) >> vec2u(maxShift - min(level, maxShift)));
   let localUv = clamp(tileCoord * grid - tileOrigin, vec2f(0.), vec2f(1.));
   let tileUv = localUv * innerScale + (VIRTUAL_TILE_GUTTER / VIRTUAL_TILE_SIZE);
-  var high = textureSampleGrad(earthTilePool, earthTileSampler, tileUv, i32(slot), dx, dy);
-  let mag = 1. - smoothstep(.35, .72, rawTexelStep);
-  if (mag > .001) {
-    let sharp = sampleCatmullRomLayer(earthTilePool, earthTileSampler, tileUv, i32(slot), VIRTUAL_TILE_SIZE);
-    high = mix(high, sharp, mag);
+  let mag = select(0., 1. - smoothstep(.18, .35, rawTexelStep), allowSharpen);
+  var high: vec4f;
+  if (mag >= .99) {
+    high = sampleCatmullRomLayer(earthTilePool, earthTileSampler, tileUv, i32(slot), VIRTUAL_TILE_SIZE);
+  } else {
+    high = textureSampleGrad(earthTilePool, earthTileSampler, tileUv, i32(slot), dx, dy);
+    if (mag > .001) {
+      let sharp = sampleCatmullRomLayer(earthTilePool, earthTileSampler, tileUv, i32(slot), VIRTUAL_TILE_SIZE);
+      high = mix(high, sharp, mag);
+    }
   }
   // Alpha encodes exact 30 m Copernicus land fraction in [0.5 .. 1.0] (128=water, 255=land).
   let highLand = clamp((high.a - .5) * 2., 0., 1.);
@@ -554,7 +520,7 @@ fn sampleEarthAlbedoSlot(
   // L0 fades smoothly into the unified 8K Sentinel-2 orbital texture; L1..L5 also fade
   // gracefully if their 5-mip chain runs out on rapid zoom-out or grazing views.
   let w = select(1. - smoothstep(3.5, 4.5, tileMip), 1. - smoothstep(.75, 1.45, tileMip), level == 0u);
-  return EarthAlbedoSample(highRgb, highLand, w, mag);
+  return EarthAlbedoSample(highRgb, highLand, w);
 }
 
 fn sampleEarthNormalSlot(
@@ -598,7 +564,6 @@ fn sampleEarthImagery(uv: vec2f, uvDx: vec2f, uvDy: vec2f, coast: f32) -> EarthI
   var outLand = coarseLand;
   var outNormal = vec3f(0., 0., 1.);
   var outNormalW = 0.;
-  var outMag = 0.;
   let cosLat = max(abs(cos((uv.y - .5) * PI)), .01);
 
   if (ENABLE_EARTH_TILES && u.earthTilesReady > .001) {
@@ -626,18 +591,17 @@ fn sampleEarthImagery(uv: vec2f, uvDx: vec2f, uvDy: vec2f, coast: f32) -> EarthI
         usedFallback = true;
       }
       let fade = earthSlotFade(slot);
-      let primary = sampleEarthAlbedoSlot(slot, level, cell, tileCoord, imgDx, imgDy, cosLat);
+      let primary = sampleEarthAlbedoSlot(slot, level, cell, tileCoord, imgDx, imgDy, cosLat, true);
       if (fade >= .999) {
         if (primary.w > .001) {
           let w = primary.w * u.earthTilesReady;
           outColor = primary.rgb;
           outTileW = w;
           outLand = mix(coarseLand, primary.land, w);
-          outMag = primary.mag;
         }
       } else if (!usedFallback && entry.b < 255u) {
         let parentFade = earthSlotFade(entry.b);
-        let parent = sampleEarthAlbedoSlot(entry.b, entry.a, cell, tileCoord, imgDx, imgDy, cosLat);
+        let parent = sampleEarthAlbedoSlot(entry.b, entry.a, cell, tileCoord, imgDx, imgDy, cosLat, false);
         let pW = parent.w * parentFade * u.earthTilesReady;
         let cW = primary.w * u.earthTilesReady;
         let w = mix(pW, cW, fade);
@@ -645,7 +609,6 @@ fn sampleEarthImagery(uv: vec2f, uvDx: vec2f, uvDy: vec2f, coast: f32) -> EarthI
           let mixT = clamp((cW * fade) / w, 0., 1.);
           outColor = mix(parent.rgb, primary.rgb, mixT);
           outTileW = w;
-          outMag = mix(parent.mag, primary.mag, mixT);
           let parentLand = mix(coarseLand, parent.land, pW);
           let childLand = mix(coarseLand, primary.land, cW);
           outLand = mix(parentLand, childLand, fade);
@@ -655,7 +618,6 @@ fn sampleEarthImagery(uv: vec2f, uvDx: vec2f, uvDy: vec2f, coast: f32) -> EarthI
         outColor = primary.rgb;
         outTileW = w;
         outLand = mix(coarseLand, primary.land, w);
-        outMag = primary.mag;
       }
     }
 
@@ -699,20 +661,10 @@ fn sampleEarthImagery(uv: vec2f, uvDx: vec2f, uvDy: vec2f, coast: f32) -> EarthI
   }
   // Skip the 8K orbital texture fetch whenever a high-res virtual tile has full opaque coverage.
   if (outTileW < .999) {
-    var baseEarth = textureSampleGrad(earth, geographicSampler, imgUv, imgDx, imgDy).rgb;
-    let earthDims = vec2f(textureDimensions(earth));
-    let rawBaseStep = max(
-      length(vec2f(imgDx.x * cosLat, imgDx.y) * earthDims),
-      length(vec2f(imgDy.x * cosLat, imgDy.y) * earthDims),
-    );
-    let baseMag = 1. - smoothstep(.35, .72, rawBaseStep);
-    if (baseMag > .001) {
-      baseEarth = mix(baseEarth, sampleCatmullRom2d(earth, geographicSampler, imgUv, earthDims), baseMag);
-    }
+    let baseEarth = textureSampleGrad(earth, geographicSampler, imgUv, imgDx, imgDy).rgb;
     outColor = mix(baseEarth, outColor, outTileW);
-    outMag = mix(baseMag, outMag, outTileW);
   }
-  return EarthImagery(outColor, outTileW, outLand, outNormal, outNormalW, outMag);
+  return EarthImagery(outColor, outTileW, outLand, outNormal, outNormalW);
 }
 
 fn oceanHash3(p: vec3f) -> f32 {
@@ -930,18 +882,8 @@ fn shadeEarth(
 
   var background = vec3f(.17, .185, .20);
   var waterSssLinear = vec3f(0.);
-  // Subtle band-limited micro-grain on magnified coarse fallbacks so terrain stays tactile while loading.
-  var magGrain = 1.;
-  if (satSample.mag > .01 && exactLandMask > .05) {
-    let logFreq = log2(max(1., .14 / max(minorAngle * u.pixelRatio, 1e-6)));
-    let fLo = floor(logFreq);
-    let blend = fract(logFreq);
-    let g0 = oceanNoise3(geoDir * exp2(fLo)) - .5;
-    let g1 = oceanNoise3(geoDir * exp2(fLo + 1.)) - .5;
-    magGrain = 1. + mix(g0, g1, blend) * .08 * satSample.mag * exactLandMask;
-  }
   if (u.showImagery > .5) {
-    background = satellite * (.78 * magGrain);
+    background = satellite * .78;
   } else {
     // Dark cartographic satellite basemap: brings out real biomes, mountain chains,
     // and optical bathymetry while softly compressing polar ice caps.
@@ -950,7 +892,7 @@ fn shadeEarth(
       let luma = dot(satellite, vec3f(.299, .587, .114));
       let iceCompress = 1. / (1. + max(0., luma - .42) * 1.65);
       let muted = mix(vec3f(luma), satellite, .60) * iceCompress;
-      land = vec3f(.10, .115, .13) + muted * (.52 * magGrain);
+      land = vec3f(.10, .115, .13) + muted * .52;
     }
     land += vec3f(.055, .060, .066) * pow(clamp(height / 5500., 0., 1.), .75);
 
