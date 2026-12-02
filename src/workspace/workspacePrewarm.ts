@@ -44,7 +44,8 @@ export function startWorkspacePrewarm(
   // Declarative bootstrap prewarm DAG:
   // - Earth terrain starts immediately in parallel with GPU device acquisition.
   // - Earth score chunks wait for the GPU device, then upload 36 Zstd chunks.
-  // - Moon & Mars terrain wait for Earth score chunks so startup CPU/GPU queues stay uncontended.
+  // - Moon & Mars ECT3 terrains start right after Earth terrain finishes (overlapping
+  //   with earth-score + Monaco instead of blocking sequentially at the end of prepare).
   const boot = createBootGraph(signal, 'prepare')
 
   boot.task('gpu-device', {
@@ -79,21 +80,22 @@ export function startWorkspacePrewarm(
   })
 
   boot.task('solar-terrain', {
-    after: ['earth-score'],
+    after: ['earth-terrain'],
     run: async ({ signal: s }) => {
-      await resources.acquireTerrain(
-        'textures/moon-terrain.bin',
-        'rg8unorm',
-        sig => assets.url('textures/moon-terrain.bin', sig),
-        s,
-      )
-      s.throwIfAborted()
-      await resources.acquireTerrain(
-        'textures/mars-terrain.bin',
-        'rg8unorm',
-        sig => assets.url('textures/mars-terrain.bin', sig),
-        s,
-      )
+      await Promise.all([
+        resources.acquireTerrain(
+          'textures/moon-terrain.bin',
+          'rg8unorm',
+          sig => assets.url('textures/moon-terrain.bin', sig),
+          s,
+        ),
+        resources.acquireTerrain(
+          'textures/mars-terrain.bin',
+          'rg8unorm',
+          sig => assets.url('textures/mars-terrain.bin', sig),
+          s,
+        ),
+      ])
     },
   })
 
